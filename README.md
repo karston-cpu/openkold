@@ -1,16 +1,28 @@
 # OpenKold CRM
 
-A self-hosted, open-source CRM for small businesses. Pipe leads in from any form, send SMS/email campaigns, and manage conversations — all on your own machine or VPS.
+Self-hosted, open-source CRM for small businesses. SMS campaigns, 2-way conversations, form webhooks. Your data stays on your machine.
+
+[![Deploy on Railway](https://railway.app/button.svg)](https://railway.app/template/openkold)
+[![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/karston-cpu/openkold)
+
+## Features
+
+- 📇 **Contacts** — store and organize leads
+- 📤 **SMS Campaigns** — bulk SMS via Twilio or Sendivo
+- 💬 **2-Way Conversations** — reply to leads directly
+- 🔗 **Form Webhooks** — pipe leads in from any form
+- 👥 **Sub-Accounts** — multiple clients, each with their own Twilio number
+- 🔒 **Self-Hosted** — SQLite database, no external service required
 
 ## Quick Start
 
-### With Docker (recommended)
+### Docker (recommended)
 
 ```bash
-git clone https://github.com/YOUR_USERNAME/openkold.git
+git clone https://github.com/karston-cpu/openkold.git
 cd openkold
 cp .env.example .env
-# Edit .env with your settings
+# Edit .env with your Twilio credentials
 docker compose up -d
 ```
 
@@ -19,28 +31,18 @@ Open http://localhost:5000
 ### Without Docker
 
 ```bash
-git clone https://github.com/YOUR_USERNAME/openkold.git
+git clone https://github.com/karston-cpu/openkold.git
 cd openkold
 python -m venv .venv
 source .venv/bin/activate  # or .venv\Scripts\activate on Windows
 pip install -r requirements.txt
 cp .env.example .env
-# Edit .env
 python app/app.py
 ```
 
-## Features
+## Form Webhooks
 
-- **Contacts** — store and organize leads
-- **Campaigns** — send bulk SMS/email
-- **Conversations** — two-way messaging inbox
-- **Form Webhooks** — pipe leads in from any website form
-- **Providers** — connect Twilio, Sendivo, SMTP, or any HTTP API
-- **Self-hosted** — your data stays on your machine
-
-## Form Webhook
-
-Point any form at your instance:
+Point any form to your instance:
 
 ```html
 <form action="https://your-domain.com/api/forms/YOUR_FORM_KEY/submit" method="POST">
@@ -54,27 +56,37 @@ Point any form at your instance:
 
 Works with WordPress, Carrd, Webflow, Framer, Tally, Typeform, Zapier, and plain HTML.
 
-## Providers
+## Sub-Accounts
 
-### SMS
+Each account gets its own API key and Twilio settings. Create accounts via the admin API:
 
-| Provider | Setup |
-|----------|-------|
-| Twilio | `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_PHONE_NUMBER` |
-| Sendivo | `SENDIVO_API_KEY`, `SENDIVO_BASE_URL` |
-| Generic HTTP | `SMS_WEBHOOK_URL` — POST `{to, body}` |
+```bash
+curl -X POST https://your-domain.com/api/admin/accounts \
+  -H "X-Admin-Key: YOUR_ADMIN_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"name": "My Client", "twilio_sid": "AC...", "twilio_token": "...", "twilio_phone": "+15551234567"}'
+```
 
-### Email
+## Twilio Setup
 
-| Provider | Setup |
-|----------|-------|
-| SMTP | `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS` |
-| SendGrid | `SENDGRID_API_KEY` |
-| Mailgun | `MAILGUN_API_KEY`, `MAILGUN_DOMAIN` |
+1. Get a Twilio phone number
+2. Set the webhook URL to `https://your-domain.com/webhooks/sms/twilio`
+3. Add your credentials to `.env`
 
 ## API
 
-See [docs/API.md](docs/API.md)
+| Endpoint | Method | Auth | Description |
+|----------|--------|------|-------------|
+| `/api/contacts` | GET/POST | API Key | List or create contacts |
+| `/api/campaigns` | GET/POST | API Key | List or create campaigns |
+| `/api/campaigns/:id/send` | POST | API Key | Send a campaign |
+| `/api/conversations` | GET | API Key | List conversations |
+| `/api/conversations/:id` | GET | API Key | Get conversation with messages |
+| `/api/conversations/:id/reply` | POST | API Key | Reply to a conversation |
+| `/api/forms` | GET/POST | API Key | List or create forms |
+| `/api/forms/:key/submit` | POST | None | Public form submission |
+| `/api/admin/accounts` | GET/POST | Admin Key | Manage accounts |
+| `/webhooks/sms/twilio` | POST | None | Twilio inbound SMS |
 
 ## License
 
