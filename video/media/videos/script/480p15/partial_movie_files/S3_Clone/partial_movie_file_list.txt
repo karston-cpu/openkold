@@ -1,0 +1,7 @@
+# This file records the segment order used by Manim.
+file 'file:C:/Users/Owner/openkold/video/media/videos/script/480p15/partial_movie_files/S3_Clone/d29d3794b2b3875f8679d060095bd1b09e78910cc69cc143f93879ffaf5ff040.mp4'
+file 'file:C:/Users/Owner/openkold/video/media/videos/script/480p15/partial_movie_files/S3_Clone/823fd2e119567229542131ee3ec441d1ff98deda54f79680080f044e9fde6cce.mp4'
+file 'file:C:/Users/Owner/openkold/video/media/videos/script/480p15/partial_movie_files/S3_Clone/dd9009a56d01bc5cadb83aaf9141e71c6ff5cfc37115e6a3028fb9f8819d7217.mp4'
+file 'file:C:/Users/Owner/openkold/video/media/videos/script/480p15/partial_movie_files/S3_Clone/63f70f5a27c5987912ce09315057233aa96f94ddefc41e356f9d8c487c0ceb91.mp4'
+file 'file:C:/Users/Owner/openkold/video/media/videos/script/480p15/partial_movie_files/S3_Clone/7d828f18e7983c0d9a29989a53ae65538a1b904f52428956a2f1c2ff0dfccefa.mp4'
+file 'file:C:/Users/Owner/openkold/video/media/videos/script/480p15/partial_movie_files/S3_Clone/9ca16ac759bc562a225f36a3811114487a3d861f52cc642ffc21596d316484ca.mp4'

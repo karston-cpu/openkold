@@ -1,0 +1,12 @@
+# This file records the segment order used by Manim.
+file 'file:C:/Users/Owner/openkold/video/media/videos/script/480p15/partial_movie_files/S2_Features/40d0294f5d8703d70c7e473a25d885da4f39774e39e933fac7a9d3d9b8748a97.mp4'
+file 'file:C:/Users/Owner/openkold/video/media/videos/script/480p15/partial_movie_files/S2_Features/7121d78c17fa3fd3a3c3a8d960fad8a49a93f3aa7fb543eaba2a6221fe1e787f.mp4'
+file 'file:C:/Users/Owner/openkold/video/media/videos/script/480p15/partial_movie_files/S2_Features/d40379bb3cfa44bf71e323191f2349b51b7ebcfb127c8151eefef03f08b45840.mp4'
+file 'file:C:/Users/Owner/openkold/video/media/videos/script/480p15/partial_movie_files/S2_Features/4aa7c0c8b750bb6b85acea0b352d8fa761249a99e08662ef0c74a3f31dba7820.mp4'
+file 'file:C:/Users/Owner/openkold/video/media/videos/script/480p15/partial_movie_files/S2_Features/4ac6e012856a2e831c0bc330c59fb5dc2d2568b44653f3ddd2e8b8a489080bd1.mp4'
+file 'file:C:/Users/Owner/openkold/video/media/videos/script/480p15/partial_movie_files/S2_Features/8e57e9ce15ae816835bab41496ceb0f9d66e14a8df83e434c78d0d37f94133cb.mp4'
+file 'file:C:/Users/Owner/openkold/video/media/videos/script/480p15/partial_movie_files/S2_Features/13c425f5cfe67b3ee5d657f9e0f5ff985f0ceb69316e403df607f0767ba2ced6.mp4'
+file 'file:C:/Users/Owner/openkold/video/media/videos/script/480p15/partial_movie_files/S2_Features/5207fad7cfeb15420b412e945cb43a433c522f684d3b55cfae6c9be5542bf78c.mp4'
+file 'file:C:/Users/Owner/openkold/video/media/videos/script/480p15/partial_movie_files/S2_Features/0a1d4f1e653f2370f95389259bab57962178db0b4cf7114a973479565c7d7992.mp4'
+file 'file:C:/Users/Owner/openkold/video/media/videos/script/480p15/partial_movie_files/S2_Features/565ff78383055a7e0893e232715f912e0ce3b61ef1fc35777c743b570a4724a0.mp4'
+file 'file:C:/Users/Owner/openkold/video/media/videos/script/480p15/partial_movie_files/S2_Features/3e9e47294d24652c3b4591d636adfaf90b3e7b636faaadecb3f18e3fbed4a645.mp4'

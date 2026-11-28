@@ -1,0 +1,8 @@
+file 'media/videos/script/480p15/S1_Title.mp4'
+file 'media/videos/script/480p15/S2_Features.mp4'
+file 'media/videos/script/480p15/S3_Clone.mp4'
+file 'media/videos/script/480p15/S4_Configure.mp4'
+file 'media/videos/script/480p15/S5_Run.mp4'
+file 'media/videos/script/480p15/S6_UseIt.mp4'
+file 'media/videos/script/480p15/S7_Customize.mp4'
+file 'media/videos/script/480p15/S8_Outro.mp4'
