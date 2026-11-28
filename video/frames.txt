@@ -1,0 +1,17 @@
+file 'C:/Users/Owner/openkold/video/frames/01_landing.png'
+duration 5
+file 'C:/Users/Owner/openkold/video/frames/02_github.png'
+duration 4
+file 'C:/Users/Owner/openkold/video/frames/03_clone.png'
+duration 5
+file 'C:/Users/Owner/openkold/video/frames/04_env.png'
+duration 5
+file 'C:/Users/Owner/openkold/video/frames/05_docker.png'
+duration 5
+file 'C:/Users/Owner/openkold/video/frames/06_dashboard.png'
+duration 5
+file 'C:/Users/Owner/openkold/video/frames/07_conversation.png'
+duration 5
+file 'C:/Users/Owner/openkold/video/frames/08_outro.png'
+duration 4
+file 'C:/Users/Owner/openkold/video/frames/08_outro.png'

@@ -13,7 +13,7 @@ class S1_Title(Scene):
     def construct(self):
         self.camera.background_color = BG
 
-        title = Text("OpenKold", font_size=72, color=PRIMARY, weight=BOLD, font=MONO)
+        title = Text("KoldEmail CRM", font_size=72, color=PRIMARY, weight=BOLD, font=MONO)
         self.play(Write(title), run_time=1.5)
         self.wait(0.5)
 
@@ -71,7 +71,7 @@ class S3_Clone(Scene):
         prompt = Text("$ ", font_size=24, color=ACCENT, font=MONO)
         prompt.move_to(terminal.get_left() + RIGHT * 0.3)
 
-        cmd = Text("git clone github.com/karston-cpu/openkold", font_size=20, color=SECONDARY, font=MONO)
+        cmd = Text("git clone github.com/karston-cpu/koldemail", font_size=20, color=SECONDARY, font=MONO)
         cmd.next_to(prompt, RIGHT, buff=0.1)
 
         self.play(FadeIn(terminal), run_time=0.5)

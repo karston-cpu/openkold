@@ -1,15 +1,15 @@
 version: "3.8"
 
 services:
-  openkold:
+  koldemail:
     build: .
     ports:
       - "5000:5000"
     env_file:
       - .env
     volumes:
-      - openkold-data:/app/data
+      - koldemail-data:/app/data
     restart: unless-stopped
 
 volumes:
-  openkold-data:
+  koldemail-data:

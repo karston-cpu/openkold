@@ -10,7 +10,7 @@ from flask import Flask, request, jsonify, render_template_string, redirect, g
 app = Flask(__name__)
 app.secret_key = os.environ.get('SECRET_KEY', secrets.token_hex(32))
 
-DB_PATH = os.environ.get('DATABASE_URL', 'sqlite:///data/openkold.db').replace('sqlite:///', '')
+DB_PATH = os.environ.get('DATABASE_URL', 'sqlite:///data/koldemail.db').replace('sqlite:///', '')
 os.makedirs(os.path.dirname(DB_PATH) if os.path.dirname(DB_PATH) else 'data', exist_ok=True)
 
 # --- Database ---
@@ -524,7 +524,7 @@ def twilio_webhook():
 
 @app.get('/health')
 def health():
-    return jsonify({'ok': True, 'service': 'openkold', 'time': now_iso()})
+    return jsonify({'ok': True, 'service': 'koldemail', 'time': now_iso()})
 
 # --- Minimal UI ---
 
@@ -537,7 +537,7 @@ INDEX_HTML = '''<!DOCTYPE html>
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>OpenKold CRM</title>
+  <title>KoldEmail CRM CRM</title>
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body { font-family: system-ui, -apple-system, sans-serif; background: #0a0c12; color: #e4e7ef; }
@@ -554,7 +554,7 @@ INDEX_HTML = '''<!DOCTYPE html>
 </head>
 <body>
   <div class="container">
-    <h1>OpenKold CRM</h1>
+    <h1>KoldEmail CRM CRM</h1>
     <p class="subtitle">Self-hosted CRM with SMS campaigns, conversations, and form webhooks.</p>
     <div class="card">
       <h2>API Access</h2>
@@ -579,7 +579,7 @@ INDEX_HTML = '''<!DOCTYPE html>
     </div>
     <div class="card">
       <h2>Documentation</h2>
-      <p><a href="https://github.com/YOUR_USERNAME/openkold">GitHub</a> for full docs and setup.</p>
+      <p><a href="https://github.com/YOUR_USERNAME/koldemail">GitHub</a> for full docs and setup.</p>
     </div>
   </div>
 </body>

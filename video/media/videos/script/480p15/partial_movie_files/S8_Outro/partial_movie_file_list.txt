@@ -1,6 +1,6 @@
 # This file records the segment order used by Manim.
-file 'file:C:/Users/Owner/openkold/video/media/videos/script/480p15/partial_movie_files/S8_Outro/9b93d6fbaea1691f780e409102d459b7b4d365d6f4bd0bd0d9e03ef3fda41326.mp4'
-file 'file:C:/Users/Owner/openkold/video/media/videos/script/480p15/partial_movie_files/S8_Outro/3378dc2f486e5bd68fbf1b51c7c7cc19027f89f2aae8e91d368b53f58dafafac.mp4'
-file 'file:C:/Users/Owner/openkold/video/media/videos/script/480p15/partial_movie_files/S8_Outro/32ac844097ea22f8d8a37fdcf538a917b85d51012d57793689e7730d8112492e.mp4'
-file 'file:C:/Users/Owner/openkold/video/media/videos/script/480p15/partial_movie_files/S8_Outro/d922fc92476374292d5da112461bb90a4a2bddadf64ff32345d7e2adc6c325af.mp4'
-file 'file:C:/Users/Owner/openkold/video/media/videos/script/480p15/partial_movie_files/S8_Outro/dd06cf1e9fe49eb4a8cd00cd5a0f82a22c9d788f479afec862722a3fa1b9184f.mp4'
+file 'file:C:/Users/Owner/koldemail/video/media/videos/script/480p15/partial_movie_files/S8_Outro/9b93d6fbaea1691f780e409102d459b7b4d365d6f4bd0bd0d9e03ef3fda41326.mp4'
+file 'file:C:/Users/Owner/koldemail/video/media/videos/script/480p15/partial_movie_files/S8_Outro/3378dc2f486e5bd68fbf1b51c7c7cc19027f89f2aae8e91d368b53f58dafafac.mp4'
+file 'file:C:/Users/Owner/koldemail/video/media/videos/script/480p15/partial_movie_files/S8_Outro/32ac844097ea22f8d8a37fdcf538a917b85d51012d57793689e7730d8112492e.mp4'
+file 'file:C:/Users/Owner/koldemail/video/media/videos/script/480p15/partial_movie_files/S8_Outro/d922fc92476374292d5da112461bb90a4a2bddadf64ff32345d7e2adc6c325af.mp4'
+file 'file:C:/Users/Owner/koldemail/video/media/videos/script/480p15/partial_movie_files/S8_Outro/dd06cf1e9fe49eb4a8cd00cd5a0f82a22c9d788f479afec862722a3fa1b9184f.mp4'

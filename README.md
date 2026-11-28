@@ -1,9 +1,9 @@
-# OpenKold CRM
+# KoldEmail CRM CRM
 
 Self-hosted, open-source CRM for small businesses. SMS campaigns, 2-way conversations, form webhooks. Your data stays on your machine.
 
-[![Deploy on Railway](https://railway.app/button.svg)](https://railway.app/template/openkold)
-[![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/karston-cpu/openkold)
+[![Deploy on Railway](https://railway.app/button.svg)](https://railway.app/template/koldemail)
+[![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/karston-cpu/koldemail)
 
 ## Features
 
@@ -19,8 +19,8 @@ Self-hosted, open-source CRM for small businesses. SMS campaigns, 2-way conversa
 ### Docker (recommended)
 
 ```bash
-git clone https://github.com/karston-cpu/openkold.git
-cd openkold
+git clone https://github.com/karston-cpu/koldemail.git
+cd koldemail
 cp .env.example .env
 # Edit .env with your Twilio credentials
 docker compose up -d
@@ -31,8 +31,8 @@ Open http://localhost:5000
 ### Without Docker
 
 ```bash
-git clone https://github.com/karston-cpu/openkold.git
-cd openkold
+git clone https://github.com/karston-cpu/koldemail.git
+cd koldemail
 python -m venv .venv
 source .venv/bin/activate  # or .venv\Scripts\activate on Windows
 pip install -r requirements.txt

@@ -1,12 +1,12 @@
-# OpenKold Walkthrough Video
+# KoldEmail CRM Walkthrough Video
 
 ## Narrative Arc
 
-A new user discovers OpenKold, downloads it, and has it running in under 2 minutes. The video should feel fast, modern, and effortless — like "wow, that was easy."
+A new user discovers KoldEmail CRM, downloads it, and has it running in under 2 minutes. The video should feel fast, modern, and effortless — like "wow, that was easy."
 
 ## Scenes
 
-1. **Title** (3s) — "OpenKold" logo appears, tagline fades in
+1. **Title** (3s) — "KoldEmail CRM" logo appears, tagline fades in
 2. **What It Is** (5s) — Icons appear: contacts, SMS, conversations, webhooks
 3. **Get It** (5s) — Terminal: git clone command types out
 4. **Configure** (5s) — .env file appears, Twilio credentials fill in
@@ -25,7 +25,7 @@ A new user discovers OpenKold, downloads it, and has it running in under 2 minut
 
 ## Voiceover Script
 
-S1: "OpenKold. A self-hosted CRM that takes two minutes to set up."
+S1: "KoldEmail CRM. A self-hosted CRM that takes two minutes to set up."
 S2: "Contacts, SMS campaigns, two-way conversations, and form webhooks. All running on your own machine."
 S3: "Clone it from GitHub with one command."
 S4: "Copy the example environment file and add your Twilio credentials."
