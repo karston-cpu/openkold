@@ -1,10 +1,13 @@
 services:
   - type: web
     name: koldemail
-    runtime: docker
-    dockerfilePath: ./Dockerfile
+    runtime: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: python app/app.py
     plan: free
     healthCheckPath: /health
     envVars:
       - key: SECRET_KEY
         generateValue: true
+      - key: PYTHON_VERSION
+        value: "3.11"
