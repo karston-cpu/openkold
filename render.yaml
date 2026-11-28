@@ -1,0 +1,10 @@
+services:
+  - type: web
+    name: koldemail
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: SECRET_KEY
+        generateValue: true

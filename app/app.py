@@ -5,7 +5,7 @@ import secrets
 import requests
 from datetime import datetime, timezone
 from functools import wraps
-from flask import Flask, request, jsonify, render_template_string, redirect, g
+from flask import Flask, request, jsonify, render_template_string, redirect, g, session
 
 app = Flask(__name__)
 app.secret_key = os.environ.get('SECRET_KEY', secrets.token_hex(32))
@@ -113,7 +113,7 @@ init_db()
 # --- Auth ---
 
 def get_account():
-    key = request.headers.get('X-API-Key') or request.args.get('api_key') or ''
+    key = request.headers.get('X-API-Key') or request.args.get('api_key') or session.get('api_key') or ''
     if not key:
         return None
     c = db()
@@ -126,7 +126,9 @@ def require_auth(fn):
     def wrapper(*args, **kwargs):
         acct = get_account()
         if not acct:
-            return jsonify({'error': 'Invalid or missing API key. Pass X-API-Key header.'}), 401
+            if request.path.startswith('/api/'):
+                return jsonify({'error': 'Invalid or missing API key'}), 401
+            return redirect('/setup')
         g.account = acct
         return fn(*args, **kwargs)
     return wrapper
@@ -141,6 +143,12 @@ def require_admin(fn):
         return fn(*args, **kwargs)
     return wrapper
 
+def needs_setup():
+    c = db()
+    count = c.execute('SELECT COUNT(*) FROM accounts WHERE active=1').fetchone()[0]
+    c.close()
+    return count == 0
+
 # --- SMS Providers ---
 
 class SMSProvider:
@@ -152,7 +160,6 @@ class TwilioSMS(SMSProvider):
         self.sid = sid
         self.token = token
         self.from_phone = from_phone
-
     def send(self, to, body):
         if not all([self.sid, self.token, self.from_phone]):
             raise RuntimeError('Twilio not configured')
@@ -168,7 +175,6 @@ class SendivoSMS(SMSProvider):
     def __init__(self, key, base_url):
         self.key = key
         self.base_url = base_url or 'https://app.sendivo.io/api/v1'
-
     def send(self, to, body):
         if not self.key:
             raise RuntimeError('Sendivo not configured')
@@ -183,7 +189,6 @@ class SendivoSMS(SMSProvider):
 class WebhookSMS(SMSProvider):
     def __init__(self, url):
         self.url = url
-
     def send(self, to, body):
         if not self.url:
             raise RuntimeError('SMS webhook not configured')
@@ -216,6 +221,365 @@ def get_or_create_conversation(c, account_id, contact_id):
         return row
     c.execute('INSERT INTO conversations(account_id, contact_id, last_at) VALUES (?, ?, ?)', (account_id, contact_id, now_iso()))
     return c.execute('SELECT * FROM conversations WHERE id=last_insert_rowid()').fetchone()
+
+# --- Setup Wizard ---
+
+SETUP_HTML = '''<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>KoldEmail CRM — Setup</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: system-ui, -apple-system, sans-serif; background: #0a0c12; color: #e4e7ef; min-height: 100vh; display: flex; align-items: center; justify-content: center; }
+    .setup { max-width: 480px; width: 100%; padding: 20px; }
+    .logo { text-align: center; margin-bottom: 30px; }
+    .logo h1 { color: #8c72f5; font-size: 36px; }
+    .logo p { color: #a5aec0; margin-top: 5px; }
+    .card { background: #121622; border: 1px solid #ffffff17; border-radius: 16px; padding: 30px; }
+    .step { display: none; }
+    .step.active { display: block; }
+    .step h2 { color: #8c72f5; margin-bottom: 20px; font-size: 20px; }
+    .form-group { margin-bottom: 16px; }
+    label { display: block; margin-bottom: 6px; color: #a5aec0; font-size: 14px; }
+    input, textarea, select { width: 100%; padding: 12px; background: #0b0e17; border: 1px solid #ffffff20; border-radius: 8px; color: #fff; font-size: 15px; }
+    input:focus, textarea:focus { outline: none; border-color: #8c72f5; }
+    button { width: 100%; padding: 14px; background: #8c72f5; color: white; border: 0; border-radius: 8px; font-size: 16px; font-weight: 600; cursor: pointer; margin-top: 10px; }
+    button:hover { background: #7a62e5; }
+    .btn-secondary { background: transparent; border: 1px solid #8c72f5; color: #8c72f5; margin-top: 8px; }
+    .btn-secondary:hover { background: #8c72f510; }
+    .hint { font-size: 13px; color: #a5aec0; margin-top: 5px; }
+    .hint a { color: #8c72f5; }
+    .success { text-align: center; }
+    .success h2 { color: #39ff14; }
+    .api-key { background: #0b0e17; padding: 15px; border-radius: 8px; font-family: monospace; word-break: break-all; margin: 15px 0; color: #39ff14; }
+    .steps { display: flex; justify-content: center; gap: 8px; margin-bottom: 25px; }
+    .step-dot { width: 10px; height: 10px; border-radius: 50%; background: #333; }
+    .step-dot.active { background: #8c72f5; }
+    .step-dot.done { background: #39ff14; }
+  </style>
+</head>
+<body>
+  <div class="setup">
+    <div class="logo">
+      <h1>KoldEmail CRM</h1>
+      <p>Let's get you set up</p>
+    </div>
+    <div class="steps">
+      <div class="step-dot active" id="dot-1"></div>
+      <div class="step-dot" id="dot-2"></div>
+      <div class="step-dot" id="dot-3"></div>
+    </div>
+    <div class="card">
+      <div class="step active" id="step-1">
+        <h2>Welcome</h2>
+        <p style="color:#a5aec0;margin-bottom:20px">KoldEmail CRM is a self-hosted CRM for SMS campaigns and conversations. This wizard will get you running in under a minute.</p>
+        <button onclick="showStep(2)">Get Started</button>
+      </div>
+      <div class="step" id="step-2">
+        <h2>Your Account</h2>
+        <div class="form-group">
+          <label>Account name</label>
+          <input id="setup-name" placeholder="My Business">
+        </div>
+        <div class="form-group">
+          <label>SMS Provider</label>
+          <select id="setup-provider">
+            <option value="twilio">Twilio</option>
+            <option value="sendivo">Sendivo</option>
+            <option value="webhook">Generic Webhook</option>
+            <option value="none">Skip for now</option>
+          </select>
+        </div>
+        <button onclick="showStep(3)">Next</button>
+      </div>
+      <div class="step" id="step-3">
+        <h2>Twilio Credentials</h2>
+        <div id="twilio-fields">
+          <div class="form-group">
+            <label>Account SID</label>
+            <input id="setup-twilio-sid" placeholder="ACxxxxxxxxxxxxxxxxxxxxxxxx">
+            <div class="hint">Found in your <a href="https://console.twilio.com" target="_blank">Twilio Console</a></div>
+          </div>
+          <div class="form-group">
+            <label>Auth Token</label>
+            <input id="setup-twilio-token" type="password" placeholder="Your auth token">
+          </div>
+          <div class="form-group">
+            <label>Phone Number</label>
+            <input id="setup-twilio-phone" placeholder="+15551234567">
+            <div class="hint">Your Twilio phone number with country code</div>
+          </div>
+        </div>
+        <div id="sendivo-fields" style="display:none">
+          <div class="form-group">
+            <label>Sendivo API Key</label>
+            <input id="setup-sendivo-key" placeholder="Your Sendivo API key">
+          </div>
+        </div>
+        <div id="webhook-fields" style="display:none">
+          <div class="form-group">
+            <label>Webhook URL</label>
+            <input id="setup-webhook-url" placeholder="https://your-sms-service.com/send">
+            <div class="hint">POST {to, body} to this URL</div>
+          </div>
+        </div>
+        <button onclick="finishSetup()">Finish Setup</button>
+        <button class="btn-secondary" onclick="showStep(2)">Back</button>
+      </div>
+      <div class="step success" id="step-done">
+        <h2>You're all set!</h2>
+        <p style="color:#a5aec0;margin-bottom:15px">Your API key (save this — you'll need it for API access):</p>
+        <div class="api-key" id="api-key-display"></div>
+        <button onclick="location.reload()">Open Dashboard</button>
+      </div>
+    </div>
+  </div>
+  <script>
+    let currentStep = 1;
+    function showStep(n) {
+      document.querySelectorAll('.step').forEach(el => el.classList.remove('active'));
+      document.getElementById('step-' + n).classList.add('active');
+      document.querySelectorAll('.step-dot').forEach((el, i) => {
+        el.classList.remove('active', 'done');
+        if (i + 1 < n) el.classList.add('done');
+        if (i + 1 === n) el.classList.add('active');
+      });
+      currentStep = n;
+      const provider = document.getElementById('setup-provider').value;
+      document.getElementById('twilio-fields').style.display = provider === 'twilio' ? 'block' : 'none';
+      document.getElementById('sendivo-fields').style.display = provider === 'sendivo' ? 'block' : 'none';
+      document.getElementById('webhook-fields').style.display = provider === 'webhook' ? 'block' : 'none';
+    }
+    document.getElementById('setup-provider').addEventListener('change', () => {
+      const provider = document.getElementById('setup-provider').value;
+      document.getElementById('twilio-fields').style.display = provider === 'twilio' ? 'block' : 'none';
+      document.getElementById('sendivo-fields').style.display = provider === 'sendivo' ? 'block' : 'none';
+      document.getElementById('webhook-fields').style.display = provider === 'webhook' ? 'block' : 'none';
+    });
+    async function finishSetup() {
+      const name = document.getElementById('setup-name').value.trim();
+      if (!name) { alert('Enter an account name'); return; }
+      const provider = document.getElementById('setup-provider').value;
+      const body = { name };
+      if (provider === 'twilio') {
+        body.twilio_sid = document.getElementById('setup-twilio-sid').value;
+        body.twilio_token = document.getElementById('setup-twilio-token').value;
+        body.twilio_phone = document.getElementById('setup-twilio-phone').value;
+      } else if (provider === 'sendivo') {
+        body.sendivo_key = document.getElementById('setup-sendivo-key').value;
+      } else if (provider === 'webhook') {
+        body.sms_webhook_url = document.getElementById('setup-webhook-url').value;
+      }
+      const r = await fetch('/api/setup', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(body)
+      });
+      const d = await r.json();
+      if (d.api_key) {
+        document.getElementById('api-key-display').textContent = d.api_key;
+        document.querySelectorAll('.step').forEach(el => el.classList.remove('active'));
+        document.getElementById('step-done').classList.add('active');
+        document.querySelectorAll('.step-dot').forEach(el => el.classList.add('done'));
+      } else {
+        alert(d.error || 'Setup failed');
+      }
+    }
+  </script>
+</body>
+</html>'''
+
+@app.get('/setup')
+def setup_page():
+    if not needs_setup():
+        return redirect('/dashboard')
+    return render_template_string(SETUP_HTML)
+
+@app.post('/api/setup')
+def setup_api():
+    if not needs_setup():
+        return jsonify({'error': 'Already set up'}), 400
+    d = request.json or {}
+    name = d.get('name', '').strip()
+    if not name:
+        return jsonify({'error': 'Name required'}), 400
+    api_key = 'ok_' + secrets.token_urlsafe(24)
+    c = db()
+    c.execute('''INSERT INTO accounts(name, api_key, twilio_sid, twilio_token, twilio_phone,
+                 sendivo_key, sendivo_base, sms_webhook_url, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)''',
+              (name, api_key,
+               d.get('twilio_sid', ''), d.get('twilio_token', ''), d.get('twilio_phone', ''),
+               d.get('sendivo_key', ''), d.get('sendivo_base', ''), d.get('sms_webhook_url', ''),
+               now_iso()))
+    c.commit()
+    c.close()
+    session['api_key'] = api_key
+    return jsonify({'ok': True, 'api_key': api_key}), 201
+
+# --- Dashboard (requires auth) ---
+
+DASHBOARD_HTML = '''<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>KoldEmail CRM</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: system-ui, -apple-system, sans-serif; background: #0a0c12; color: #e4e7ef; }
+    .container { max-width: 1100px; margin: 0 auto; padding: 20px; }
+    h1 { color: #8c72f5; margin-bottom: 20px; }
+    .card { background: #121622; border: 1px solid #ffffff17; border-radius: 12px; padding: 20px; margin-bottom: 20px; }
+    .card h2 { margin-bottom: 15px; font-size: 18px; color: #8c72f5; }
+    table { width: 100%; border-collapse: collapse; }
+    th, td { padding: 10px; text-align: left; border-bottom: 1px solid #ffffff10; }
+    th { color: #8c72f5; font-weight: 600; font-size: 13px; }
+    td { font-size: 14px; }
+    input, textarea, select { width: 100%; padding: 10px; margin: 5px 0; background: #0b0e17; border: 1px solid #ffffff20; border-radius: 8px; color: #fff; }
+    button { padding: 10px 20px; background: #8c72f5; color: white; border: 0; border-radius: 8px; cursor: pointer; font-weight: 600; }
+    button:hover { background: #7a62e5; }
+    .tabs { display: flex; gap: 8px; margin-bottom: 20px; }
+    .tab { padding: 10px 20px; background: #121622; border: 1px solid #ffffff17; border-radius: 8px; cursor: pointer; color: #a5aec0; }
+    .tab.active { background: #8c72f5; color: white; }
+    .form-group { margin-bottom: 15px; }
+    label { display: block; margin-bottom: 5px; color: #a5aec0; font-size: 14px; }
+    .webhook-url { background: #0b0e17; padding: 12px; border-radius: 8px; font-family: monospace; word-break: break-all; font-size: 13px; color: #39ff14; }
+    .msg { padding: 8px 12px; border-radius: 8px; margin: 5px 0; max-width: 70%; }
+    .msg.in { background: #1a1a2e; }
+    .msg.out { background: #8c72f5; margin-left: auto; }
+    .msg-list { max-height: 300px; overflow-y: auto; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>KoldEmail CRM</h1>
+    <div class="tabs">
+      <div class="tab active" onclick="showTab('contacts')">Contacts</div>
+      <div class="tab" onclick="showTab('campaigns')">Campaigns</div>
+      <div class="tab" onclick="showTab('conversations')">Conversations</div>
+      <div class="tab" onclick="showTab('forms')">Forms</div>
+      <div class="tab" onclick="showTab('settings')">Settings</div>
+    </div>
+    <div id="contacts" class="tab-content">
+      <div class="card">
+        <h2>Add Contact</h2>
+        <div class="form-group"><label>Name</label><input id="c-name"></div>
+        <div class="form-group"><label>Phone</label><input id="c-phone"></div>
+        <div class="form-group"><label>Email</label><input id="c-email"></div>
+        <button onclick="addContact()">Add</button>
+      </div>
+      <div class="card">
+        <h2>Contacts</h2>
+        <table><thead><tr><th>Name</th><th>Phone</th><th>Email</th><th>Source</th></tr></thead><tbody id="contacts-list"></tbody></table>
+      </div>
+    </div>
+    <div id="campaigns" class="tab-content" style="display:none">
+      <div class="card">
+        <h2>New Campaign</h2>
+        <div class="form-group"><label>Name</label><input id="camp-name"></div>
+        <div class="form-group"><label>Message</label><textarea id="camp-msg" rows="3"></textarea></div>
+        <button onclick="createCampaign()">Create</button>
+      </div>
+      <div class="card">
+        <h2>Campaigns</h2>
+        <table><thead><tr><th>Name</th><th>Status</th><th>Sent</th><th>Created</th></tr></thead><tbody id="campaigns-list"></tbody></table>
+      </div>
+    </div>
+    <div id="conversations" class="tab-content" style="display:none">
+      <div class="card">
+        <h2>Conversations</h2>
+        <div id="conv-list"></div>
+      </div>
+    </div>
+    <div id="forms" class="tab-content" style="display:none">
+      <div class="card">
+        <h2>Create Form</h2>
+        <div class="form-group"><label>Form name</label><input id="form-name" placeholder="Contact Us"></div>
+        <div class="form-group"><label>Auto-reply message (optional)</label><input id="form-reply" placeholder="Thanks! We'll be in touch."></div>
+        <button onclick="createForm()">Create Form</button>
+      </div>
+      <div class="card">
+        <h2>Your Forms</h2>
+        <div id="forms-list"></div>
+      </div>
+    </div>
+    <div id="settings" class="tab-content" style="display:none">
+      <div class="card">
+        <h2>Account</h2>
+        <div id="account-info"></div>
+      </div>
+      <div class="card">
+        <h2>API Key</h2>
+        <div class="webhook-url" id="api-key-display"></div>
+        <p style="margin-top:10px;font-size:13px;color:#a5aec0">Use this in the X-API-Key header for API access.</p>
+      </div>
+    </div>
+  </div>
+  <script>
+    const apiKey = sessionStorage.getItem('koldemail_api_key') || '';
+    function showTab(id) {
+      document.querySelectorAll('.tab-content').forEach(el => el.style.display = 'none');
+      document.querySelectorAll('.tab').forEach(el => el.classList.remove('active'));
+      document.getElementById(id).style.display = 'block';
+      event.target.classList.add('active');
+    }
+    async function api(path, opts = {}) {
+      const r = await fetch('/api' + path, {headers: {'Content-Type': 'application/json', 'X-API-Key': apiKey}, ...opts});
+      return r.json();
+    }
+    async function loadContacts() {
+      const d = await api('/contacts');
+      document.getElementById('contacts-list').innerHTML = (d.contacts || []).map(c => `<tr><td>${c.name}</td><td>${c.phone}</td><td>${c.email}</td><td>${c.source}</td></tr>`).join('');
+    }
+    async function loadCampaigns() {
+      const d = await api('/campaigns');
+      document.getElementById('campaigns-list').innerHTML = (d.campaigns || []).map(c => `<tr><td>${c.name}</td><td>${c.status}</td><td>${c.sent_count}</td><td>${c.created_at.slice(0,10)}</td></tr>`).join('');
+    }
+    async function loadConversations() {
+      const d = await api('/conversations');
+      document.getElementById('conv-list').innerHTML = (d.conversations || []).map(c => `<div style="padding:10px;border-bottom:1px solid #ffffff10"><strong>${c.name || c.phone}</strong><br><span style="color:#a5aec0;font-size:13px">${c.last_message}</span></div>`).join('');
+    }
+    async function loadForms() {
+      const d = await api('/forms');
+      document.getElementById('forms-list').innerHTML = (d.forms || []).map(f => `<div style="padding:10px;border-bottom:1px solid #ffffff10"><strong>${f.name}</strong><br><div class="webhook-url" style="margin-top:5px">${f.url}</div></div>`).join('');
+    }
+    async function loadAccount() {
+      const d = await api('/me');
+      document.getElementById('account-info').innerHTML = `<strong>${d.name}</strong><br><span style="color:#a5aec0">${d.twilio_phone || 'No phone configured'}</span>`;
+      document.getElementById('api-key-display').textContent = apiKey;
+    }
+    async function addContact() {
+      await api('/contacts', {method: 'POST', body: JSON.stringify({name: document.getElementById('c-name').value, phone: document.getElementById('c-phone').value, email: document.getElementById('c-email').value})});
+      loadContacts();
+    }
+    async function createCampaign() {
+      await api('/campaigns', {method: 'POST', body: JSON.stringify({name: document.getElementById('camp-name').value, message: document.getElementById('camp-msg').value})});
+      loadCampaigns();
+    }
+    async function createForm() {
+      await api('/forms', {method: 'POST', body: JSON.stringify({name: document.getElementById('form-name').value, auto_reply: document.getElementById('form-reply').value})});
+      loadForms();
+    }
+    // Get API key from session
+    if (!apiKey) {
+      // Try to get it from the server session
+      fetch('/api/me').then(r => {
+        if (r.status === 401) location.href = '/setup';
+      });
+    } else {
+      loadContacts(); loadCampaigns(); loadConversations(); loadForms(); loadAccount();
+    }
+  </script>
+</body>
+</html>'''
+
+@app.get('/dashboard')
+@require_auth
+def dashboard():
+    return render_template_string(DASHBOARD_HTML)
 
 # --- Admin API ---
 
@@ -333,7 +697,6 @@ def form_submit(form_key):
         c.execute('INSERT INTO messages(conversation_id, direction, body, sent_at) VALUES (?, ?, ?, ?)',
                   (conv['id'], 'inbound', message, now_iso()))
     c.commit()
-    # Auto-reply if enabled
     auto_reply = form['auto_reply'] or form['acct_auto_reply']
     auto_reply_enabled = form['auto_reply_enabled'] or form['acct_auto_reply_enabled']
     if auto_reply and auto_reply_enabled and phone:
@@ -526,64 +889,13 @@ def twilio_webhook():
 def health():
     return jsonify({'ok': True, 'service': 'koldemail', 'time': now_iso()})
 
-# --- Minimal UI ---
+# --- Root ---
 
 @app.get('/')
 def index():
-    return render_template_string(INDEX_HTML)
-
-INDEX_HTML = '''<!DOCTYPE html>
-<html>
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>KoldEmail CRM CRM</title>
-  <style>
-    * { box-sizing: border-box; margin: 0; padding: 0; }
-    body { font-family: system-ui, -apple-system, sans-serif; background: #0a0c12; color: #e4e7ef; }
-    .container { max-width: 900px; margin: 0 auto; padding: 40px 20px; }
-    h1 { color: #8c72f5; text-align: center; margin-bottom: 10px; }
-    .subtitle { text-align: center; color: #a5aec0; margin-bottom: 30px; }
-    .card { background: #121622; border: 1px solid #ffffff17; border-radius: 12px; padding: 20px; margin-bottom: 20px; }
-    .card h2 { margin-bottom: 15px; font-size: 18px; color: #8c72f5; }
-    code { background: #0b0e17; padding: 2px 8px; border-radius: 6px; font-size: 14px; }
-    pre { background: #0b0e17; padding: 15px; border-radius: 8px; overflow-x: auto; margin: 10px 0; }
-    pre code { padding: 0; background: none; }
-    a { color: #8c72f5; }
-  </style>
-</head>
-<body>
-  <div class="container">
-    <h1>KoldEmail CRM CRM</h1>
-    <p class="subtitle">Self-hosted CRM with SMS campaigns, conversations, and form webhooks.</p>
-    <div class="card">
-      <h2>API Access</h2>
-      <p>Use the <code>X-API-Key</code> header with your account's API key.</p>
-      <pre><code>curl -H "X-API-Key: YOUR_API_KEY" https://your-domain.com/api/contacts</code></pre>
-    </div>
-    <div class="card">
-      <h2>Form Webhook</h2>
-      <p>Point any form to:</p>
-      <pre><code>POST /api/forms/YOUR_FORM_KEY/submit</code></pre>
-      <p>Fields: <code>name</code>, <code>phone</code>, <code>email</code>, <code>message</code></p>
-    </div>
-    <div class="card">
-      <h2>Twilio Webhook</h2>
-      <p>Set your Twilio phone number's webhook to:</p>
-      <pre><code>POST https://your-domain.com/webhooks/sms/twilio</code></pre>
-      <p>Each account uses its own Twilio number. Inbound SMS routes to the right account automatically.</p>
-    </div>
-    <div class="card">
-      <h2>Multi-Account</h2>
-      <p>Each sub-account gets its own API key and its own Twilio/Sendivo/SMS webhook settings. Contacts, campaigns, and conversations are fully isolated per account.</p>
-    </div>
-    <div class="card">
-      <h2>Documentation</h2>
-      <p><a href="https://github.com/YOUR_USERNAME/koldemail">GitHub</a> for full docs and setup.</p>
-    </div>
-  </div>
-</body>
-</html>'''
+    if needs_setup():
+        return redirect('/setup')
+    return redirect('/dashboard')
 
 if __name__ == '__main__':
     app.run(host='0.0.0.0', port=5000, debug=False)
