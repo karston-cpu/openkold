@@ -1,0 +1,235 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>OpenKold — Self-hosted CRM</title>
+  <meta name="description" content="Open-source, self-hosted CRM. SMS campaigns, 2-way conversations, form webhooks. Fork it, customize it with AI, deploy it anywhere.">
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    :root {
+      --bg: #0a0c12;
+      --card: #121622;
+      --accent: #8c72f5;
+      --accent-hover: #7a62e5;
+      --text: #e4e7ef;
+      --muted: #a5aec0;
+      --border: #ffffff17;
+    }
+    body { font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; background: var(--bg); color: var(--text); line-height: 1.6; }
+    .container { max-width: 960px; margin: 0 auto; padding: 40px 20px; }
+
+    /* Hero */
+    .hero { text-align: center; padding: 60px 0 40px; }
+    .hero h1 { font-size: 56px; font-weight: 800; color: var(--accent); letter-spacing: -1px; margin-bottom: 8px; }
+    .hero .tagline { font-size: 22px; color: var(--muted); margin-bottom: 8px; }
+    .hero .sub { font-size: 16px; color: var(--muted); opacity: 0.8; margin-bottom: 30px; }
+    .hero-btns { display: flex; gap: 12px; justify-content: center; flex-wrap: wrap; }
+    .btn { display: inline-flex; align-items: center; gap: 8px; padding: 14px 28px; border-radius: 10px; font-weight: 600; font-size: 16px; text-decoration: none; transition: all 0.2s; border: 1px solid transparent; }
+    .btn-primary { background: var(--accent); color: white; }
+    .btn-primary:hover { background: var(--accent-hover); transform: translateY(-1px); }
+    .btn-secondary { background: transparent; border-color: var(--accent); color: var(--accent); }
+    .btn-secondary:hover { background: var(--accent); color: white; }
+    .btn svg { width: 18px; height: 18px; }
+
+    /* Cards */
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 16px; padding: 32px; margin-bottom: 24px; }
+    .card h2 { color: var(--accent); margin-bottom: 16px; font-size: 22px; }
+    .card p, .card li { color: var(--muted); margin-bottom: 10px; }
+    .card ul { padding-left: 20px; }
+    .card strong { color: var(--text); }
+
+    /* Code */
+    code { background: #0b0e17; padding: 3px 8px; border-radius: 6px; font-family: 'SF Mono', Monaco, 'Cascadia Code', monospace; font-size: 13px; color: #a8e6a3; }
+    pre { background: #0b0e17; padding: 20px; border-radius: 12px; overflow-x: auto; margin: 12px 0; border: 1px solid var(--border); }
+    pre code { padding: 0; background: none; color: var(--text); }
+
+    /* Feature grid */
+    .features { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; margin-top: 20px; }
+    .feature { background: #0b0e17; padding: 24px; border-radius: 12px; border: 1px solid var(--border); }
+    .feature-icon { font-size: 28px; margin-bottom: 12px; }
+    .feature h3 { color: var(--text); margin-bottom: 8px; font-size: 16px; }
+    .feature p { color: var(--muted); font-size: 14px; margin: 0; }
+
+    /* Steps */
+    .steps { counter-reset: step; margin-top: 20px; }
+    .step { display: flex; gap: 16px; margin-bottom: 24px; }
+    .step-num { counter-increment: step; background: var(--accent); color: white; width: 32px; height: 32px; border-radius: 50%; display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: 14px; flex-shrink: 0; margin-top: 2px; }
+    .step-num::before { content: counter(step); }
+    .step h3 { color: var(--text); margin-bottom: 6px; font-size: 16px; }
+    .step p { color: var(--muted); font-size: 14px; margin: 0; }
+
+    /* Deploy buttons */
+    .deploy-btns { display: flex; gap: 12px; flex-wrap: wrap; margin: 16px 0; }
+    .deploy-btn { display: inline-flex; align-items: center; gap: 8px; padding: 12px 20px; border-radius: 8px; font-weight: 600; font-size: 14px; text-decoration: none; }
+    .deploy-railway { background: #0B0D0E; border: 1px solid var(--border); color: white; }
+    .deploy-render { background: #46E3B7; color: #0B0D0E; }
+
+    /* Comparison table */
+    table { width: 100%; border-collapse: collapse; margin-top: 16px; }
+    th, td { padding: 12px; text-align: left; border-bottom: 1px solid var(--border); }
+    th { color: var(--accent); font-weight: 600; font-size: 14px; }
+    td { color: var(--muted); font-size: 14px; }
+    td:first-child { color: var(--text); }
+    .check { color: #4ade80; }
+    .x { color: #ef4444; }
+
+    /* Footer */
+    footer { text-align: center; margin-top: 60px; padding-top: 30px; border-top: 1px solid var(--border); color: var(--muted); font-size: 14px; }
+    footer a { color: var(--accent); }
+
+    @media (max-width: 600px) {
+      .hero h1 { font-size: 36px; }
+      .hero .tagline { font-size: 18px; }
+      .card { padding: 20px; }
+      .features { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="hero">
+      <h1>OpenKold</h1>
+      <p class="tagline">Self-hosted CRM for small businesses.</p>
+      <p class="sub">SMS campaigns, 2-way conversations, form webhooks.<br>Your data stays on your machine. Fork it, customize it with AI, deploy it anywhere.</p>
+      <div class="hero-btns">
+        <a class="btn btn-primary" href="https://github.com/karston-cpu/openkold/fork">
+          <svg viewBox="0 0 16 16" fill="currentColor"><path d="M5 5.372v.878c0 .414.336.75.75.75h4.5a.75.75 0 0 0 .75-.75v-.878a2.25 2.25 0 1 1 1.5 0v.878a2.25 2.25 0 0 1-2.25 2.25h-1.5v2.128a2.251 2.251 0 1 1-1.5 0V8.5h-1.5A2.25 2.25 0 0 1 3.5 6.25v-.878a2.25 2.25 0 1 1 1.5 0ZM5 3.25a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Zm6.5 0a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Zm-6.5 7a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Z"/></svg>
+          Fork on GitHub
+        </a>
+        <a class="btn btn-secondary" href="https://github.com/karston-cpu/openkold/archive/refs/heads/main.zip">
+          <svg viewBox="0 0 16 16" fill="currentColor"><path d="M2.75 14A1.75 1.75 0 0 1 1 12.25v-2.5a.75.75 0 0 1 1.5 0v2.25c0 .138.112.25.25.25h10.5a.25.25 0 0 0 .25-.25v-2.5a.75.75 0 0 1 1.5 0v2.5A1.75 1.75 0 0 1 13.25 14Z"/><path d="M11.78 4.72a.749.749 0 1 1-1.06 1.06L8.75 3.811V9.5a.75.75 0 0 1-1.5 0V3.811L5.28 5.78a.749.749 0 1 1-1.06-1.06l3.25-3.25a.749.749 0 0 1 1.06 0Z"/></svg>
+          Download ZIP
+        </a>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Why OpenKold?</h2>
+      <div class="features">
+        <div class="feature">
+          <div class="feature-icon">📇</div>
+          <h3>Contacts</h3>
+          <p>Store and organize leads. Import from CSV or add via API.</p>
+        </div>
+        <div class="feature">
+          <div class="feature-icon">📤</div>
+          <h3>SMS Campaigns</h3>
+          <p>Send bulk SMS via Twilio or Sendivo. Track delivery.</p>
+        </div>
+        <div class="feature">
+          <div class="feature-icon">💬</div>
+          <h3>2-Way Conversations</h3>
+          <p>Reply to leads directly. Full conversation history.</p>
+        </div>
+        <div class="feature">
+          <div class="feature-icon">🔗</div>
+          <h3>Form Webhooks</h3>
+          <p>Pipe leads in from any form. Works with any website builder.</p>
+        </div>
+        <div class="feature">
+          <div class="feature-icon">👥</div>
+          <h3>Sub-Accounts</h3>
+          <p>Multiple clients, each with their own Twilio number.</p>
+        </div>
+        <div class="feature">
+          <div class="feature-icon">🔒</div>
+          <h3>Self-Hosted</h3>
+          <p>SQLite database. No external service required.</p>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Deploy Your Own</h2>
+      <p>One-click deploy to your favorite platform:</p>
+      <div class="deploy-btns">
+        <a class="deploy-btn deploy-railway" href="https://railway.app/template/openkold">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><path d="M0 0h24v24H0z" fill="none"/><path d="M12 2L2 7v10l10 5 10-5V7L12 2zm0 2.31l7.5 3.75L12 11.81 4.5 8.06 12 4.31zM4 9.69l7 3.5v6.62l-7-3.5V9.69zm9 10.12v-6.62l7-3.5v6.62l-7 3.5z"/></svg>
+          Deploy on Railway
+        </a>
+        <a class="deploy-btn deploy-render" href="https://render.com/deploy?repo=https://github.com/karston-cpu/openkold">
+          Deploy to Render
+        </a>
+      </div>
+      <p>Or run locally:</p>
+      <pre><code>git clone https://github.com/karston-cpu/openkold.git
+cd openkold
+cp .env.example .env
+# Add your Twilio credentials to .env
+docker compose up -d</code></pre>
+    </div>
+
+    <div class="card">
+      <h2>Connect Any Form</h2>
+      <p>Point any form to your instance. Works with any website builder:</p>
+      <pre><code>&lt;form action="https://your-domain.com/api/forms/YOUR_KEY/submit" method="POST"&gt;
+  &lt;input name="name" placeholder="Name"&gt;
+  &lt;input name="phone" placeholder="Phone"&gt;
+  &lt;input name="email" placeholder="Email"&gt;
+  &lt;textarea name="message"&gt;&lt;/textarea&gt;
+  &lt;button&gt;Send&lt;/button&gt;
+&lt;/form&gt;</code></pre>
+      <p style="margin-top:12px">Compatible with WordPress, Carrd, Webflow, Framer, Tally, Typeform, Zapier, and plain HTML.</p>
+    </div>
+
+    <div class="card">
+      <h2>How It Works</h2>
+      <div class="steps">
+        <div class="step">
+          <div class="step-num"></div>
+          <div>
+            <h3>Fork the repo</h3>
+            <p>Click "Fork on GitHub" to create your own copy. Modify it with your own AI or by hand.</p>
+          </div>
+        </div>
+        <div class="step">
+          <div class="step-num"></div>
+          <div>
+            <h3>Add your Twilio credentials</h3>
+            <p>Copy <code>.env.example</code> to <code>.env</code> and add your Twilio or Sendivo API keys.</p>
+          </div>
+        </div>
+        <div class="step">
+          <div class="step-num"></div>
+          <div>
+            <h3>Deploy</h3>
+            <p>Run with Docker on any VPS, or deploy to Railway/Render with one click.</p>
+          </div>
+        </div>
+        <div class="step">
+          <div class="step-num"></div>
+          <div>
+            <h3>Start collecting leads</h3>
+            <p>Create a form, get your webhook URL, add it to your website. Leads flow in automatically.</p>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>vs. GoHighLevel</h2>
+      <table>
+        <thead>
+          <tr><th></th><th>OpenKold</th><th>GoHighLevel</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Price</td><td class="check">Free forever</td><td>$97-497/mo</td></tr>
+          <tr><td>Your data</td><td class="check">On your machine</td><td>Their servers</td></tr>
+          <tr><td>Source code</td><td class="check">Full access</td><td class="x">Closed</td></tr>
+          <tr><td>Customize with AI</td><td class="check">Yes</td><td class="x">No</td></tr>
+          <tr><td>Sub-accounts</td><td class="check">Unlimited</td><td>Extra cost</td></tr>
+          <tr><td>2-way SMS</td><td class="check">Built in</td><td>Yes</td></tr>
+          <tr><td>Form webhooks</td><td class="check">Built in</td><td>Yes</td></tr>
+          <tr><td>Setup time</td><td class="check">5 minutes</td><td>Hours</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <footer>
+      <p>Open source under the <a href="https://github.com/karston-cpu/openkold/blob/main/LICENSE">MIT License</a>.</p>
+      <p><a href="https://github.com/karston-cpu/openkold">GitHub</a> · <a href="https://github.com/karston-cpu/openkold/issues">Report Issue</a></p>
+    </footer>
+  </div>
+</body>
+</html>
