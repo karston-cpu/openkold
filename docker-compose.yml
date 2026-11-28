@@ -1,0 +1,15 @@
+version: "3.8"
+
+services:
+  openkold:
+    build: .
+    ports:
+      - "5000:5000"
+    env_file:
+      - .env
+    volumes:
+      - openkold-data:/app/data
+    restart: unless-stopped
+
+volumes:
+  openkold-data:

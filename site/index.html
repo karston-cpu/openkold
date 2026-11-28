@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>OpenKold — Self-hosted CRM</title>
+  <meta name="description" content="Open-source, self-hosted CRM. Pipe leads from any form, send SMS/email campaigns, manage conversations. Your data stays on your machine.">
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; background: #0a0c12; color: #e4e7ef; line-height: 1.6; }
+    .container { max-width: 900px; margin: 0 auto; padding: 40px 20px; }
+    header { text-align: center; margin-bottom: 60px; }
+    h1 { font-size: 48px; color: #8c72f5; margin-bottom: 10px; }
+    .tagline { font-size: 20px; color: #a5aec0; margin-bottom: 30px; }
+    .btn { display: inline-block; padding: 14px 32px; background: #8c72f5; color: white; text-decoration: none; border-radius: 10px; font-weight: 600; font-size: 16px; margin: 5px; }
+    .btn:hover { background: #7a62e5; }
+    .btn.secondary { background: transparent; border: 1px solid #8c72f5; color: #8c72f5; }
+    .btn.secondary:hover { background: #8c72f510; }
+    .card { background: #121622; border: 1px solid #ffffff17; border-radius: 16px; padding: 30px; margin-bottom: 30px; }
+    .card h2 { color: #8c72f5; margin-bottom: 15px; font-size: 24px; }
+    .card h3 { color: #e4e7ef; margin-bottom: 10px; margin-top: 20px; font-size: 18px; }
+    .card p, .card li { color: #a5aec0; margin-bottom: 10px; }
+    .card ul { padding-left: 20px; }
+    code { background: #0b0e17; padding: 2px 8px; border-radius: 6px; font-family: 'SF Mono', Monaco, monospace; font-size: 14px; }
+    pre { background: #0b0e17; padding: 20px; border-radius: 10px; overflow-x: auto; margin: 15px 0; }
+    pre code { padding: 0; background: none; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 20px; margin-top: 20px; }
+    .feature { background: #0b0e17; padding: 20px; border-radius: 12px; border: 1px solid #ffffff10; }
+    .feature h3 { margin-top: 0; color: #8c72f5; }
+    .steps { counter-reset: step; }
+    .step { display: flex; margin-bottom: 20px; }
+    .step-num { counter-increment: step; background: #8c72f5; color: white; width: 30px; height: 30px; border-radius: 50%; display: flex; align-items: center; justify-content: center; font-weight: 700; margin-right: 15px; flex-shrink: 0; }
+    .step-num::before { content: counter(step); }
+    footer { text-align: center; margin-top: 60px; color: #666; font-size: 14px; }
+    a { color: #8c72f5; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <h1>OpenKold</h1>
+      <p class="tagline">Self-hosted CRM for small businesses.<br>Your data. Your machine. Your rules.</p>
+      <a class="btn" href="#download">Download</a>
+      <a class="btn secondary" href="https://github.com/YOUR_USERNAME/openkold">GitHub</a>
+    </header>
+
+    <div class="card">
+      <h2>What is OpenKold?</h2>
+      <p>OpenKold is an open-source CRM you run on your own machine or VPS. No subscriptions. No per-seat pricing. No data leaving your control.</p>
+      <div class="grid">
+        <div class="feature">
+          <h3>📇 Contacts</h3>
+          <p>Store and organize leads. Import from CSV or add via API.</p>
+        </div>
+        <div class="feature">
+          <h3>📤 Campaigns</h3>
+          <p>Send bulk SMS and email. Track delivery and replies.</p>
+        </div>
+        <div class="feature">
+          <h3>💬 Conversations</h3>
+          <p>Two-way messaging inbox. Reply to leads directly.</p>
+        </div>
+        <div class="feature">
+          <h3>🔗 Form Webhooks</h3>
+          <p>Pipe leads in from any website form. WordPress, Carrd, Webflow, anything.</p>
+        </div>
+      </div>
+    </div>
+
+    <div class="card" id="download">
+      <h2>Download</h2>
+      <p>Latest release: <strong>v0.1.0</strong></p>
+      <p>
+        <a class="btn" href="https://github.com/YOUR_USERNAME/openkold/archive/refs/heads/main.zip">Download ZIP</a>
+        <a class="btn secondary" href="https://github.com/YOUR_USERNAME/openkold">View on GitHub</a>
+      </p>
+      <h3>Or clone:</h3>
+      <pre><code>git clone https://github.com/YOUR_USERNAME/openkold.git</code></pre>
+    </div>
+
+    <div class="card">
+      <h2>Quick Start</h2>
+      <div class="steps">
+        <div class="step">
+          <div class="step-num"></div>
+          <div>
+            <h3>Install Docker</h3>
+            <p>Get Docker Desktop (Windows/Mac) or Docker Engine (Linux).</p>
+          </div>
+        </div>
+        <div class="step">
+          <div class="step-num"></div>
+          <div>
+            <h3>Download and configure</h3>
+            <pre><code>git clone https://github.com/YOUR_USERNAME/openkold.git
+cd openkold
+cp .env.example .env</code></pre>
+          </div>
+        </div>
+        <div class="step">
+          <div class="step-num"></div>
+          <div>
+            <h3>Add your providers</h3>
+            <p>Edit <code>.env</code> with your Twilio, Sendivo, SMTP, or SendGrid credentials.</p>
+          </div>
+        </div>
+        <div class="step">
+          <div class="step-num"></div>
+          <div>
+            <h3>Run</h3>
+            <pre><code>docker compose up -d</code></pre>
+            <p>Open <code>http://localhost:5000</code></p>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Connect Any Form</h2>
+      <p>Point any form to your OpenKold instance:</p>
+      <pre><code>&lt;form action="https://your-domain.com/api/forms/YOUR_FORM_KEY/submit" method="POST"&gt;
+  &lt;input name="name" placeholder="Name"&gt;
+  &lt;input name="phone" placeholder="Phone"&gt;
+  &lt;input name="email" placeholder="Email"&gt;
+  &lt;textarea name="message"&gt;&lt;/textarea&gt;
+  &lt;button&gt;Send&lt;/button&gt;
+&lt;/form&gt;</code></pre>
+      <p>Works with WordPress, Carrd, Webflow, Framer, Tally, Typeform, Zapier, and plain HTML.</p>
+    </div>
+
+    <div class="card">
+      <h2>Providers</h2>
+      <h3>SMS</h3>
+      <ul>
+        <li><strong>Twilio</strong> — industry standard</li>
+        <li><strong>Sendivo</strong> — high-volume SMS</li>
+        <li><strong>Generic HTTP</strong> — POST to any webhook</li>
+      </ul>
+      <h3>Email</h3>
+      <ul>
+        <li><strong>SMTP</strong> — any email provider</li>
+        <li><strong>SendGrid</strong> — high deliverability</li>
+        <li><strong>Mailgun</strong> — developer-friendly</li>
+      </ul>
+    </div>
+
+    <footer>
+      <p>OpenKold is open source under the MIT License.</p>
+      <p><a href="https://github.com/YOUR_USERNAME/openkold">GitHub</a> · <a href="https://github.com/YOUR_USERNAME/openkold/issues">Issues</a></p>
+    </footer>
+  </div>
+</body>
+</html>
