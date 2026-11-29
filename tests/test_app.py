@@ -14,6 +14,7 @@ os.environ['DATABASE_URL'] = 'sqlite:///' + os.path.join(TMP, 'test.db').replace
 os.environ['KOLDEMAIL_NO_WORKERS'] = '1'
 os.environ['SMTP_HOST'] = ''
 os.environ['SECRET_KEY'] = 'test'
+os.environ['TWILIO_VALIDATE'] = 'false'
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'app'))
 
 import app as A  # noqa: E402
@@ -368,9 +369,164 @@ def test_legacy_db_migration():
     print('MIGRATION TEST PASSED')
 
 
+def test_v2_features():
+    """Pipelines, calendars/booking, email campaigns + unsubscribe, merge, twilio signature."""
+    import time as _t
+    from datetime import datetime, timedelta, timezone
+    client = A.app.test_client()
+    login(client, 'owner@example.com') if 'owner@example.com' in CODES else None
+    if client.get('/api/me').status_code != 200:
+        client.post('/api/setup', json={'name': 'Kold Biz', 'email': 'owner@example.com'})
+        login(client, 'owner@example.com')
+    # make sure we are on the home account
+    client.post('/api/accounts/switch-back')
+
+    # --- pipelines / opportunities
+    pl = client.get('/api/pipelines').json['pipelines']
+    assert pl and [s['name'] for s in pl[0]['stages']][:2] == ['New Lead', 'Contacted']
+    pid = pl[0]['id']
+    s0, s1 = pl[0]['stages'][0]['id'], pl[0]['stages'][1]['id']
+    wf = client.post('/api/workflows', json={'name': 'stage', 'trigger_type': 'opportunity_stage_changed', 'status': 'published',
+                                             'trigger_config': {'pipeline_id': pid, 'stage_id': s1, 'allow_reentry': True},
+                                             'steps': [{'action': 'add_tag', 'config': {'tag': 'contacted-stage'}}]}).json['id']
+    r = client.post('/api/opportunities', json={'pipeline_id': pid, 'new_contact': {'first_name': 'Opp', 'last_name': 'Person', 'phone': '5559990000'}, 'value': '$2,500'})
+    assert r.status_code == 201, r.json
+    oid, ocid = r.json['id'], r.json['contact_id']
+    assert client.patch(f'/api/opportunities/{oid}', json={'stage_id': s1}).status_code == 200
+    _t.sleep(0.4)
+    drain_workflows()
+    tags = [t['name'] for t in client.get(f'/api/contacts/{ocid}').json['tags']]
+    assert 'contacted-stage' in tags, tags
+    ops = client.get(f'/api/opportunities?pipeline_id={pid}').json['opportunities']
+    assert ops[0]['value'] == 2500 and ops[0]['stage_name'] == 'Contacted'
+    assert client.get('/api/contacts', query_string={'filters': json.dumps([{'field': 'opportunity_stage', 'operator': 'is', 'value': str(s1)}])}).json['total'] == 1
+    r = client.post('/api/merge-fields/preview', json={'text': '{{opportunity.name}} {{opportunity.value}} {{opportunity.stage}}', 'contact_id': ocid}).json
+    assert r['rendered'] == 'Opp Person 2,500 Contacted', r
+    # stages edit: rename, add, remove stage with deal -> moves to first
+    stages = client.get('/api/pipelines').json['pipelines'][0]['stages']
+    new = [{'id': stages[0]['id'], 'name': 'Fresh'}] + [{'id': s['id'], 'name': s['name']} for s in stages[2:]] + [{'name': 'Lost Cause'}]
+    p2 = client.patch(f'/api/pipelines/{pid}', json={'stages': new}).json['pipeline']
+    assert p2['stages'][0]['name'] == 'Fresh' and p2['stages'][-1]['name'] == 'Lost Cause' and p2['stages'][0]['open_count'] == 1
+    # workflow action creates/moves opportunity
+    wfo = client.post('/api/workflows', json={'name': 'to pipe', 'trigger_type': 'manual', 'status': 'published',
+                                              'steps': [{'action': 'opportunity', 'config': {'pipeline_id': pid, 'stage_id': p2['stages'][1]['id'], 'value': '99'}}]}).json['id']
+    cid2 = client.post('/api/contacts', json={'first_name': 'Wf', 'phone': '5559990001'}).json['id']
+    client.post('/api/contacts/bulk', json={'action': 'add_to_workflow', 'workflow_id': wfo, 'contact_ids': [cid2]})
+    drain_workflows()
+    o2 = client.get(f'/api/opportunities?contact_id={cid2}').json['opportunities']
+    assert len(o2) == 1 and o2[0]['value'] == 99 and o2[0]['stage_id'] == p2['stages'][1]['id'], o2
+    assert client.patch(f'/api/opportunities/{oid}', json={'status': 'won'}).status_code == 200
+    assert client.get(f'/api/opportunities?pipeline_id={pid}&status=won').json['opportunities'][0]['id'] == oid
+
+    # --- calendars / booking
+    r = client.post('/api/calendars', json={'name': 'Free Estimate', 'duration': 30, 'slot_interval': 30, 'min_notice_minutes': 0, 'days_ahead': 7,
+                                            'timezone': 'America/Chicago', 'availability': {d: [['00:00', '23:59']] for d in ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun']}})
+    assert r.status_code == 201, r.json
+    cal = r.json['calendar']
+    slug = cal['slug']
+    pub = A.app.test_client()
+    info = pub.get(f'/api/public/calendars/{slug}').json
+    assert info['name'] == 'Free Estimate' and len(info['slots']) > 40
+    slot = info['slots'][3]
+    SENT.clear()
+    r = pub.post(f'/api/public/calendars/{slug}/book', json={'start_at': slot, 'first_name': 'Booker', 'phone': '5558887777', 'email': 'b@x.com'})
+    assert r.status_code == 200, r.json
+    r2 = pub.post(f'/api/public/calendars/{slug}/book', json={'start_at': slot, 'first_name': 'Late', 'phone': '5558887776'})
+    assert r2.status_code == 409  # double booking blocked
+    assert slot not in pub.get(f'/api/public/calendars/{slug}').json['slots']
+    assert pub.get(f'/book/{slug}').status_code == 200
+    _t.sleep(0.6)
+    assert any('5558887777' in to for to, _ in SENT) and 'booked' in SENT[-1][1], SENT
+    bk = client.get('/api/contacts?q=Booker').json['contacts'][0]
+    appts = client.get(f"/api/appointments?contact_id={bk['id']}").json['appointments']
+    assert len(appts) == 1 and appts[0]['status'] == 'confirmed'
+    r = client.post('/api/merge-fields/preview', json={'text': '{{appointment.calendar}} {{appointment.cancel_link}}', 'contact_id': bk['id']}).json
+    assert r['rendered'].startswith('Free Estimate http') and '/appointments/' in r['rendered']
+    assert client.get('/api/contacts', query_string={'filters': json.dumps([{'field': 'has_appointment', 'operator': 'is', 'value': 'true'}])}).json['total'] == 1
+    # before-appointment wait
+    wfr = client.post('/api/workflows', json={'name': 'remind', 'trigger_type': 'manual', 'status': 'published', 'steps': [
+        {'action': 'wait', 'config': {'mode': 'before_appointment', 'minutes': 30}}, {'action': 'add_tag', 'config': {'tag': 'reminded'}}]}).json['id']
+    client.post('/api/contacts/bulk', json={'action': 'add_to_workflow', 'workflow_id': wfr, 'contact_ids': [bk['id']]})
+    drain_workflows()
+    c = A.db()
+    e = c.execute('SELECT * FROM workflow_enrollments WHERE workflow_id=?', (wfr,)).fetchone()
+    expected = A.parse_iso(appts[0]['start_at']) - timedelta(minutes=30)
+    assert A.parse_iso(e['next_run_at']) == expected or e['current_step'] == 1, dict(e)
+    c.close()
+    # cancel via public manage link
+    token = A.db().execute('SELECT cancel_token FROM appointments WHERE id=?', (appts[0]['id'],)).fetchone()[0]
+    assert pub.post(f'/appointments/{token}').status_code == 200
+    assert client.get(f"/api/appointments?contact_id={bk['id']}").json['appointments'][0]['status'] == 'cancelled'
+    assert slot in pub.get(f'/api/public/calendars/{slug}').json['slots']
+    # manual appointment + conflict
+    start = A.parse_iso(info['slots'][10])
+    r = client.post('/api/appointments', json={'calendar_id': cal['id'], 'contact_id': bk['id'], 'start_at': A.to_iso(start), 'send_confirmation': False})
+    assert r.status_code == 201
+    r = client.post('/api/appointments', json={'calendar_id': cal['id'], 'contact_id': bk['id'], 'start_at': A.to_iso(start + timedelta(minutes=10)), 'send_confirmation': False})
+    assert r.status_code == 409
+
+    # --- email campaign + unsubscribe + open tracking
+    EMAILS = []
+    A.send_email = lambda to, subject, body, **kw: EMAILS.append((to, subject, body, kw)) or True
+    try:
+        ids = [client.post('/api/contacts', json={'first_name': n, 'email': f'{n.lower()}@mail.com', 'tags': 'newsletter'}).json['id'] for n in ('Em1', 'Em2')]
+        r = client.post('/api/campaigns', json={'name': 'News', 'channel': 'email', 'subject': 'Hi {{contact.first_name}}', 'message': 'Body for {{contact.first_name}}',
+                                                'audience': {'type': 'tag', 'tag': 'newsletter'}})
+        assert r.status_code == 201, r.json
+        assert client.post('/api/campaigns', json={'name': 'x', 'channel': 'email', 'message': 'y', 'audience': {'type': 'all'}}).status_code == 400
+        client.post(f"/api/campaigns/{r.json['id']}/send")
+        run_workers()
+        assert sorted(e[1] for e in EMAILS) == ['Hi Em1', 'Hi Em2'], EMAILS
+        kw = EMAILS[0][3]
+        assert 'List-Unsubscribe' in kw['headers'] and '/u/' in EMAILS[0][2]
+        import re as _re
+        pix = _re.search(r'(/e/o/\d+/\w+\.gif)', kw['html']).group(1)
+        assert pub.get(pix).status_code == 200
+        a = client.get(f"/api/campaigns/{r.json['id']}/analytics").json
+        assert a['sent'] == 2 and a['opened'] == 1 and a['open_rate'] == 50.0, a
+        unsub = _re.search(r'(/u/\d+/\w+)', EMAILS[0][2]).group(1)
+        assert pub.get(unsub.rsplit('/', 1)[0] + '/bad').status_code == 404
+        assert pub.post(unsub).status_code == 200
+        uid = int(unsub.split('/')[2])
+        assert client.get(f'/api/contacts/{uid}').json['contact']['email_dnd'] == 1
+        r = client.post(f'/api/contacts/{uid}/email', json={'subject': 's', 'body': 'b'})
+        assert r.status_code == 400 and 'unsubscribed' in r.json['error']
+        th = client.get(f'/api/contacts/{uid}').json['messages']
+        assert th[-1]['channel'] == 'email' and th[-1]['subject'].startswith('Hi ')
+    finally:
+        A.send_email = fake_email
+
+    # --- duplicates + merge
+    a1 = client.post('/api/contacts', json={'first_name': 'Dup', 'phone': '5551230000', 'tags': 'a'}).json['id']
+    a2 = client.post('/api/contacts', json={'first_name': 'Dup', 'last_name': 'Two', 'phone': '5551230000', 'email': 'dup@x.com', 'tags': 'b', 'allow_duplicate': True}).json['id']
+    client.post(f'/api/contacts/{a2}/notes', json={'body': 'note on dup2'})
+    groups = client.get('/api/contacts/duplicates').json['groups']
+    g1 = next(g for g in groups if g['match'] == 'phone' and g['value'] == '+15551230000')
+    assert {x['id'] for x in g1['contacts']} == {a1, a2}
+    r = client.post('/api/contacts/merge', json={'primary_id': a1, 'ids': [a2]})
+    assert r.status_code == 200 and r.json['merged'] == 1, r.json
+    m = client.get(f'/api/contacts/{a1}').json
+    assert m['contact']['email'] == 'dup@x.com' and m['contact']['last_name'] == 'Two' and m['contact']['name'] == 'Dup Two'
+    assert sorted(t['name'] for t in m['tags']) == ['a', 'b'] and m['notes'][0]['body'] == 'note on dup2'
+    assert client.get(f'/api/contacts/{a2}').status_code == 404
+
+    # --- twilio signature validation
+    os.environ['TWILIO_VALIDATE'] = 'true'
+    import base64, hmac as _h
+    url = 'http://localhost/webhooks/sms/twilio'
+    params = {'From': '+15557770000', 'To': '+15552223333', 'Body': 'hello sig'}
+    good = base64.b64encode(_h.new(b'secrettoken', (url + ''.join(k + params[k] for k in sorted(params))).encode(), 'sha1').digest()).decode()
+    assert pub.post('/webhooks/sms/twilio', data=params, headers={'X-Twilio-Signature': 'bad'}).status_code == 403
+    assert pub.post('/webhooks/sms/twilio', data=params).status_code == 403
+    assert pub.post('/webhooks/sms/twilio', data=params, headers={'X-Twilio-Signature': good}).status_code == 200
+    assert client.get('/api/contacts?q=5557770000').json['total'] == 1
+    print('V2 TESTS PASSED')
+
+
 if __name__ == '__main__':
     try:
         test_everything()
+        test_v2_features()
         test_legacy_db_migration()
     finally:
         shutil.rmtree(TMP, ignore_errors=True)

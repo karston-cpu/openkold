@@ -174,6 +174,11 @@ CREATE TABLE IF NOT EXISTS tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, contact_
 CREATE TABLE IF NOT EXISTS activity_log (id INTEGER PRIMARY KEY AUTOINCREMENT, contact_id INTEGER NOT NULL, account_id INTEGER NOT NULL, type TEXT NOT NULL, detail TEXT DEFAULT '', created_at TEXT NOT NULL, FOREIGN KEY(contact_id) REFERENCES contacts(id), FOREIGN KEY(account_id) REFERENCES accounts(id));
 CREATE TABLE IF NOT EXISTS blocked_numbers (id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL, phone TEXT NOT NULL, reason TEXT DEFAULT 'STOP', created_at TEXT NOT NULL, FOREIGN KEY(account_id) REFERENCES accounts(id));
 CREATE TABLE IF NOT EXISTS custom_field_defs (id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL, field_key TEXT NOT NULL, label TEXT NOT NULL, field_type TEXT DEFAULT 'text', options TEXT DEFAULT '[]', position INTEGER DEFAULT 0, created_at TEXT NOT NULL, UNIQUE(account_id, field_key), FOREIGN KEY(account_id) REFERENCES accounts(id));
+CREATE TABLE IF NOT EXISTS pipelines (id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL, name TEXT NOT NULL, position INTEGER DEFAULT 0, created_at TEXT NOT NULL, FOREIGN KEY(account_id) REFERENCES accounts(id));
+CREATE TABLE IF NOT EXISTS pipeline_stages (id INTEGER PRIMARY KEY AUTOINCREMENT, pipeline_id INTEGER NOT NULL, account_id INTEGER NOT NULL, name TEXT NOT NULL, position INTEGER DEFAULT 0, created_at TEXT NOT NULL, FOREIGN KEY(pipeline_id) REFERENCES pipelines(id));
+CREATE TABLE IF NOT EXISTS opportunities (id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL, pipeline_id INTEGER NOT NULL, stage_id INTEGER NOT NULL, contact_id INTEGER NOT NULL, name TEXT NOT NULL, value REAL DEFAULT 0, status TEXT DEFAULT 'open', source TEXT DEFAULT '', notes TEXT DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT DEFAULT '', stage_changed_at TEXT DEFAULT '', FOREIGN KEY(account_id) REFERENCES accounts(id), FOREIGN KEY(pipeline_id) REFERENCES pipelines(id), FOREIGN KEY(stage_id) REFERENCES pipeline_stages(id), FOREIGN KEY(contact_id) REFERENCES contacts(id));
+CREATE TABLE IF NOT EXISTS calendars (id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL, name TEXT NOT NULL, slug TEXT UNIQUE NOT NULL, description TEXT DEFAULT '', duration INTEGER DEFAULT 30, slot_interval INTEGER DEFAULT 30, buffer_minutes INTEGER DEFAULT 0, min_notice_minutes INTEGER DEFAULT 120, days_ahead INTEGER DEFAULT 30, timezone TEXT DEFAULT '', availability TEXT DEFAULT '{}', confirmation_sms TEXT DEFAULT '', notify_owner INTEGER DEFAULT 1, active INTEGER DEFAULT 1, created_at TEXT NOT NULL, FOREIGN KEY(account_id) REFERENCES accounts(id));
+CREATE TABLE IF NOT EXISTS appointments (id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL, calendar_id INTEGER NOT NULL, contact_id INTEGER NOT NULL, title TEXT DEFAULT '', start_at TEXT NOT NULL, end_at TEXT NOT NULL, status TEXT DEFAULT 'confirmed', notes TEXT DEFAULT '', source TEXT DEFAULT 'manual', cancel_token TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT DEFAULT '', FOREIGN KEY(account_id) REFERENCES accounts(id), FOREIGN KEY(calendar_id) REFERENCES calendars(id), FOREIGN KEY(contact_id) REFERENCES contacts(id));
 CREATE TABLE IF NOT EXISTS import_jobs (id TEXT PRIMARY KEY, account_id INTEGER NOT NULL, filename TEXT DEFAULT '', delimiter TEXT DEFAULT ',', headers TEXT DEFAULT '[]', total_rows INTEGER DEFAULT 0, status TEXT DEFAULT 'uploaded', options TEXT DEFAULT '{}', processed INTEGER DEFAULT 0, created INTEGER DEFAULT 0, updated INTEGER DEFAULT 0, skipped INTEGER DEFAULT 0, errors TEXT DEFAULT '[]', created_at TEXT NOT NULL, finished_at TEXT DEFAULT '', FOREIGN KEY(account_id) REFERENCES accounts(id));
 '''
 
@@ -195,15 +200,16 @@ MIGRATION_COLUMNS = {
         'address1': "TEXT DEFAULT ''", 'city': "TEXT DEFAULT ''", 'state': "TEXT DEFAULT ''",
         'postal_code': "TEXT DEFAULT ''", 'country': "TEXT DEFAULT ''", 'website': "TEXT DEFAULT ''",
         'date_of_birth': "TEXT DEFAULT ''", 'timezone': "TEXT DEFAULT ''",
-        'updated_at': "TEXT DEFAULT ''", 'last_activity_at': "TEXT DEFAULT ''",
+        'updated_at': "TEXT DEFAULT ''", 'last_activity_at': "TEXT DEFAULT ''", 'email_dnd': 'INTEGER DEFAULT 0',
     },
     'campaigns': {
         'scheduled_at': "TEXT DEFAULT ''", 'started_at': "TEXT DEFAULT ''", 'completed_at': "TEXT DEFAULT ''",
         'next_batch_at': "TEXT DEFAULT ''", 'failed_count': 'INTEGER DEFAULT 0', 'total_count': 'INTEGER DEFAULT 0',
+        'channel': "TEXT DEFAULT 'sms'", 'subject': "TEXT DEFAULT ''",
     },
-    'campaign_contacts': {'error': "TEXT DEFAULT ''"},
+    'campaign_contacts': {'error': "TEXT DEFAULT ''", 'message_id': 'INTEGER DEFAULT NULL'},
     'workflow_enrollments': {'next_run_at': "TEXT DEFAULT ''"},
-    'messages': {'status': "TEXT DEFAULT ''", 'error': "TEXT DEFAULT ''"},
+    'messages': {'status': "TEXT DEFAULT ''", 'error': "TEXT DEFAULT ''", 'channel': "TEXT DEFAULT 'sms'", 'subject': "TEXT DEFAULT ''", 'opened_at': "TEXT DEFAULT ''"},
     'templates': {'updated_at': "TEXT DEFAULT ''"},
 }
 
@@ -234,6 +240,14 @@ CREATE INDEX IF NOT EXISTS idx_tasks ON tasks(contact_id, done);
 CREATE INDEX IF NOT EXISTS idx_activity ON activity_log(contact_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_blocked ON blocked_numbers(account_id, phone);
 CREATE INDEX IF NOT EXISTS idx_cf_defs ON custom_field_defs(account_id);
+CREATE INDEX IF NOT EXISTS idx_pipelines ON pipelines(account_id);
+CREATE INDEX IF NOT EXISTS idx_stages ON pipeline_stages(pipeline_id, position);
+CREATE INDEX IF NOT EXISTS idx_opps_account ON opportunities(account_id, pipeline_id, status);
+CREATE INDEX IF NOT EXISTS idx_opps_contact ON opportunities(contact_id);
+CREATE INDEX IF NOT EXISTS idx_calendars ON calendars(account_id);
+CREATE INDEX IF NOT EXISTS idx_appts_cal ON appointments(calendar_id, start_at);
+CREATE INDEX IF NOT EXISTS idx_appts_contact ON appointments(contact_id, start_at);
+CREATE INDEX IF NOT EXISTS idx_appts_account ON appointments(account_id, start_at);
 '''
 
 
@@ -523,6 +537,8 @@ def delete_contacts(c, account_id, ids):
             continue
         ph = ','.join('?' * len(own))
         c.execute(f'DELETE FROM contact_tags WHERE contact_id IN ({ph})', own)
+        c.execute(f'DELETE FROM opportunities WHERE contact_id IN ({ph})', own)
+        c.execute(f'DELETE FROM appointments WHERE contact_id IN ({ph})', own)
         c.execute(f'DELETE FROM notes WHERE contact_id IN ({ph})', own)
         c.execute(f'DELETE FROM tasks WHERE contact_id IN ({ph})', own)
         c.execute(f'DELETE FROM activity_log WHERE contact_id IN ({ph})', own)
@@ -632,11 +648,26 @@ def compile_condition(cond):
         if op == 'is_not_empty':
             return 'EXISTS (SELECT 1 FROM contact_tags ct WHERE ct.contact_id=contacts.id)', []
         raise ValueError(f'Operator "{op}" is not valid for tags')
-    if field == 'dnd':
+    if field in ('dnd', 'email_dnd'):
         want = 1 if val.lower() in TRUE_WORDS else 0
         if op == 'is_not':
             want = 1 - want
-        return 'COALESCE(contacts.dnd,0)=?', [want]
+        return f'COALESCE(contacts.{field},0)=?', [want]
+    if field in ('opportunity_stage', 'opportunity_status', 'pipeline'):
+        col = {'opportunity_stage': 'stage_id', 'opportunity_status': 'status', 'pipeline': 'pipeline_id'}[field]
+        sub = f'EXISTS (SELECT 1 FROM opportunities o WHERE o.contact_id=contacts.id AND o.{col}=?)'
+        v = val if col == 'status' else (int(val) if val.isdigit() else -1)
+        if op in ('is', 'has_tag', 'contains'):
+            return sub, [v]
+        if op in ('is_not', 'not_has_tag', 'not_contains'):
+            return 'NOT ' + sub, [v]
+        raise ValueError(f'Operator "{op}" is not valid for {field}')
+    if field == 'has_appointment':
+        sub = ("EXISTS (SELECT 1 FROM appointments a WHERE a.contact_id=contacts.id AND a.status!='cancelled' AND a.start_at>=?)")
+        want = val.lower() in TRUE_WORDS
+        if op == 'is_not':
+            want = not want
+        return (sub if want else 'NOT ' + sub), [now_iso()]
     if field == 'replied':
         sub = ("EXISTS (SELECT 1 FROM conversations cv JOIN messages m ON m.conversation_id=cv.id "
                "WHERE cv.contact_id=contacts.id AND m.direction='inbound')")
@@ -788,6 +819,33 @@ def build_merge_context(c, account, contact=None, user=None):
             ctx['contact.tags'] = ', '.join(t['name'] for t in tags)
         for k, v in jloads(cd.get('custom_fields'), {}).items():
             ctx['contact.' + str(k).lower()] = '' if v is None else v
+    if contact is not None and dict(contact).get('id'):
+        cid = dict(contact)['id']
+        tzc = tz_for(account) if account is not None else timezone.utc
+        appt = c.execute("SELECT a.*, cal.name AS calendar_name, cal.timezone AS cal_tz FROM appointments a JOIN calendars cal ON cal.id=a.calendar_id "
+                         "WHERE a.contact_id=? AND a.status!='cancelled' AND a.start_at>=? ORDER BY a.start_at LIMIT 1", (cid, now_iso())).fetchone()
+        if appt is None:
+            appt = c.execute("SELECT a.*, cal.name AS calendar_name, cal.timezone AS cal_tz FROM appointments a JOIN calendars cal ON cal.id=a.calendar_id "
+                             "WHERE a.contact_id=? ORDER BY a.start_at DESC LIMIT 1", (cid,)).fetchone()
+        if appt is not None:
+            try:
+                from zoneinfo import ZoneInfo
+                atz = ZoneInfo(appt['cal_tz']) if appt['cal_tz'] else tzc
+            except Exception:
+                atz = tzc
+            st = parse_iso(appt['start_at']).astimezone(atz)
+            ctx.update({'appointment.title': appt['title'] or appt['calendar_name'], 'appointment.calendar': appt['calendar_name'],
+                        'appointment.start_date': st.strftime('%A, %B %d, %Y').replace(' 0', ' '),
+                        'appointment.start_time': st.strftime('%I:%M %p').lstrip('0') + ' ' + (st.tzname() or ''),
+                        'appointment.date_time': st.strftime('%a %b %d at %I:%M %p').replace(' 0', ' ') + ' ' + (st.tzname() or ''),
+                        'appointment.status': appt['status'],
+                        'appointment.cancel_link': f"{BASE_URL or 'http://localhost:5000'}/appointments/{appt['cancel_token']}"})
+        opp = c.execute('SELECT o.*, p.name AS pipeline_name, s.name AS stage_name FROM opportunities o JOIN pipelines p ON p.id=o.pipeline_id '
+                        'JOIN pipeline_stages s ON s.id=o.stage_id WHERE o.contact_id=? ORDER BY (o.status=\'open\') DESC, o.updated_at DESC LIMIT 1', (cid,)).fetchone()
+        if opp is not None:
+            ctx.update({'opportunity.name': opp['name'], 'opportunity.value': f"{opp['value']:,.2f}".rstrip('0').rstrip('.') if opp['value'] else '0',
+                        'opportunity.stage': opp['stage_name'], 'opportunity.pipeline': opp['pipeline_name'], 'opportunity.status': opp['status'],
+                        'opportunity.source': opp['source']})
     if account is not None:
         a = dict(account)
         ctx['location.name'] = a.get('name') or ''
@@ -797,6 +855,9 @@ def build_merge_context(c, account, contact=None, user=None):
         ctx['location.full_address'] = a.get('business_address') or ''
         ctx['location.website'] = a.get('business_website') or ''
         ctx['location.timezone'] = a.get('timezone') or ''
+        if a.get('id'):
+            for r in c.execute('SELECT slug FROM calendars WHERE account_id=? AND active=1', (a['id'],)):
+                ctx['calendar.' + r['slug'].replace('-', '_')] = f"{BASE_URL or 'http://localhost:5000'}/book/{r['slug']}"
         if user is None and a.get('id'):
             user = account_owner(c, a['id'])
             if user is None and a.get('parent_account_id'):
@@ -869,6 +930,20 @@ def merge_field_catalog(c, account_id):
             {'label': 'Business Email', 'token': '{{location.email}}'},
             {'label': 'Business Address', 'token': '{{location.full_address}}'},
             {'label': 'Business Website', 'token': '{{location.website}}'},
+        ] + [{'label': f"Booking link: {r['name']}", 'token': '{{calendar.%s}}' % r['slug'].replace('-', '_')} for r in c.execute('SELECT name, slug FROM calendars WHERE account_id=? AND active=1', (account_id,))]},
+        {'label': 'Appointment (next upcoming)', 'fields': [
+            {'label': 'Appointment Date & Time', 'token': '{{appointment.date_time}}'},
+            {'label': 'Appointment Date', 'token': '{{appointment.start_date}}'},
+            {'label': 'Appointment Time', 'token': '{{appointment.start_time}}'},
+            {'label': 'Calendar Name', 'token': '{{appointment.calendar}}'},
+            {'label': 'Cancel Link', 'token': '{{appointment.cancel_link}}'},
+        ]},
+        {'label': 'Opportunity (latest)', 'fields': [
+            {'label': 'Opportunity Name', 'token': '{{opportunity.name}}'},
+            {'label': 'Opportunity Value', 'token': '{{opportunity.value}}'},
+            {'label': 'Stage', 'token': '{{opportunity.stage}}'},
+            {'label': 'Pipeline', 'token': '{{opportunity.pipeline}}'},
+            {'label': 'Status', 'token': '{{opportunity.status}}'},
         ]},
         {'label': 'User (sender)', 'fields': [
             {'label': 'User Name', 'token': '{{user.name}}'},
@@ -1055,7 +1130,7 @@ def deliver_sms(account, contact_id, body, source='manual', render=True, user=No
 # --- Email ---
 
 
-def send_email(to, subject, body, reply_to=None, from_name=None):
+def send_email(to, subject, body, reply_to=None, from_name=None, html=None, headers=None):
     host = os.environ.get('SMTP_HOST', '')
     port = int(os.environ.get('SMTP_PORT', 25) or 25)
     user = os.environ.get('SMTP_USER', '')
@@ -1064,7 +1139,15 @@ def send_email(to, subject, body, reply_to=None, from_name=None):
     if not host:
         print(f'[EMAIL] SMTP_HOST not set. Would send to {to}: {subject}\n{body}', flush=True)
         return True
-    msg = MIMEText(body, 'plain', 'utf-8')
+    if html:
+        from email.mime.multipart import MIMEMultipart
+        msg = MIMEMultipart('alternative')
+        msg.attach(MIMEText(body, 'plain', 'utf-8'))
+        msg.attach(MIMEText(html, 'html', 'utf-8'))
+    else:
+        msg = MIMEText(body, 'plain', 'utf-8')
+    for hk, hv in (headers or {}).items():
+        msg[hk] = hv
     msg['Subject'] = subject
     msg['From'] = formataddr((from_name, from_addr)) if from_name else from_addr
     msg['To'] = to
@@ -1084,6 +1167,58 @@ def send_email(to, subject, body, reply_to=None, from_name=None):
     except Exception as e:
         print(f'[EMAIL] Failed to send to {to}: {e}', flush=True)
         return False
+
+def sign_token(*parts):
+    return hmac.new(app.secret_key.encode(), ':'.join(str(p) for p in parts).encode(), 'sha256').hexdigest()[:24]
+
+
+def unsubscribe_url(contact_id):
+    return f"{BASE_URL or 'http://localhost:5000'}/u/{contact_id}/{sign_token('unsub', contact_id)}"
+
+
+def deliver_email(account, contact_id, subject, body, source='manual', user=None, render=True):
+    """Render, enforce DND/unsubscribe, send with unsubscribe footer + open pixel, record in conversation.
+    Returns dict(ok, skipped, error, message_id)."""
+    import html as _html
+    c = db()
+    try:
+        contact = c.execute('SELECT * FROM contacts WHERE id=? AND account_id=?', (contact_id, account['id'])).fetchone()
+        if not contact:
+            return {'ok': False, 'skipped': True, 'error': 'Contact not found'}
+        if not contact['email']:
+            return {'ok': False, 'skipped': True, 'error': 'Contact has no email'}
+        if contact['dnd'] or contact['email_dnd']:
+            return {'ok': False, 'skipped': True, 'error': 'Contact is DND / unsubscribed from email'}
+        ctx = build_merge_context(c, account, contact, user) if render else {}
+        subj = (render_merge(subject, ctx) if render else subject).strip() or '(no subject)'
+        text = (render_merge(body, ctx) if render else body).strip()
+        if not text:
+            return {'ok': False, 'skipped': True, 'error': 'Email body is empty'}
+        conv = get_or_create_conversation(c, account['id'], contact_id)
+        now = now_iso()
+        mid = c.execute("INSERT INTO messages(conversation_id, direction, body, sent_at, status, channel, subject) VALUES (?, 'outbound', ?, ?, 'sending', 'email', ?)",
+                        (conv['id'], text, now, subj)).lastrowid
+        c.commit()
+        unsub = unsubscribe_url(contact_id)
+        addr = ' · '.join(x for x in [account['name'], account['business_address']] if x)
+        footer_txt = f"\n\n--\n{addr}\nUnsubscribe: {unsub}"
+        pixel = f"{BASE_URL or 'http://localhost:5000'}/e/o/{mid}/{sign_token('open', mid)}.gif"
+        html_body = ('<div style="font-family:Arial,sans-serif;font-size:15px;line-height:1.5;color:#222">' + _html.escape(text).replace('\n', '<br>') +
+                     f'<hr style="border:0;border-top:1px solid #ddd;margin:24px 0 8px"><div style="font-size:12px;color:#888">{_html.escape(addr)}<br>'
+                     f'<a href="{unsub}" style="color:#888">Unsubscribe</a></div><img src="{pixel}" width="1" height="1" alt=""></div>')
+        ok = send_email(contact['email'], subj, text + footer_txt, reply_to=account['business_email'] or None, from_name=account['name'],
+                        html=html_body, headers={'List-Unsubscribe': f'<{unsub}>', 'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click'})
+        err_msg = '' if ok else 'SMTP send failed'
+        c.execute('UPDATE messages SET status=?, error=? WHERE id=?', ('sent' if ok else 'failed', err_msg, mid))
+        c.execute('UPDATE conversations SET last_message=?, last_direction=?, last_at=? WHERE id=?', (f'✉ {subj}', 'outbound', now, conv['id']))
+        c.execute('UPDATE contacts SET last_activity_at=? WHERE id=?', (now, contact_id))
+        prefix = f'[{source}] ' if source != 'manual' else ''
+        log_activity(c, contact_id, account['id'], 'email_out' if ok else 'email_failed', prefix + subj)
+        c.commit()
+        return {'ok': ok, 'skipped': False, 'error': err_msg, 'message_id': mid, 'body': text}
+    finally:
+        c.close()
+
 
 # --- AI ---
 
@@ -1148,6 +1283,12 @@ WORKFLOW_TRIGGERS = {
     'tag_added': 'Contact Tag Added',
     'tag_removed': 'Contact Tag Removed',
     'customer_replied': 'Customer Replied (SMS)',
+    'opportunity_created': 'Opportunity Created',
+    'opportunity_stage_changed': 'Pipeline Stage Changed',
+    'opportunity_status_changed': 'Opportunity Status Changed (won/lost)',
+    'appointment_booked': 'Appointment Booked',
+    'appointment_status_changed': 'Appointment Status Changed',
+    'email_unsubscribed': 'Email Unsubscribed',
     'manual': 'Manual / Bulk Enrollment only',
 }
 _enr_lock = threading.Lock()
@@ -1238,21 +1379,23 @@ def run_workflow_step(enrollment_id, step_index, step, contact_id, account):
                     body = render_merge(cfg.get('body', ''), ctx)
                     to = ''
                     if action == 'send_email':
-                        to = contact['email']
-                        if not to:
-                            status, detail = 'skipped', 'Contact has no email'
-                        elif contact['dnd']:
-                            status, detail = 'skipped', 'Contact is DND'
+                        c.commit()
+                        r = deliver_email(account, contact_id, cfg.get('subject', ''), cfg.get('body', ''), source='workflow')
+                        status = 'done' if r['ok'] else ('skipped' if r.get('skipped') else 'error')
+                        detail = f'Email sent: {subject}' if r['ok'] else r['error']
                     else:
                         to = render_merge(cfg.get('to', ''), ctx).strip() or ctx.get('user.email', '')
                         if not to:
                             status, detail = 'skipped', 'No recipient email'
-                    if status == 'done':
+                    if action == 'internal_notify' and status == 'done':
                         sent = send_email(to, subject or '(no subject)', body, reply_to=account['business_email'] or None, from_name=account['name'])
                         status = 'done' if sent else 'error'
-                        detail = f'Email to {to}' + ('' if sent else ' FAILED')
-                        if action == 'send_email' and sent:
-                            log_activity(c, contact_id, account['id'], 'email_out', subject)
+                        detail = f'Notified {to}' + ('' if sent else ' FAILED')
+                elif action == 'opportunity':
+                    res = upsert_opportunity_for_contact(c, account['id'], contact_id, cfg.get('pipeline_id'), cfg.get('stage_id'),
+                                                         render_merge(str(cfg.get('name', '') or ''), ctx), cfg.get('value'), cfg.get('status') or None, source='workflow')
+                    detail = res['detail']
+                    pending_triggers = res['triggers']
                 elif action == 'webhook':
                     url = str(cfg.get('url', '')).strip()
                     if not re.match(r'^https?://', url):
@@ -1309,8 +1452,23 @@ def process_workflow_enrollment(enrollment_id):
                 return
             step = steps[i] if isinstance(steps[i], dict) else {}
             if step.get('action') == 'wait':
-                minutes = float((step.get('config') or {}).get('minutes') or 0)
+                wcfg = step.get('config') or {}
+                minutes = float(wcfg.get('minutes') or 0)
                 nra = parse_iso(enr['next_run_at'])
+                if wcfg.get('mode') == 'before_appointment' and not nra:
+                    appt = c.execute("SELECT start_at FROM appointments WHERE contact_id=? AND status!='cancelled' AND start_at>? ORDER BY start_at LIMIT 1",
+                                     (enr['contact_id'], now_iso())).fetchone()
+                    target = parse_iso(appt['start_at']) - timedelta(minutes=minutes) if appt else None
+                    if target and target > now_dt():
+                        c.execute('UPDATE workflow_enrollments SET next_run_at=? WHERE id=?', (to_iso(target), enrollment_id))
+                        c.commit()
+                        c.close()
+                        return
+                    c.execute("UPDATE workflow_enrollments SET current_step=?, next_run_at='' WHERE id=?", (i + 1, enrollment_id))
+                    c.commit()
+                    c.close()
+                    wlog(enrollment_id, i, 'wait', 'done' if appt else 'skipped', 'Time before appointment already passed — continuing' if appt else 'No upcoming appointment — continuing')
+                    continue
                 if minutes > 0 and not nra:
                     c.execute('UPDATE workflow_enrollments SET next_run_at=? WHERE id=?', (to_iso(now_dt() + timedelta(minutes=minutes)), enrollment_id))
                     c.commit()
@@ -1322,7 +1480,7 @@ def process_workflow_enrollment(enrollment_id):
                 c.execute("UPDATE workflow_enrollments SET current_step=?, next_run_at='' WHERE id=?", (i + 1, enrollment_id))
                 c.commit()
                 c.close()
-                wlog(enrollment_id, i, 'wait', 'done', f'Waited {fmt_minutes(minutes)}')
+                wlog(enrollment_id, i, 'wait', 'done', f'Waited until {fmt_minutes(minutes)} before the appointment' if wcfg.get('mode') == 'before_appointment' else f'Waited {fmt_minutes(minutes)}')
                 continue
             c.close()
             result = run_workflow_step(enrollment_id, i, step, enr['contact_id'], account)
@@ -1386,6 +1544,18 @@ def trigger_workflows(trigger_type, contact_id, account_id, trigger_data=None, k
                 continue
             if trigger_type in ('tag_added', 'tag_removed') and str(cfg.get('tag', '')).strip() and str(trigger_data.get('tag', '')).strip().lower() != str(cfg['tag']).strip().lower():
                 continue
+            if trigger_type in ('opportunity_created', 'opportunity_stage_changed', 'opportunity_status_changed'):
+                if cfg.get('pipeline_id') and str(cfg['pipeline_id']) != str(trigger_data.get('pipeline_id')):
+                    continue
+                if trigger_type == 'opportunity_stage_changed' and cfg.get('stage_id') and str(cfg['stage_id']) != str(trigger_data.get('stage_id')):
+                    continue
+                if trigger_type == 'opportunity_status_changed' and cfg.get('status') and cfg['status'] != trigger_data.get('status'):
+                    continue
+            if trigger_type in ('appointment_booked', 'appointment_status_changed'):
+                if cfg.get('calendar_id') and str(cfg['calendar_id']) != str(trigger_data.get('calendar_id')):
+                    continue
+                if trigger_type == 'appointment_status_changed' and cfg.get('status') and cfg['status'] != trigger_data.get('status'):
+                    continue
             if trigger_type == 'customer_replied' and str(cfg.get('keyword', '')).strip():
                 if str(cfg['keyword']).strip().lower() not in str(trigger_data.get('body', '')).lower():
                     continue
@@ -1465,7 +1635,10 @@ def run_campaign_batch(campaign_id):
         c.execute("UPDATE campaign_contacts SET status='processing' WHERE id=?", (r['id'],))
         c.commit()
         c.close()
-        res = deliver_sms(account, r['contact_id'], camp['message'], source=f"campaign: {camp['name']}")
+        if (camp['channel'] or 'sms') == 'email':
+            res = deliver_email(account, r['contact_id'], camp['subject'], camp['message'], source=f"campaign: {camp['name']}")
+        else:
+            res = deliver_sms(account, r['contact_id'], camp['message'], source=f"campaign: {camp['name']}")
         c = db()
         if not res['ok'] and res.get('error') == NO_PROVIDER:
             c.execute("UPDATE campaign_contacts SET status='pending' WHERE id=?", (r['id'],))
@@ -1474,7 +1647,7 @@ def run_campaign_batch(campaign_id):
             c.close()
             return
         st = 'sent' if res['ok'] else ('skipped' if res.get('skipped') else 'failed')
-        c.execute('UPDATE campaign_contacts SET status=?, sent_at=?, error=? WHERE id=?', (st, now_iso(), '' if res['ok'] else res['error'], r['id']))
+        c.execute('UPDATE campaign_contacts SET status=?, sent_at=?, error=?, message_id=? WHERE id=?', (st, now_iso(), '' if res['ok'] else res['error'], res.get('message_id'), r['id']))
         c.commit()
         c.close()
     c = db()
@@ -2181,7 +2354,12 @@ def stats():
         'workflows_live': one("SELECT COUNT(*) FROM workflows WHERE account_id=? AND status='published'", (aid,)),
         'tasks_open': one('SELECT COUNT(*) FROM tasks WHERE account_id=? AND done=0', (aid,)),
         'dnd': one('SELECT COUNT(*) FROM contacts WHERE account_id=? AND dnd=1', (aid,)),
+        'appointments_upcoming': one("SELECT COUNT(*) FROM appointments WHERE account_id=? AND status='confirmed' AND start_at>=?", (aid, now_iso())),
+        'pipeline_open_value': one("SELECT COALESCE(SUM(value),0) FROM opportunities WHERE account_id=? AND status='open'", (aid,)),
+        'pipeline_open_count': one("SELECT COUNT(*) FROM opportunities WHERE account_id=? AND status='open'", (aid,)),
+        'won_30d': one("SELECT COALESCE(SUM(value),0) FROM opportunities WHERE account_id=? AND status='won' AND updated_at>=?", (aid, to_iso(now_dt() - timedelta(days=30)))),
     }
+    out['upcoming'] = [dict(r) for r in c.execute(APPT_SELECT + "WHERE a.account_id=? AND a.status='confirmed' AND a.start_at>=? ORDER BY a.start_at LIMIT 8", (aid, now_iso()))]
     out['recent'] = [dict(r) for r in c.execute('SELECT a.*, ct.name AS contact_name, ct.phone AS contact_phone FROM activity_log a JOIN contacts ct ON ct.id=a.contact_id WHERE a.account_id=? ORDER BY a.id DESC LIMIT 15', (aid,))]
     out['tasks'] = [dict(r) for r in c.execute("SELECT t.*, ct.name AS contact_name, ct.phone AS contact_phone FROM tasks t JOIN contacts ct ON ct.id=t.contact_id WHERE t.account_id=? AND t.done=0 ORDER BY (t.due_at=''), t.due_at LIMIT 10", (aid,))]
     c.close()
@@ -2200,8 +2378,13 @@ def list_fields():
     std = [{'key': k, 'label': l, 'type': t, 'group': 'Contact'} for k, l, t in STD_FIELDS]
     sysf = [{'key': 'tags', 'label': 'Tags', 'type': 'tags', 'group': 'Contact'},
             {'key': 'dnd', 'label': 'DND (Do Not Disturb)', 'type': 'bool', 'group': 'Contact'},
+            {'key': 'email_dnd', 'label': 'Email Unsubscribed', 'type': 'bool', 'group': 'Contact'},
+            {'key': 'has_appointment', 'label': 'Has Upcoming Appointment', 'type': 'bool', 'group': 'Activity'},
             {'key': 'replied', 'label': 'Has Replied (SMS)', 'type': 'bool', 'group': 'Activity'}]
     sysf += [{'key': k, 'label': l, 'type': 'date', 'group': 'Activity'} for k, l in SYSTEM_DATE_FIELDS.items()]
+    sysf += [{'key': 'pipeline', 'label': 'In Pipeline', 'type': 'pipeline', 'group': 'Opportunities'},
+             {'key': 'opportunity_stage', 'label': 'Opportunity Stage', 'type': 'stage', 'group': 'Opportunities'},
+             {'key': 'opportunity_status', 'label': 'Opportunity Status', 'type': 'opp_status', 'group': 'Opportunities'}]
     custom = [{'key': 'cf.' + r['field_key'], 'label': r['label'], 'type': r['field_type'], 'options': r['options'], 'group': 'Custom Fields'} for r in cfs]
     return jsonify({'fields': std + sysf + custom, 'custom_fields': cfs, 'operators': FILTER_OPERATORS, 'cf_types': CF_TYPES})
 
@@ -2349,6 +2532,8 @@ def apply_contact_payload(c, account_id, d, existing=None):
     cols, _ = contact_columns(d, existing, strict=True)
     if 'dnd' in d:
         cols['dnd'] = 1 if d['dnd'] in (1, True, '1', 'true', 'on') else 0
+    if 'email_dnd' in d:
+        cols['email_dnd'] = 1 if d['email_dnd'] in (1, True, '1', 'true', 'on') else 0
     custom = clean_custom_values(c, account_id, d.get('custom_fields') or {})
     tags = split_tags(d['tags']) if 'tags' in d else None
     return cols, custom, tags
@@ -2404,10 +2589,12 @@ def get_contact(contact_id):
         c.execute('UPDATE conversations SET unread=0 WHERE id=?', (conv['id'],))
         c.commit()
     workflows = c.execute('SELECT we.*, w.name AS workflow_name FROM workflow_enrollments we JOIN workflows w ON w.id=we.workflow_id WHERE we.contact_id=? ORDER BY we.id DESC LIMIT 20', (contact_id,)).fetchall()
+    opps = [dict(r) for r in c.execute(OPP_SELECT + 'WHERE o.contact_id=? ORDER BY o.updated_at DESC', (contact_id,))]
+    appts = [dict(r) for r in c.execute(APPT_SELECT + 'WHERE a.contact_id=? ORDER BY a.start_at DESC LIMIT 50', (contact_id,))]
     c.close()
     return jsonify({'contact': contact_dict(contact, tags), 'tags': tags, 'notes': [dict(n) for n in notes], 'tasks': [dict(t) for t in tasks],
                     'activity': [dict(a) for a in activity], 'messages': [dict(m) for m in messages], 'conversation_id': conv['id'] if conv else None,
-                    'workflows': [dict(w) for w in workflows]})
+                    'workflows': [dict(w) for w in workflows], 'opportunities': opps, 'appointments': appts})
 
 
 @app.patch('/api/contacts/<int:contact_id>')
@@ -3022,6 +3209,8 @@ def campaign_row(c, r):
                                 JOIN messages m ON m.conversation_id=cv.id AND m.direction='inbound' WHERE cc.campaign_id=? AND cc.status='sent' AND m.sent_at>=cc.sent_at''',
                              (r['account_id'], r['id'])).fetchone()[0]
     d['reply_rate'] = round(d['replied'] / d['sent'] * 100, 1) if d['sent'] else 0
+    d['opened'] = c.execute("SELECT COUNT(*) FROM campaign_contacts cc JOIN messages m ON m.id=cc.message_id WHERE cc.campaign_id=? AND COALESCE(m.opened_at,'')!=''", (r['id'],)).fetchone()[0]
+    d['open_rate'] = round(d['opened'] / d['sent'] * 100, 1) if d['sent'] else 0
     return d
 
 
@@ -3041,8 +3230,12 @@ def create_campaign():
     d = req_json()
     aid = g.account['id']
     name, message = str(d.get('name', '')).strip(), str(d.get('message', '')).strip()
+    channel = 'email' if d.get('channel') == 'email' else 'sms'
+    subject = str(d.get('subject', '') or '').strip()
     if not name or not message:
         return err('Name and message required')
+    if channel == 'email' and not subject:
+        return err('Email campaigns need a subject line')
     try:
         drip_size = max(0, int(d.get('drip_size') or 0))
         drip_interval = max(0, int(d.get('drip_interval') or 0))
@@ -3077,8 +3270,8 @@ def create_campaign():
         c.close()
         return err('No recipients — choose contacts, a tag or a smart list that has contacts')
     cid = secrets.token_hex(8)
-    c.execute('INSERT INTO campaigns(id, account_id, name, message, status, drip_size, drip_interval, total_count, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
-              (cid, aid, name, message, 'draft', drip_size, drip_interval, len(ids), now_iso()))
+    c.execute('INSERT INTO campaigns(id, account_id, name, message, status, drip_size, drip_interval, total_count, channel, subject, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+              (cid, aid, name, message, 'draft', drip_size, drip_interval, len(ids), channel, subject, now_iso()))
     c.executemany('INSERT INTO campaign_contacts(campaign_id, contact_id) VALUES (?, ?)', [(cid, i) for i in ids])
     c.commit()
     c.close()
@@ -3109,7 +3302,8 @@ def update_campaign(campaign_id):
     except (TypeError, ValueError):
         c.close()
         return err('Drip values must be whole numbers')
-    c.execute('UPDATE campaigns SET name=?, message=?, drip_size=?, drip_interval=? WHERE id=?', (name, message, ds, di, campaign_id))
+    subject = str(d.get('subject', camp['subject']) or '').strip()
+    c.execute('UPDATE campaigns SET name=?, message=?, drip_size=?, drip_interval=?, subject=? WHERE id=?', (name, message, ds, di, subject, campaign_id))
     c.commit()
     c.close()
     return jsonify({'ok': True})
@@ -3118,13 +3312,14 @@ def update_campaign(campaign_id):
 @app.post('/api/campaigns/<campaign_id>/send')
 @require_auth
 def send_campaign(campaign_id):
-    if not get_sms_provider(g.account):
-        return err(NO_PROVIDER, 503)
     c = db()
     camp = own_campaign(c, campaign_id)
     if not camp:
         c.close()
         return err('Not found', 404)
+    if (camp['channel'] or 'sms') == 'sms' and not get_sms_provider(g.account):
+        c.close()
+        return err(NO_PROVIDER, 503)
     if camp['status'] not in ('draft', 'scheduled', 'paused'):
         c.close()
         return err(f"Campaign is already {camp['status']}")
@@ -3426,9 +3621,11 @@ def validate_workflow(d):
             a = s['action']
             if a == 'send_sms' and not str(cfg.get('message', '')).strip():
                 raise ValueError(f'Step {i}: SMS message is empty')
+            if a == 'opportunity' and not cfg.get('pipeline_id'):
+                raise ValueError(f'Step {i}: choose a pipeline')
             if a == 'wait':
                 try:
-                    if float(cfg.get('minutes') or 0) <= 0:
+                    if float(cfg.get('minutes') or 0) < (0 if cfg.get('mode') == 'before_appointment' else 0.0001):
                         raise ValueError
                 except (TypeError, ValueError):
                     raise ValueError(f'Step {i}: wait time must be greater than 0')
@@ -3561,10 +3758,22 @@ WORKFLOW_TEMPLATES = [
     {'name': 'Reply Alert (email me)', 'trigger_type': 'customer_replied', 'trigger_config': {'allow_reentry': True}, 'steps': [
         {'action': 'add_tag', 'config': {'tag': 'replied'}},
         {'action': 'internal_notify', 'config': {'to': '{{user.email}}', 'subject': 'New reply from {{contact.full_name|a lead}}', 'body': '{{contact.full_name}} ({{contact.phone}}) replied by SMS. Open KoldEmail CRM to respond.'}}]},
-    {'name': 'Appointment Reminder', 'trigger_type': 'tag_added', 'trigger_config': {'tag': 'appointment-booked'}, 'steps': [
-        {'action': 'send_sms', 'config': {'message': 'Hi {{contact.first_name|there}}, your appointment with {{location.name}} is confirmed. Reply CONFIRM to confirm.'}},
-        {'action': 'wait', 'config': {'minutes': 1440}},
-        {'action': 'send_sms', 'config': {'message': 'Reminder: your appointment with {{location.name}} is coming up. See you then!'}}]},
+    {'name': 'Appointment Reminders', 'trigger_type': 'appointment_booked', 'trigger_config': {'allow_reentry': True}, 'steps': [
+        {'action': 'add_tag', 'config': {'tag': 'appointment booked'}},
+        {'action': 'wait', 'config': {'mode': 'before_appointment', 'minutes': 1440}},
+        {'action': 'condition', 'config': {'conditions': [{'field': 'has_appointment', 'operator': 'is', 'value': 'true'}]}},
+        {'action': 'send_sms', 'config': {'message': 'Reminder: your appointment with {{location.name}} is {{appointment.date_time}}. Reply C to confirm or use {{appointment.cancel_link}} to cancel.'}},
+        {'action': 'wait', 'config': {'mode': 'before_appointment', 'minutes': 60}},
+        {'action': 'condition', 'config': {'conditions': [{'field': 'has_appointment', 'operator': 'is', 'value': 'true'}]}},
+        {'action': 'send_sms', 'config': {'message': 'See you in an hour, {{contact.first_name|there}}! — {{location.name}}'}}]},
+    {'name': 'New Lead → Pipeline', 'trigger_type': 'form_submitted', 'trigger_config': {}, 'steps': [
+        {'action': 'opportunity', 'config': {'pipeline_id': '', 'stage_id': '', 'name': '{{contact.full_name}}', 'value': ''}},
+        {'action': 'internal_notify', 'config': {'to': '{{user.email}}', 'subject': 'New lead: {{contact.full_name}}', 'body': '{{contact.full_name}} {{contact.phone}} {{contact.email}} was added to your pipeline.'}}]},
+    {'name': 'Deal Won → Thank You', 'trigger_type': 'opportunity_status_changed', 'trigger_config': {'status': 'won', 'allow_reentry': True}, 'steps': [
+        {'action': 'add_tag', 'config': {'tag': 'customer'}},
+        {'action': 'send_sms', 'config': {'message': 'Thanks for choosing {{location.name}}, {{contact.first_name|there}}! We appreciate your business.'}},
+        {'action': 'wait', 'config': {'minutes': 10080}},
+        {'action': 'send_sms', 'config': {'message': 'Hi {{contact.first_name|there}}, how did everything go? A quick review would mean a lot to us!'}}]},
     {'name': 'Cold Outreach Follow-Up (3 touch)', 'trigger_type': 'tag_added', 'trigger_config': {'tag': 'outreach', 'stop_on_reply': True}, 'steps': [
         {'action': 'send_sms', 'config': {'message': 'Hi {{contact.first_name|there}}, this is {{user.first_name}} with {{location.name}}. Quick question — are you still the owner of {{contact.address1|the property}}?'}},
         {'action': 'wait', 'config': {'minutes': 2880}},
@@ -3650,9 +3859,31 @@ def twilio_webhook():
     c = db()
     acct = c.execute('SELECT * FROM accounts WHERE twilio_phone=? AND active=1 ORDER BY id LIMIT 1', (to_phone,)).fetchone()
     c.close()
+    if acct and not twilio_signature_ok(acct['twilio_token']):
+        print(f'[TWILIO] Rejected inbound webhook with invalid signature for account {acct["id"]}', flush=True)
+        return ('Invalid signature', 403)
     if acct:
         handle_inbound_sms(acct, phone, body)
     return empty
+
+
+def twilio_signature_ok(auth_token):
+    """Validate X-Twilio-Signature (HMAC-SHA1 of URL + sorted POST params). Set TWILIO_VALIDATE=false to disable."""
+    if os.environ.get('TWILIO_VALIDATE', 'true').lower() in ('0', 'false', 'no') or not auth_token:
+        return True
+    import base64
+    sig = request.headers.get('X-Twilio-Signature', '')
+    if not sig:
+        return False
+    params = ''.join(k + v for k, v in sorted(request.form.items(multi=True)))
+    candidates = {request.url}
+    if BASE_URL:
+        candidates.add(BASE_URL + request.full_path.rstrip('?'))
+    for url in candidates:
+        mac = base64.b64encode(hmac.new(auth_token.encode(), (url + params).encode(), 'sha1').digest()).decode()
+        if hmac.compare_digest(mac, sig):
+            return True
+    return False
 
 
 @app.post('/webhooks/sms/inbound/<api_key>')
@@ -3669,6 +3900,1024 @@ def generic_inbound(api_key):
     if not phone:
         return err('"from" must be a valid phone number')
     return jsonify({'ok': True, 'contact_id': handle_inbound_sms(acct, phone, body)})
+
+
+# =====================================================================
+# Opportunities / pipelines (GHL "Opportunities")
+# =====================================================================
+
+OPP_STATUSES = ('open', 'won', 'lost', 'abandoned')
+DEFAULT_STAGES = ['New Lead', 'Contacted', 'Appointment Set', 'Proposal Sent', 'Closed']
+
+
+def create_pipeline(c, account_id, name, stages):
+    pos = c.execute('SELECT COALESCE(MAX(position),0)+1 FROM pipelines WHERE account_id=?', (account_id,)).fetchone()[0]
+    pid = c.execute('INSERT INTO pipelines(account_id, name, position, created_at) VALUES (?, ?, ?, ?)', (account_id, name, pos, now_iso())).lastrowid
+    for i, s in enumerate(stages):
+        c.execute('INSERT INTO pipeline_stages(pipeline_id, account_id, name, position, created_at) VALUES (?, ?, ?, ?, ?)', (pid, account_id, s, i, now_iso()))
+    return pid
+
+
+def pipelines_payload(c, account_id):
+    out = []
+    for p in c.execute('SELECT * FROM pipelines WHERE account_id=? ORDER BY position, id', (account_id,)).fetchall():
+        stages = [dict(s) for s in c.execute('SELECT id, name, position FROM pipeline_stages WHERE pipeline_id=? ORDER BY position, id', (p['id'],))]
+        for s in stages:
+            r = c.execute("SELECT COUNT(*) n, COALESCE(SUM(value),0) v FROM opportunities WHERE stage_id=? AND status='open'", (s['id'],)).fetchone()
+            s['open_count'], s['open_value'] = r['n'], r['v']
+        out.append({'id': p['id'], 'name': p['name'], 'stages': stages})
+    return out
+
+
+def upsert_opportunity_for_contact(c, account_id, contact_id, pipeline_id, stage_id=None, name='', value=None, status=None, source=''):
+    """Create the contact's opportunity in a pipeline, or move/update their existing open one.
+    Returns {'id', 'detail', 'triggers': [(trigger, data)]} — caller commits and fires triggers."""
+    p = c.execute('SELECT * FROM pipelines WHERE id=? AND account_id=?', (pipeline_id, account_id)).fetchone()
+    if not p:
+        raise ValueError('Pipeline not found')
+    stages = c.execute('SELECT * FROM pipeline_stages WHERE pipeline_id=? ORDER BY position, id', (p['id'],)).fetchall()
+    if not stages:
+        raise ValueError('Pipeline has no stages')
+    stage = next((s for s in stages if str(s['id']) == str(stage_id)), None) if stage_id else None
+    if status and status not in OPP_STATUSES:
+        raise ValueError('Bad status')
+    try:
+        val = float(str(value).replace(',', '').replace('$', '')) if value not in (None, '') else None
+    except ValueError:
+        val = None
+    existing = c.execute("SELECT * FROM opportunities WHERE contact_id=? AND pipeline_id=? ORDER BY (status='open') DESC, id DESC LIMIT 1", (contact_id, p['id'])).fetchone()
+    trig = []
+    now = now_iso()
+    data = {'pipeline_id': p['id']}
+    if existing is None:
+        stage = stage or stages[0]
+        ct = c.execute('SELECT name, phone, email FROM contacts WHERE id=?', (contact_id,)).fetchone()
+        oname = name or (ct['name'] or ct['phone'] or ct['email'] or 'Opportunity')
+        oid = c.execute('INSERT INTO opportunities(account_id, pipeline_id, stage_id, contact_id, name, value, status, source, created_at, updated_at, stage_changed_at) '
+                        'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', (account_id, p['id'], stage['id'], contact_id, oname[:200], val or 0, status or 'open', source, now, now, now)).lastrowid
+        log_activity(c, contact_id, account_id, 'opportunity', f"Opportunity created: {oname} → {p['name']} / {stage['name']}")
+        trig.append(('opportunity_created', dict(data, stage_id=stage['id'], status=status or 'open')))
+        return {'id': oid, 'detail': f"Created opportunity in {p['name']} / {stage['name']}", 'triggers': trig}
+    sets, vals = ['updated_at=?'], [now]
+    detail = []
+    if stage and stage['id'] != existing['stage_id']:
+        sets += ['stage_id=?', 'stage_changed_at=?']
+        vals += [stage['id'], now]
+        trig.append(('opportunity_stage_changed', dict(data, stage_id=stage['id'])))
+        log_activity(c, contact_id, account_id, 'opportunity', f"Moved to stage: {stage['name']}")
+        detail.append(f"moved to {stage['name']}")
+    if status and status != existing['status']:
+        sets.append('status=?')
+        vals.append(status)
+        trig.append(('opportunity_status_changed', dict(data, status=status)))
+        log_activity(c, contact_id, account_id, 'opportunity', f'Opportunity marked {status}')
+        detail.append(f'marked {status}')
+    if val is not None:
+        sets.append('value=?')
+        vals.append(val)
+    if name:
+        sets.append('name=?')
+        vals.append(name[:200])
+    c.execute(f"UPDATE opportunities SET {','.join(sets)} WHERE id=?", vals + [existing['id']])
+    return {'id': existing['id'], 'detail': 'Opportunity ' + (', '.join(detail) or 'updated'), 'triggers': trig}
+
+
+@app.get('/api/pipelines')
+@require_auth
+def list_pipelines():
+    c = db()
+    if not c.execute('SELECT 1 FROM pipelines WHERE account_id=?', (g.account['id'],)).fetchone():
+        create_pipeline(c, g.account['id'], 'Sales Pipeline', DEFAULT_STAGES)
+        c.commit()
+    out = pipelines_payload(c, g.account['id'])
+    c.close()
+    return jsonify({'pipelines': out, 'statuses': OPP_STATUSES})
+
+
+def _stage_names(d):
+    stages = d.get('stages') or []
+    out = []
+    for s in stages:
+        if isinstance(s, dict):
+            nm = str(s.get('name', '')).strip()
+            if nm:
+                out.append({'id': s.get('id'), 'name': nm[:100]})
+        elif str(s).strip():
+            out.append({'id': None, 'name': str(s).strip()[:100]})
+    return out
+
+
+@app.post('/api/pipelines')
+@require_auth
+def create_pipeline_api():
+    d = req_json()
+    name = str(d.get('name', '')).strip()
+    stages = [s['name'] for s in _stage_names(d)] or DEFAULT_STAGES
+    if not name:
+        return err('Pipeline name required')
+    c = db()
+    pid = create_pipeline(c, g.account['id'], name, stages)
+    c.commit()
+    c.close()
+    return jsonify({'id': pid}), 201
+
+
+@app.patch('/api/pipelines/<int:pid>')
+@require_auth
+def update_pipeline(pid):
+    """Rename and/or replace the stage list. Stages are matched by id; removed stages must be empty
+    (or their open deals move to `move_to_stage_index`, default the first stage)."""
+    d = req_json()
+    aid = g.account['id']
+    c = db()
+    p = c.execute('SELECT * FROM pipelines WHERE id=? AND account_id=?', (pid, aid)).fetchone()
+    if not p:
+        c.close()
+        return err('Not found', 404)
+    if 'name' in d and str(d['name']).strip():
+        c.execute('UPDATE pipelines SET name=? WHERE id=?', (str(d['name']).strip()[:100], pid))
+    if 'stages' in d:
+        stages = _stage_names(d)
+        if not stages:
+            c.close()
+            return err('A pipeline needs at least one stage')
+        current = {s['id']: s for s in c.execute('SELECT * FROM pipeline_stages WHERE pipeline_id=?', (pid,))}
+        keep_ids = []
+        for i, s in enumerate(stages):
+            sid = int(s['id']) if s.get('id') and int(s['id']) in current else None
+            if sid:
+                c.execute('UPDATE pipeline_stages SET name=?, position=? WHERE id=?', (s['name'], i, sid))
+            else:
+                sid = c.execute('INSERT INTO pipeline_stages(pipeline_id, account_id, name, position, created_at) VALUES (?, ?, ?, ?, ?)', (pid, aid, s['name'], i, now_iso())).lastrowid
+            keep_ids.append(sid)
+        removed = [sid for sid in current if sid not in keep_ids]
+        if removed:
+            target = keep_ids[0]
+            ph = ','.join('?' * len(removed))
+            c.execute(f'UPDATE opportunities SET stage_id=?, updated_at=? WHERE stage_id IN ({ph})', [target, now_iso()] + removed)
+            c.execute(f'DELETE FROM pipeline_stages WHERE id IN ({ph})', removed)
+    c.commit()
+    out = next((x for x in pipelines_payload(c, aid) if x['id'] == pid), None)
+    c.close()
+    return jsonify({'ok': True, 'pipeline': out})
+
+
+@app.delete('/api/pipelines/<int:pid>')
+@require_auth
+def delete_pipeline(pid):
+    c = db()
+    if not c.execute('SELECT 1 FROM pipelines WHERE id=? AND account_id=?', (pid, g.account['id'])).fetchone():
+        c.close()
+        return err('Not found', 404)
+    n = c.execute('SELECT COUNT(*) FROM opportunities WHERE pipeline_id=?', (pid,)).fetchone()[0]
+    if n and not req_json().get('force') and request.args.get('force') != '1':
+        c.close()
+        return err(f'This pipeline has {n} opportunities. Delete or move them first.', 409)
+    c.execute('DELETE FROM opportunities WHERE pipeline_id=?', (pid,))
+    c.execute('DELETE FROM pipeline_stages WHERE pipeline_id=?', (pid,))
+    c.execute('DELETE FROM pipelines WHERE id=?', (pid,))
+    c.commit()
+    c.close()
+    return jsonify({'ok': True})
+
+
+def opp_row(r):
+    d = dict(r)
+    return d
+
+
+OPP_SELECT = ('SELECT o.*, ct.name AS contact_name, ct.phone AS contact_phone, ct.email AS contact_email, s.name AS stage_name, p.name AS pipeline_name '
+              'FROM opportunities o JOIN contacts ct ON ct.id=o.contact_id JOIN pipeline_stages s ON s.id=o.stage_id JOIN pipelines p ON p.id=o.pipeline_id ')
+
+
+@app.get('/api/opportunities')
+@require_auth
+def list_opportunities():
+    sql = OPP_SELECT + 'WHERE o.account_id=?'
+    params = [g.account['id']]
+    if request.args.get('pipeline_id'):
+        sql += ' AND o.pipeline_id=?'
+        params.append(request.args['pipeline_id'])
+    if request.args.get('contact_id'):
+        sql += ' AND o.contact_id=?'
+        params.append(request.args['contact_id'])
+    st = request.args.get('status', 'open')
+    if st in OPP_STATUSES:
+        sql += ' AND o.status=?'
+        params.append(st)
+    q = request.args.get('q', '').strip()
+    if q:
+        sql += " AND (o.name LIKE ? ESCAPE '\\' OR ct.name LIKE ? ESCAPE '\\' OR ct.phone LIKE ? ESCAPE '\\' OR ct.email LIKE ? ESCAPE '\\')"
+        params += [f'%{_like(q)}%'] * 4
+    sql += ' ORDER BY o.updated_at DESC LIMIT 2000'
+    c = db()
+    rows = [opp_row(r) for r in c.execute(sql, params)]
+    c.close()
+    return jsonify({'opportunities': rows})
+
+
+@app.post('/api/opportunities')
+@require_auth
+def create_opportunity():
+    d = req_json()
+    aid = g.account['id']
+    c = db()
+    contact_id = d.get('contact_id')
+    try:
+        if not contact_id:
+            nc = d.get('new_contact') or {}
+            cols, _ = contact_columns(nc, strict=True)
+            if not (cols.get('phone') or cols.get('email') or cols.get('name')):
+                raise ValueError('Pick a contact or enter a new contact\'s name, phone or email')
+            dup = find_duplicate(c, aid, cols.get('phone'), cols.get('email'))
+            if dup:
+                contact_id = dup['id']
+            else:
+                contact_id = insert_contact(c, aid, cols)
+                log_activity(c, contact_id, aid, 'created', 'Contact created with opportunity')
+        elif not own_contact(c, contact_id):
+            raise ValueError('Contact not found')
+        p = c.execute('SELECT * FROM pipelines WHERE id=? AND account_id=?', (d.get('pipeline_id'), aid)).fetchone()
+        if not p:
+            raise ValueError('Pipeline not found')
+        stage = c.execute('SELECT * FROM pipeline_stages WHERE id=? AND pipeline_id=?', (d.get('stage_id'), p['id'])).fetchone() \
+            or c.execute('SELECT * FROM pipeline_stages WHERE pipeline_id=? ORDER BY position, id LIMIT 1', (p['id'],)).fetchone()
+        status = d.get('status') or 'open'
+        if status not in OPP_STATUSES:
+            raise ValueError('Bad status')
+        try:
+            value = float(str(d.get('value') or 0).replace(',', '').replace('$', ''))
+        except ValueError:
+            raise ValueError('Value must be a number')
+        ct = c.execute('SELECT name, phone, email FROM contacts WHERE id=?', (contact_id,)).fetchone()
+        name = str(d.get('name') or '').strip() or ct['name'] or ct['phone'] or ct['email'] or 'Opportunity'
+    except ValueError as e:
+        c.close()
+        return err(str(e))
+    now = now_iso()
+    oid = c.execute('INSERT INTO opportunities(account_id, pipeline_id, stage_id, contact_id, name, value, status, source, notes, created_at, updated_at, stage_changed_at) '
+                    'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', (aid, p['id'], stage['id'], contact_id, name[:200], value, status, str(d.get('source') or ''),
+                                                                    str(d.get('notes') or ''), now, now, now)).lastrowid
+    log_activity(c, contact_id, aid, 'opportunity', f"Opportunity created: {name} → {p['name']} / {stage['name']}")
+    c.commit()
+    c.close()
+    trigger_workflows('opportunity_created', contact_id, aid, {'pipeline_id': p['id'], 'stage_id': stage['id'], 'status': status})
+    return jsonify({'id': oid, 'contact_id': contact_id}), 201
+
+
+@app.patch('/api/opportunities/<int:oid>')
+@require_auth
+def update_opportunity(oid):
+    d = req_json()
+    aid = g.account['id']
+    c = db()
+    o = c.execute('SELECT * FROM opportunities WHERE id=? AND account_id=?', (oid, aid)).fetchone()
+    if not o:
+        c.close()
+        return err('Not found', 404)
+    sets, vals, trig = ['updated_at=?'], [now_iso()], []
+    pipeline_id = o['pipeline_id']
+    if d.get('pipeline_id') and int(d['pipeline_id']) != o['pipeline_id']:
+        p = c.execute('SELECT * FROM pipelines WHERE id=? AND account_id=?', (d['pipeline_id'], aid)).fetchone()
+        if not p:
+            c.close()
+            return err('Pipeline not found')
+        pipeline_id = p['id']
+        sets.append('pipeline_id=?')
+        vals.append(pipeline_id)
+        if not d.get('stage_id'):
+            d['stage_id'] = c.execute('SELECT id FROM pipeline_stages WHERE pipeline_id=? ORDER BY position, id LIMIT 1', (pipeline_id,)).fetchone()['id']
+    if d.get('stage_id') and (int(d['stage_id']) != o['stage_id'] or pipeline_id != o['pipeline_id']):
+        s = c.execute('SELECT * FROM pipeline_stages WHERE id=? AND pipeline_id=?', (d['stage_id'], pipeline_id)).fetchone()
+        if not s:
+            c.close()
+            return err('Stage not found in this pipeline')
+        sets += ['stage_id=?', 'stage_changed_at=?']
+        vals += [s['id'], now_iso()]
+        trig.append(('opportunity_stage_changed', {'pipeline_id': pipeline_id, 'stage_id': s['id']}))
+        log_activity(c, o['contact_id'], aid, 'opportunity', f"{o['name']}: moved to {s['name']}")
+    if 'status' in d and d['status'] != o['status']:
+        if d['status'] not in OPP_STATUSES:
+            c.close()
+            return err('Bad status')
+        sets.append('status=?')
+        vals.append(d['status'])
+        trig.append(('opportunity_status_changed', {'pipeline_id': pipeline_id, 'status': d['status']}))
+        log_activity(c, o['contact_id'], aid, 'opportunity', f"{o['name']}: marked {d['status']}")
+    if 'value' in d:
+        try:
+            sets.append('value=?')
+            vals.append(float(str(d['value'] or 0).replace(',', '').replace('$', '')))
+        except ValueError:
+            c.close()
+            return err('Value must be a number')
+    for k in ('name', 'source', 'notes'):
+        if k in d:
+            v = str(d[k] or '').strip()
+            if k == 'name' and not v:
+                continue
+            sets.append(f'{k}=?')
+            vals.append(v[:5000])
+    c.execute(f"UPDATE opportunities SET {','.join(sets)} WHERE id=?", vals + [oid])
+    c.commit()
+    c.close()
+    for t, data in trig:
+        trigger_workflows(t, o['contact_id'], aid, data)
+    return jsonify({'ok': True})
+
+
+@app.delete('/api/opportunities/<int:oid>')
+@require_auth
+def delete_opportunity(oid):
+    c = db()
+    n = c.execute('DELETE FROM opportunities WHERE id=? AND account_id=?', (oid, g.account['id'])).rowcount
+    c.commit()
+    c.close()
+    return jsonify({'ok': True}) if n else err('Not found', 404)
+
+# =====================================================================
+# Calendars, appointments and public booking pages
+# =====================================================================
+
+WEEKDAYS = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun']
+DEFAULT_AVAILABILITY = {d: ([['09:00', '17:00']] if d not in ('sat', 'sun') else []) for d in WEEKDAYS}
+
+
+def cal_tz(cal, account=None):
+    from zoneinfo import ZoneInfo
+    for name in (cal['timezone'] if cal is not None else '', account['timezone'] if account is not None else '', 'America/New_York'):
+        if name:
+            try:
+                return ZoneInfo(name)
+            except Exception:
+                continue
+    return timezone.utc
+
+
+def clean_availability(av):
+    out = {}
+    if not isinstance(av, dict):
+        av = {}
+    for d in WEEKDAYS:
+        wins = []
+        for w in av.get(d) or []:
+            try:
+                a, b = str(w[0]), str(w[1])
+                ta, tb = datetime.strptime(a, '%H:%M'), datetime.strptime(b, '%H:%M')
+            except (ValueError, IndexError, TypeError):
+                continue
+            if tb > ta:
+                wins.append([a, b])
+        out[d] = wins
+    return out
+
+
+def busy_intervals(c, calendar_id, start, end, buffer_min, exclude_id=None):
+    rows = c.execute("SELECT id, start_at, end_at FROM appointments WHERE calendar_id=? AND status!='cancelled' AND end_at>? AND start_at<?",
+                     (calendar_id, to_iso(start - timedelta(days=1)), to_iso(end + timedelta(days=1)))).fetchall()
+    buf = timedelta(minutes=buffer_min or 0)
+    return [(parse_iso(r['start_at']) - buf, parse_iso(r['end_at']) + buf) for r in rows if r['id'] != exclude_id]
+
+
+def compute_slots(c, cal, account, days=None):
+    tz = cal_tz(cal, account)
+    av = clean_availability(jloads(cal['availability'], {}))
+    dur = timedelta(minutes=int(cal['duration'] or 30))
+    step = timedelta(minutes=max(5, int(cal['slot_interval'] or cal['duration'] or 30)))
+    earliest = now_dt() + timedelta(minutes=int(cal['min_notice_minutes'] or 0))
+    days = min(int(days or cal['days_ahead'] or 30), 90)
+    today = now_dt().astimezone(tz).date()
+    end_all = datetime.combine(today + timedelta(days=days + 1), datetime.min.time(), tz)
+    busy = busy_intervals(c, cal['id'], now_dt(), end_all.astimezone(timezone.utc), cal['buffer_minutes'])
+    slots = []
+    for i in range(days + 1):
+        day = today + timedelta(days=i)
+        for a, b in av[WEEKDAYS[day.weekday()]]:
+            t = datetime.combine(day, datetime.strptime(a, '%H:%M').time(), tz)
+            stop = datetime.combine(day, datetime.strptime(b, '%H:%M').time(), tz)
+            while t + dur <= stop:
+                su, eu = t.astimezone(timezone.utc), (t + dur).astimezone(timezone.utc)
+                if su >= earliest and not any(su < be and eu > bs for bs, be in busy):
+                    slots.append(to_iso(su))
+                t += step
+    return slots
+
+
+def calendar_dict(r):
+    d = dict(r)
+    d['availability'] = clean_availability(jloads(r['availability'], {}))
+    d['booking_url'] = f"{BASE_URL or request.host_url.rstrip('/')}/book/{r['slug']}"
+    return d
+
+
+CAL_INT_FIELDS = {'duration': (5, 480), 'slot_interval': (5, 480), 'buffer_minutes': (0, 240), 'min_notice_minutes': (0, 43200), 'days_ahead': (1, 90)}
+
+
+def calendar_values(d, existing=None):
+    v = {}
+    if 'name' in d:
+        v['name'] = str(d['name']).strip()[:100]
+        if not v['name']:
+            raise ValueError('Calendar name required')
+    if 'description' in d:
+        v['description'] = str(d['description'] or '')[:2000]
+    for k, (lo, hi) in CAL_INT_FIELDS.items():
+        if k in d:
+            try:
+                n = int(float(d[k]))
+            except (TypeError, ValueError):
+                raise ValueError(f'{k} must be a number')
+            if not lo <= n <= hi:
+                raise ValueError(f'{k} must be between {lo} and {hi}')
+            v[k] = n
+    if 'timezone' in d:
+        tzname = str(d['timezone'] or '').strip()
+        if tzname:
+            try:
+                from zoneinfo import ZoneInfo
+                ZoneInfo(tzname)
+            except Exception:
+                raise ValueError(f'Unknown timezone: {tzname}')
+        v['timezone'] = tzname
+    if 'availability' in d:
+        v['availability'] = json.dumps(clean_availability(d['availability']))
+    if 'confirmation_sms' in d:
+        v['confirmation_sms'] = str(d['confirmation_sms'] or '')[:1000]
+    for k in ('notify_owner', 'active'):
+        if k in d:
+            v[k] = 1 if d[k] in (1, True, '1', 'true', 'on') else 0
+    if 'slug' in d:
+        slug = re.sub(r'[^a-z0-9-]+', '-', str(d['slug']).lower()).strip('-')[:60]
+        if not slug:
+            raise ValueError('Booking link (slug) required')
+        v['slug'] = slug
+    return v
+
+
+def unique_slug(c, base, exclude_id=None):
+    base = re.sub(r'[^a-z0-9-]+', '-', base.lower()).strip('-')[:50] or 'book'
+    slug, n = base, 2
+    while c.execute('SELECT 1 FROM calendars WHERE slug=? AND id!=?', (slug, exclude_id or 0)).fetchone():
+        slug = f'{base}-{n}'
+        n += 1
+    return slug
+
+
+@app.get('/api/calendars')
+@require_auth
+def list_calendars():
+    c = db()
+    rows = [calendar_dict(r) for r in c.execute('SELECT * FROM calendars WHERE account_id=? ORDER BY id', (g.account['id'],))]
+    c.close()
+    return jsonify({'calendars': rows, 'weekdays': WEEKDAYS})
+
+
+@app.post('/api/calendars')
+@require_auth
+def create_calendar():
+    d = req_json()
+    try:
+        v = calendar_values(d)
+    except ValueError as e:
+        return err(str(e))
+    if not v.get('name'):
+        return err('Calendar name required')
+    c = db()
+    v['slug'] = unique_slug(c, v.get('slug') or f"{g.account['name']}-{v['name']}")
+    v.setdefault('availability', json.dumps(DEFAULT_AVAILABILITY))
+    v.setdefault('timezone', g.account['timezone'] or 'America/New_York')
+    v.setdefault('confirmation_sms', "Hi {{contact.first_name|there}}, you're booked with {{location.name}} for {{appointment.date_time}}. Need to cancel? {{appointment.cancel_link}}")
+    v['account_id'] = g.account['id']
+    v['created_at'] = now_iso()
+    keys = list(v)
+    cid = c.execute(f"INSERT INTO calendars({','.join(keys)}) VALUES ({','.join('?' * len(keys))})", [v[k] for k in keys]).lastrowid
+    c.commit()
+    row = calendar_dict(c.execute('SELECT * FROM calendars WHERE id=?', (cid,)).fetchone())
+    c.close()
+    return jsonify({'calendar': row}), 201
+
+
+@app.patch('/api/calendars/<int:cal_id>')
+@require_auth
+def update_calendar(cal_id):
+    d = req_json()
+    c = db()
+    cal = c.execute('SELECT * FROM calendars WHERE id=? AND account_id=?', (cal_id, g.account['id'])).fetchone()
+    if not cal:
+        c.close()
+        return err('Not found', 404)
+    try:
+        v = calendar_values(d, cal)
+    except ValueError as e:
+        c.close()
+        return err(str(e))
+    if 'slug' in v and v['slug'] != cal['slug']:
+        if c.execute('SELECT 1 FROM calendars WHERE slug=? AND id!=?', (v['slug'], cal_id)).fetchone():
+            c.close()
+            return err('That booking link is taken — try another')
+    if v:
+        c.execute(f"UPDATE calendars SET {','.join(k + '=?' for k in v)} WHERE id=?", list(v.values()) + [cal_id])
+        c.commit()
+    row = calendar_dict(c.execute('SELECT * FROM calendars WHERE id=?', (cal_id,)).fetchone())
+    c.close()
+    return jsonify({'calendar': row})
+
+
+@app.delete('/api/calendars/<int:cal_id>')
+@require_auth
+def delete_calendar(cal_id):
+    c = db()
+    if not c.execute('SELECT 1 FROM calendars WHERE id=? AND account_id=?', (cal_id, g.account['id'])).fetchone():
+        c.close()
+        return err('Not found', 404)
+    c.execute('DELETE FROM appointments WHERE calendar_id=?', (cal_id,))
+    c.execute('DELETE FROM calendars WHERE id=?', (cal_id,))
+    c.commit()
+    c.close()
+    return jsonify({'ok': True})
+
+
+APPT_SELECT = ('SELECT a.*, ct.name AS contact_name, ct.phone AS contact_phone, ct.email AS contact_email, cal.name AS calendar_name '
+               'FROM appointments a JOIN contacts ct ON ct.id=a.contact_id JOIN calendars cal ON cal.id=a.calendar_id ')
+APPT_STATUSES = ('confirmed', 'cancelled', 'showed', 'noshow')
+
+
+@app.get('/api/appointments')
+@require_auth
+def list_appointments():
+    sql = APPT_SELECT + 'WHERE a.account_id=?'
+    params = [g.account['id']]
+    if request.args.get('calendar_id'):
+        sql += ' AND a.calendar_id=?'
+        params.append(request.args['calendar_id'])
+    if request.args.get('contact_id'):
+        sql += ' AND a.contact_id=?'
+        params.append(request.args['contact_id'])
+    frm, to = parse_iso(request.args.get('from')), parse_iso(request.args.get('to'))
+    if frm:
+        sql += ' AND a.end_at>=?'
+        params.append(to_iso(frm))
+    if to:
+        sql += ' AND a.start_at<?'
+        params.append(to_iso(to))
+    if request.args.get('status') in APPT_STATUSES:
+        sql += ' AND a.status=?'
+        params.append(request.args['status'])
+    sql += ' ORDER BY a.start_at ' + ('DESC' if request.args.get('order') == 'desc' else 'ASC') + ' LIMIT 1000'
+    c = db()
+    rows = [dict(r) for r in c.execute(sql, params)]
+    c.close()
+    return jsonify({'appointments': rows})
+
+
+def book_appointment(c, account, cal, contact_id, start, title='', notes='', source='manual', allow_conflict=False):
+    """Validates the slot inside the caller's transaction and inserts. Returns appointment id."""
+    end = start + timedelta(minutes=int(cal['duration'] or 30))
+    if not allow_conflict:
+        busy = busy_intervals(c, cal['id'], start, end, cal['buffer_minutes'])
+        if any(start < be and end > bs for bs, be in busy):
+            raise ValueError('That time was just taken — pick another slot')
+    aid = c.execute('INSERT INTO appointments(account_id, calendar_id, contact_id, title, start_at, end_at, status, notes, source, cancel_token, created_at, updated_at) '
+                    "VALUES (?, ?, ?, ?, ?, ?, 'confirmed', ?, ?, ?, ?, ?)", (account['id'], cal['id'], contact_id, title or cal['name'], to_iso(start), to_iso(end),
+                                                                            notes, source, secrets.token_urlsafe(16), now_iso(), now_iso())).lastrowid
+    local = start.astimezone(cal_tz(cal, account))
+    log_activity(c, contact_id, account['id'], 'appointment', f"Booked: {cal['name']} on {local.strftime('%a %b %d %I:%M %p %Z')}")
+    c.execute('UPDATE contacts SET last_activity_at=? WHERE id=?', (now_iso(), contact_id))
+    return aid
+
+
+def after_booking(account, cal, contact_id, appt_id):
+    """Confirmation SMS, owner notification, workflows. Runs outside the booking transaction."""
+    if cal['confirmation_sms']:
+        try:
+            deliver_sms(account, contact_id, cal['confirmation_sms'], source='booking confirmation')
+        except Exception:
+            traceback.print_exc()
+    if cal['notify_owner']:
+        c = db()
+        owner = account_owner(c, account['id'])
+        ct = c.execute('SELECT * FROM contacts WHERE id=?', (contact_id,)).fetchone()
+        a = c.execute('SELECT * FROM appointments WHERE id=?', (appt_id,)).fetchone()
+        c.close()
+        if owner and ct and a:
+            local = parse_iso(a['start_at']).astimezone(cal_tz(cal, account))
+            send_email(owner['email'], f"New booking: {ct['name'] or ct['phone'] or ct['email']} — {local.strftime('%a %b %d %I:%M %p')}",
+                       f"{cal['name']}\n{local.strftime('%A, %B %d %Y at %I:%M %p %Z')}\n\nName: {ct['name']}\nPhone: {ct['phone']}\nEmail: {ct['email']}\nNotes: {a['notes']}\n\n{BASE_URL}/dashboard#/contacts/{contact_id}")
+    trigger_workflows('appointment_booked', contact_id, account['id'], {'calendar_id': cal['id']})
+
+
+@app.post('/api/appointments')
+@require_auth
+def create_appointment():
+    d = req_json()
+    aid = g.account['id']
+    start = parse_iso(d.get('start_at'))
+    if not start:
+        return err('Pick a date and time')
+    c = db()
+    cal = c.execute('SELECT * FROM calendars WHERE id=? AND account_id=?', (d.get('calendar_id'), aid)).fetchone()
+    if not cal:
+        c.close()
+        return err('Calendar not found')
+    if not own_contact(c, d.get('contact_id')):
+        c.close()
+        return err('Pick a contact')
+    try:
+        c.execute('BEGIN IMMEDIATE')
+        appt_id = book_appointment(c, g.account, cal, int(d['contact_id']), start, str(d.get('title') or ''), str(d.get('notes') or ''), 'manual',
+                                   allow_conflict=bool(d.get('allow_conflict')))
+        c.commit()
+    except ValueError as e:
+        c.rollback()
+        c.close()
+        return err(str(e), 409)
+    c.close()
+    if d.get('send_confirmation', True):
+        threading.Thread(target=after_booking, args=(g.account, cal, int(d['contact_id']), appt_id), daemon=True).start()
+    else:
+        trigger_workflows('appointment_booked', int(d['contact_id']), aid, {'calendar_id': cal['id']})
+    return jsonify({'id': appt_id}), 201
+
+
+@app.patch('/api/appointments/<int:appt_id>')
+@require_auth
+def update_appointment(appt_id):
+    d = req_json()
+    aid = g.account['id']
+    c = db()
+    a = c.execute('SELECT * FROM appointments WHERE id=? AND account_id=?', (appt_id, aid)).fetchone()
+    if not a:
+        c.close()
+        return err('Not found', 404)
+    cal = c.execute('SELECT * FROM calendars WHERE id=?', (a['calendar_id'],)).fetchone()
+    sets, vals = ['updated_at=?'], [now_iso()]
+    status_changed = None
+    if 'status' in d and d['status'] != a['status']:
+        if d['status'] not in APPT_STATUSES:
+            c.close()
+            return err('Bad status')
+        sets.append('status=?')
+        vals.append(d['status'])
+        status_changed = d['status']
+        log_activity(c, a['contact_id'], aid, 'appointment', f"Appointment marked {d['status']}")
+    if d.get('start_at'):
+        start = parse_iso(d['start_at'])
+        if not start:
+            c.close()
+            return err('Bad date')
+        end = start + timedelta(minutes=int(cal['duration'] or 30))
+        if not d.get('allow_conflict'):
+            busy = busy_intervals(c, cal['id'], start, end, cal['buffer_minutes'], exclude_id=appt_id)
+            if any(start < be and end > bs for bs, be in busy):
+                c.close()
+                return err('That time overlaps another appointment', 409)
+        sets += ['start_at=?', 'end_at=?']
+        vals += [to_iso(start), to_iso(end)]
+        log_activity(c, a['contact_id'], aid, 'appointment', 'Appointment rescheduled to ' + start.astimezone(cal_tz(cal, g.account)).strftime('%a %b %d %I:%M %p %Z'))
+    for k in ('title', 'notes'):
+        if k in d:
+            sets.append(f'{k}=?')
+            vals.append(str(d[k] or '')[:2000])
+    c.execute(f"UPDATE appointments SET {','.join(sets)} WHERE id=?", vals + [appt_id])
+    c.commit()
+    c.close()
+    if status_changed:
+        trigger_workflows('appointment_status_changed', a['contact_id'], aid, {'calendar_id': a['calendar_id'], 'status': status_changed})
+    return jsonify({'ok': True})
+
+
+@app.delete('/api/appointments/<int:appt_id>')
+@require_auth
+def delete_appointment(appt_id):
+    c = db()
+    n = c.execute('DELETE FROM appointments WHERE id=? AND account_id=?', (appt_id, g.account['id'])).rowcount
+    c.commit()
+    c.close()
+    return jsonify({'ok': True}) if n else err('Not found', 404)
+
+
+@app.get('/api/calendars/<int:cal_id>/slots')
+@require_auth
+def calendar_slots_admin(cal_id):
+    c = db()
+    cal = c.execute('SELECT * FROM calendars WHERE id=? AND account_id=?', (cal_id, g.account['id'])).fetchone()
+    if not cal:
+        c.close()
+        return err('Not found', 404)
+    slots = compute_slots(c, cal, g.account)
+    c.close()
+    return jsonify({'slots': slots})
+
+
+def public_calendar(c, slug):
+    cal = c.execute('SELECT * FROM calendars WHERE slug=? AND active=1', (slug,)).fetchone()
+    if not cal:
+        return None, None
+    acct = c.execute('SELECT * FROM accounts WHERE id=? AND active=1', (cal['account_id'],)).fetchone()
+    return (cal, acct) if acct else (None, None)
+
+
+@app.get('/api/public/calendars/<slug>')
+def public_calendar_info(slug):
+    c = db()
+    cal, acct = public_calendar(c, slug)
+    if not cal:
+        c.close()
+        return _cors(jsonify({'error': 'Calendar not found'})), 404
+    slots = compute_slots(c, cal, acct)
+    tz = cal_tz(cal, acct)
+    c.close()
+    return _cors(jsonify({'name': cal['name'], 'business': acct['name'], 'description': cal['description'], 'duration': cal['duration'],
+                          'timezone': getattr(tz, 'key', 'UTC'), 'slots': slots}))
+
+
+_book_lock = threading.Lock()
+
+
+@app.route('/api/public/calendars/<slug>/book', methods=['POST', 'OPTIONS'])
+def public_book(slug):
+    if request.method == 'OPTIONS':
+        return _cors(Response('', 204))
+    d = request.get_json(silent=True) or request.form.to_dict()
+    c = db()
+    cal, acct = public_calendar(c, slug)
+    if not cal:
+        c.close()
+        return _cors(jsonify({'error': 'Calendar not found'})), 404
+    start = parse_iso(d.get('start_at'))
+    if not start or to_iso(start) not in compute_slots(c, cal, acct):
+        c.close()
+        return _cors(jsonify({'error': 'That time is no longer available — please pick another slot'})), 409
+    vals = {k: d.get(k) for k in ('first_name', 'last_name', 'phone', 'email') if d.get(k) is not None}
+    try:
+        cols, _ = contact_columns(vals, strict=True)
+    except ValueError as e:
+        c.close()
+        return _cors(jsonify({'error': str(e)})), 400
+    if not cols.get('first_name') or not (cols.get('phone') or cols.get('email')):
+        c.close()
+        return _cors(jsonify({'error': 'Enter your name and a phone number or email'})), 400
+    with _book_lock:
+        try:
+            c.execute('BEGIN IMMEDIATE')
+            existing = find_duplicate(c, acct['id'], cols.get('phone'), cols.get('email'))
+            if existing:
+                update_contact_row(c, existing, cols, only_fill=True)
+                contact_id = existing['id']
+                created = False
+            else:
+                cols['source'] = f"booking: {cal['name']}"
+                contact_id = insert_contact(c, acct['id'], cols)
+                log_activity(c, contact_id, acct['id'], 'created', f"Created from booking page ({cal['name']})")
+                created = True
+            appt_id = book_appointment(c, acct, cal, contact_id, start, notes=str(d.get('notes') or '')[:2000], source='booking page')
+            token = c.execute('SELECT cancel_token FROM appointments WHERE id=?', (appt_id,)).fetchone()[0]
+            c.commit()
+        except ValueError as e:
+            c.rollback()
+            c.close()
+            return _cors(jsonify({'error': str(e)})), 409
+    c.close()
+    if created:
+        trigger_workflows('contact_created', contact_id, acct['id'])
+    threading.Thread(target=after_booking, args=(acct, cal, contact_id, appt_id), daemon=True).start()
+    local = start.astimezone(cal_tz(cal, acct))
+    return _cors(jsonify({'ok': True, 'appointment_id': appt_id, 'when': local.strftime('%A, %B %d, %Y at %I:%M %p %Z'),
+                          'manage_url': f"{BASE_URL or request.host_url.rstrip('/')}/appointments/{token}"}))
+
+
+BOOK_HTML = r"""<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Book — {{ name }}</title>
+<style>*{box-sizing:border-box;margin:0;padding:0}body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#f4f5f8;color:#1d2230}.wrap{max-width:880px;margin:30px auto;padding:0 14px}.card{background:#fff;border-radius:14px;box-shadow:0 4px 24px #0001;overflow:hidden;display:grid;grid-template-columns:260px 1fr}.side{padding:26px;border-right:1px solid #eee;background:#fafbfd}.side h1{font-size:21px;margin:6px 0}.muted{color:#6b7385;font-size:14px}.main{padding:24px;min-width:0}.days{display:flex;gap:8px;overflow-x:auto;padding-bottom:6px}.day{flex:0 0 auto;border:1px solid #dde1ea;border-radius:10px;padding:8px 12px;cursor:pointer;text-align:center;min-width:72px;background:#fff}.day b{display:block;font-size:18px}.day.sel{border-color:#6d4ef0;background:#6d4ef0;color:#fff}.slots{display:grid;grid-template-columns:repeat(auto-fill,minmax(110px,1fr));gap:8px;margin-top:16px}.slot{border:1px solid #6d4ef0;color:#6d4ef0;border-radius:8px;padding:10px;text-align:center;cursor:pointer;font-weight:600;background:#fff}.slot:hover,.slot.sel{background:#6d4ef0;color:#fff}input,textarea{width:100%;padding:11px;border:1px solid #d6dae3;border-radius:8px;font-size:15px;margin-top:4px;font-family:inherit}label{display:block;margin-top:12px;font-size:13px;color:#4b5263;font-weight:600}.row{display:grid;grid-template-columns:1fr 1fr;gap:10px}button{margin-top:16px;width:100%;padding:13px;border:0;border-radius:9px;background:#6d4ef0;color:#fff;font-size:16px;font-weight:700;cursor:pointer}button:disabled{opacity:.6}.err{color:#c62828;margin-top:10px}.ok{text-align:center;padding:40px 10px}.ok h2{color:#2e7d32;margin-bottom:10px}@media(max-width:700px){.card{grid-template-columns:1fr}.side{border-right:0;border-bottom:1px solid #eee}}</style></head><body>
+<div class="wrap"><div class="card"><div class="side"><div class="muted">{{ business }}</div><h1>{{ name }}</h1><div class="muted">⏱ {{ duration }} minutes</div>{% if description %}<p class="muted" style="margin-top:12px;white-space:pre-wrap">{{ description }}</p>{% endif %}<p class="muted" style="margin-top:14px" id="tzl"></p></div>
+<div class="main" id="main"><div class="muted">Loading available times…</div></div></div></div>
+<script>
+const SLUG={{ slug|tojson }};let D=null,selDay=null,selSlot=null;
+const tz=Intl.DateTimeFormat().resolvedOptions().timeZone;document.getElementById('tzl').textContent='Times shown in '+tz.replace('_',' ');
+const fmtT=s=>new Date(s).toLocaleTimeString([], {hour:'numeric',minute:'2-digit'});
+const dkey=s=>{const d=new Date(s);return d.getFullYear()+'-'+(d.getMonth()+1)+'-'+d.getDate()};
+const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+async function load(){const r=await fetch('/api/public/calendars/'+encodeURIComponent(SLUG));D=await r.json();if(!r.ok){main.innerHTML='<div class="err">'+esc(D.error)+'</div>';return}render()}
+function render(){const groups={};D.slots.forEach(s=>{(groups[dkey(s)]=groups[dkey(s)]||[]).push(s)});const keys=Object.keys(groups);
+if(!keys.length){main.innerHTML='<div class="muted">No times are available right now. Please check back later.</div>';return}
+if(!selDay||!groups[selDay])selDay=keys[0];
+main.innerHTML='<div class="muted" style="margin-bottom:10px">Select a day</div><div class="days">'+keys.map(k=>{const d=new Date(groups[k][0]);return '<div class="day '+(k===selDay?'sel':'')+'" onclick="selDay=\''+k+'\';selSlot=null;render()">'+d.toLocaleDateString([], {weekday:'short'})+'<b>'+d.getDate()+'</b>'+d.toLocaleDateString([], {month:'short'})+'</div>'}).join('')+'</div>'+
+'<div class="slots">'+groups[selDay].map(s=>'<div class="slot '+(s===selSlot?'sel':'')+'" onclick="pick(\''+s+'\')">'+fmtT(s)+'</div>').join('')+'</div>'+(selSlot?form():'')}
+function pick(s){selSlot=s;render();document.getElementById('fn').focus()}
+function form(){const d=new Date(selSlot);return '<div style="margin-top:22px;border-top:1px solid #eee;padding-top:16px"><b>'+d.toLocaleDateString([], {weekday:'long',month:'long',day:'numeric'})+' at '+fmtT(selSlot)+'</b><div class="row"><div><label>First name *</label><input id="fn"></div><div><label>Last name</label><input id="ln"></div></div><div class="row"><div><label>Phone *</label><input id="ph" type="tel"></div><div><label>Email</label><input id="em" type="email"></div></div><label>Anything we should know?</label><textarea id="nt" rows="3"></textarea><button id="bk" onclick="book()">Confirm booking</button><div class="err" id="er"></div><p class="muted" style="font-size:12px;margin-top:10px">By booking you agree to receive text messages about your appointment. Reply STOP to opt out.</p></div>'}
+async function book(){const b=document.getElementById('bk');b.disabled=true;const body={start_at:selSlot,first_name:fn.value.trim(),last_name:ln.value.trim(),phone:ph.value.trim(),email:em.value.trim(),notes:nt.value.trim()};
+const r=await fetch('/api/public/calendars/'+encodeURIComponent(SLUG)+'/book',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});const d=await r.json();
+if(r.ok){main.innerHTML='<div class="ok"><h2>✓ You\'re booked!</h2><p>'+esc(new Date(selSlot).toLocaleString([], {weekday:'long',month:'long',day:'numeric',hour:'numeric',minute:'2-digit'}))+'</p><p class="muted" style="margin-top:14px">Need to cancel? <a href="'+esc(d.manage_url)+'">Manage your appointment</a></p></div>'}
+else{document.getElementById('er').textContent=d.error||'Booking failed';b.disabled=false;if(r.status===409){selSlot=null;await load()}}}
+load();
+</script></body></html>"""
+
+MANAGE_HTML = r"""<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Your appointment</title>
+<style>body{font-family:system-ui,sans-serif;background:#f4f5f8;color:#1d2230;margin:0}.c{max-width:460px;margin:60px auto;background:#fff;border-radius:14px;padding:30px;box-shadow:0 4px 24px #0001;text-align:center}button{padding:12px 20px;border:0;border-radius:8px;background:#c62828;color:#fff;font-weight:700;cursor:pointer;font-size:15px}.m{color:#6b7385}</style></head><body><div class="c">
+<div class="m">{{ business }}</div><h2>{{ title }}</h2><p>{{ when }}</p>
+{% if status == 'cancelled' %}<p style="color:#c62828;font-weight:700">This appointment is cancelled.</p>{% if book_url %}<p><a href="{{ book_url }}">Book a new time</a></p>{% endif %}
+{% elif past %}<p class="m">This appointment has already happened.</p>
+{% else %}<form method="post"><button>Cancel appointment</button></form>{% if book_url %}<p class="m" style="margin-top:16px">Want a different time? Cancel, then <a href="{{ book_url }}">book again</a>.</p>{% endif %}{% endif %}
+</div></body></html>"""
+
+
+@app.get('/book/<slug>')
+def booking_page(slug):
+    c = db()
+    cal, acct = public_calendar(c, slug)
+    c.close()
+    if not cal:
+        return Response('<h2 style="font-family:sans-serif;text-align:center;margin-top:60px">This booking page is not available.</h2>', 404, mimetype='text/html')
+    return render_template_string(BOOK_HTML, name=cal['name'], business=acct['name'], duration=cal['duration'], description=cal['description'], slug=slug)
+
+
+@app.route('/appointments/<token>', methods=['GET', 'POST'])
+def manage_appointment(token):
+    c = db()
+    a = c.execute('SELECT a.*, cal.name AS cal_name, cal.slug, cal.timezone AS ctz, cal.active FROM appointments a JOIN calendars cal ON cal.id=a.calendar_id WHERE a.cancel_token=?', (token,)).fetchone()
+    if not a:
+        c.close()
+        return Response('<h2 style="font-family:sans-serif;text-align:center;margin-top:60px">Appointment not found.</h2>', 404, mimetype='text/html')
+    acct = c.execute('SELECT * FROM accounts WHERE id=?', (a['account_id'],)).fetchone()
+    start = parse_iso(a['start_at'])
+    past = start < now_dt()
+    status = a['status']
+    if request.method == 'POST' and status != 'cancelled' and not past:
+        c.execute("UPDATE appointments SET status='cancelled', updated_at=? WHERE id=?", (now_iso(), a['id']))
+        log_activity(c, a['contact_id'], a['account_id'], 'appointment', 'Appointment cancelled by contact')
+        c.commit()
+        status = 'cancelled'
+        trigger_workflows('appointment_status_changed', a['contact_id'], a['account_id'], {'calendar_id': a['calendar_id'], 'status': 'cancelled'})
+    c.close()
+    local = start.astimezone(cal_tz({'timezone': a['ctz']}, acct))
+    return render_template_string(MANAGE_HTML, business=acct['name'], title=a['title'] or a['cal_name'], when=local.strftime('%A, %B %d, %Y at %I:%M %p %Z'),
+                                  status=status, past=past, book_url=f"/book/{a['slug']}" if a['active'] else '')
+
+# =====================================================================
+# Email unsubscribe + open tracking
+# =====================================================================
+
+UNSUB_HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Unsubscribe</title></head>
+<body style="font-family:system-ui,sans-serif;background:#f4f5f8;margin:0"><div style="max-width:440px;margin:60px auto;background:#fff;border-radius:14px;padding:30px;text-align:center;box-shadow:0 4px 24px #0001">
+{% if done %}<h2>You're unsubscribed</h2><p style="color:#6b7385">You won't receive more emails from {{ business }}.</p>
+{% else %}<h2>Unsubscribe</h2><p style="color:#6b7385">Stop receiving emails from {{ business }}?</p><form method="post"><button style="padding:12px 22px;border:0;border-radius:8px;background:#6d4ef0;color:#fff;font-weight:700;font-size:15px;cursor:pointer">Unsubscribe</button></form>{% endif %}
+</div></body></html>"""
+
+
+@app.route('/u/<int:contact_id>/<sig>', methods=['GET', 'POST'])
+def unsubscribe(contact_id, sig):
+    if not hmac.compare_digest(sig, sign_token('unsub', contact_id)):
+        return Response('Invalid link', 404)
+    c = db()
+    ct = c.execute('SELECT * FROM contacts WHERE id=?', (contact_id,)).fetchone()
+    if not ct:
+        c.close()
+        return Response('Invalid link', 404)
+    acct = c.execute('SELECT name FROM accounts WHERE id=?', (ct['account_id'],)).fetchone()
+    done = bool(ct['email_dnd'])
+    if request.method == 'POST' and not done:
+        c.execute('UPDATE contacts SET email_dnd=1, updated_at=? WHERE id=?', (now_iso(), contact_id))
+        log_activity(c, contact_id, ct['account_id'], 'dnd', 'Unsubscribed from email')
+        c.commit()
+        done = True
+        c.close()
+        trigger_workflows('email_unsubscribed', contact_id, ct['account_id'])
+        if request.form.get('List-Unsubscribe') == 'One-Click':
+            return Response('', 200)
+    else:
+        c.close()
+    return render_template_string(UNSUB_HTML, done=done, business=acct['name'] if acct else 'us')
+
+
+_PIXEL = bytes.fromhex('47494638396101000100800000000000ffffff21f90401000000002c00000000010001000002024401003b')
+
+
+@app.get('/e/o/<int:mid>/<sig>.gif')
+def email_open(mid, sig):
+    if hmac.compare_digest(sig, sign_token('open', mid)):
+        c = db()
+        c.execute("UPDATE messages SET opened_at=? WHERE id=? AND COALESCE(opened_at,'')=''", (now_iso(), mid))
+        c.commit()
+        c.close()
+    resp = Response(_PIXEL, mimetype='image/gif')
+    resp.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate'
+    return resp
+
+
+@app.post('/api/contacts/<int:contact_id>/email')
+@require_auth
+def email_contact(contact_id):
+    d = req_json()
+    c = db()
+    ok = own_contact(c, contact_id)
+    c.close()
+    if not ok:
+        return err('Not found', 404)
+    if not str(d.get('body', '')).strip():
+        return err('Email body is empty')
+    r = deliver_email(g.account, contact_id, str(d.get('subject', '')), str(d.get('body', '')), user=g.user)
+    if not r['ok']:
+        return err(r['error'], 400 if r.get('skipped') else 502)
+    return jsonify({'ok': True})
+
+# =====================================================================
+# Duplicate detection + contact merge
+# =====================================================================
+
+MERGE_COLS = [k for k in STD_KEYS if k != 'name']
+
+
+def merge_contacts(c, account_id, primary_id, other_ids):
+    primary = c.execute('SELECT * FROM contacts WHERE id=? AND account_id=?', (primary_id, account_id)).fetchone()
+    if not primary:
+        raise ValueError('Primary contact not found')
+    others = [c.execute('SELECT * FROM contacts WHERE id=? AND account_id=?', (i, account_id)).fetchone() for i in other_ids if int(i) != int(primary_id)]
+    others = [o for o in others if o]
+    if not others:
+        raise ValueError('Pick at least one other contact to merge')
+    p = dict(primary)
+    cf = jloads(p['custom_fields'], {})
+    for o in others:
+        for k in MERGE_COLS:
+            if not (p.get(k) or '') and (o[k] or ''):
+                p[k] = o[k]
+        for k, v in jloads(o['custom_fields'], {}).items():
+            if cf.get(k) in (None, '') and v not in (None, ''):
+                cf[k] = v
+        p['dnd'] = max(p['dnd'] or 0, o['dnd'] or 0)
+        p['email_dnd'] = max(p['email_dnd'] or 0, o['email_dnd'] or 0)
+        if (o['created_at'] or '') and o['created_at'] < (p['created_at'] or '9'):
+            p['created_at'] = o['created_at']
+        oid = o['id']
+        c.execute('INSERT OR IGNORE INTO contact_tags(contact_id, tag_id) SELECT ?, tag_id FROM contact_tags WHERE contact_id=?', (primary_id, oid))
+        c.execute('DELETE FROM contact_tags WHERE contact_id=?', (oid,))
+        for t in ('notes', 'tasks', 'activity_log', 'campaign_contacts', 'workflow_enrollments', 'opportunities', 'appointments'):
+            c.execute(f'UPDATE {t} SET contact_id=? WHERE contact_id=?', (primary_id, oid))
+        pconv = c.execute('SELECT * FROM conversations WHERE contact_id=? AND account_id=?', (primary_id, account_id)).fetchone()
+        for oconv in c.execute('SELECT * FROM conversations WHERE contact_id=?', (oid,)).fetchall():
+            if pconv:
+                c.execute('UPDATE messages SET conversation_id=? WHERE conversation_id=?', (pconv['id'], oconv['id']))
+                c.execute('DELETE FROM conversations WHERE id=?', (oconv['id'],))
+            else:
+                c.execute('UPDATE conversations SET contact_id=? WHERE id=?', (primary_id, oconv['id']))
+                pconv = oconv
+        if pconv:
+            last = c.execute('SELECT * FROM messages WHERE conversation_id=? ORDER BY sent_at DESC, id DESC LIMIT 1', (pconv['id'],)).fetchone()
+            if last:
+                c.execute('UPDATE conversations SET last_message=?, last_direction=?, last_at=?, unread=(SELECT unread FROM conversations WHERE id=?) WHERE id=?',
+                          (last['body'] if last['channel'] != 'email' else f"✉ {last['subject']}", last['direction'], last['sent_at'], pconv['id'], pconv['id']))
+        log_activity(c, primary_id, account_id, 'merged', f"Merged with {o['name'] or o['phone'] or o['email'] or '#' + str(oid)}")
+        c.execute('DELETE FROM contacts WHERE id=?', (oid,))
+    first, last = p.get('first_name') or '', p.get('last_name') or ''
+    name = f'{first} {last}'.strip() or p.get('name') or ''
+    c.execute(f"UPDATE contacts SET {','.join(k + '=?' for k in MERGE_COLS)}, name=?, custom_fields=?, dnd=?, email_dnd=?, created_at=?, updated_at=? WHERE id=?",
+              [p.get(k) or '' for k in MERGE_COLS] + [name, json.dumps(cf), p['dnd'] or 0, p['email_dnd'] or 0, p['created_at'], now_iso(), primary_id])
+    sync_tag_text(c, account_id, [primary_id])
+    return len(others)
+
+
+@app.get('/api/contacts/duplicates')
+@require_auth
+def find_duplicates():
+    aid = g.account['id']
+    c = db()
+    groups, seen = [], set()
+    for kind, col in (('phone', 'phone'), ('email', 'email'), ('name', "lower(trim(name))")):
+        extra = " AND length(trim(name))>3" if kind == 'name' else ''
+        keys = c.execute(f"SELECT {col} AS k, COUNT(*) n FROM contacts WHERE account_id=? AND COALESCE({col},'')!=''{extra} GROUP BY {col} HAVING n>1 ORDER BY n DESC LIMIT 300", (aid,)).fetchall()
+        for k in keys:
+            rows = c.execute(f'SELECT * FROM contacts WHERE account_id=? AND {col}=? ORDER BY created_at, id LIMIT 20', (aid, k['k'])).fetchall()
+            ids = tuple(sorted(r['id'] for r in rows))
+            if ids in seen:
+                continue
+            seen.add(ids)
+            tmap = contact_tag_map(c, [r['id'] for r in rows])
+            groups.append({'match': kind, 'value': k['k'], 'contacts': [contact_dict(r, tmap[r['id']]) for r in rows]})
+    c.close()
+    return jsonify({'groups': groups})
+
+
+@app.post('/api/contacts/merge')
+@require_auth
+def merge_api():
+    d = req_json()
+    aid = g.account['id']
+    c = db()
+    try:
+        c.execute('BEGIN IMMEDIATE')
+        if d.get('groups'):  # [{primary_id, ids}]
+            n = 0
+            for grp in d['groups']:
+                n += merge_contacts(c, aid, int(grp['primary_id']), [int(x) for x in grp.get('ids', [])])
+        else:
+            n = merge_contacts(c, aid, int(d.get('primary_id') or 0), [int(x) for x in d.get('ids', [])])
+        c.commit()
+    except (ValueError, TypeError, KeyError) as e:
+        c.rollback()
+        c.close()
+        return err(str(e) or 'Bad request')
+    c.close()
+    return jsonify({'ok': True, 'merged': n})
+
 
 # --- Startup ---
 

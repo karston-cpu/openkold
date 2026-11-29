@@ -6,7 +6,7 @@ const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 const ESC = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ESC[c]);
-const S = { me: null, fields: [], cfDefs: [], operators: {}, cfTypes: [], tags: [], merge: [], smartLists: [], accounts: null, timers: [] };
+const S = { me: null, fields: [], cfDefs: [], operators: {}, cfTypes: [], tags: [], merge: [], smartLists: [], accounts: null, timers: [], pipelines: [], calendars: [] };
 
 async function api(path, opts = {}) {
   const o = { credentials: 'same-origin', headers: {}, ...opts };
@@ -43,6 +43,7 @@ function fmtPhone(p) {
   const m = /^\+1(\d{3})(\d{3})(\d{4})$/.exec(p || '');
   return m ? `(${m[1]}) ${m[2]}-${m[3]}` : (p || '');
 }
+function money(v) { return '$' + Number(v || 0).toLocaleString(undefined, { maximumFractionDigits: 0 }); }
 function displayName(c) { return (c.name || `${c.first_name || ''} ${c.last_name || ''}`.trim()) || fmtPhone(c.phone) || c.email || '(no name)'; }
 function tagHtml(t) { const col = /^#[0-9a-f]{6}$/i.test(t.color || '') ? t.color : '#8c72f5'; return `<span class="tag" style="background:${col}26;color:${col}">${esc(t.name)}</span>`; }
 function pill(status) { const s = String(status || '').split(':')[0]; return `<span class="pill st-${esc(s)}">${esc(status)}</span>`; }
@@ -154,7 +155,8 @@ async function previewMerge(id, contactId) {
 
 // ---------- bootstrap ----------
 async function loadMeta() {
-  const [me, f, t, m, sl] = await Promise.all([api('/me'), api('/fields'), api('/tags'), api('/merge-fields'), api('/smart-lists')]);
+  const [me, f, t, m, sl, pl, cl] = await Promise.all([api('/me'), api('/fields'), api('/tags'), api('/merge-fields'), api('/smart-lists'), api('/pipelines'), api('/calendars')]);
+  S.pipelines = pl.pipelines; S.calendars = cl.calendars;
   S.me = me; S.fields = f.fields; S.cfDefs = f.custom_fields; S.operators = f.operators; S.cfTypes = f.cf_types;
   S.tags = t.tags; S.merge = m.groups; S.smartLists = sl.smart_lists;
   $('#user-email').textContent = me.user ? me.user.email : 'API key session';
@@ -200,8 +202,8 @@ async function refreshUnread() {
 }
 
 // ---------- router ----------
-const PAGES = { dashboard: pageDashboard, conversations: pageConversations, contacts: pageContacts, campaigns: pageCampaigns, workflows: pageWorkflows, templates: pageTemplates, forms: pageForms, settings: pageSettings };
-const TITLES = { dashboard: 'Dashboard', conversations: 'Conversations', contacts: 'Contacts', campaigns: 'Campaigns', workflows: 'Workflows', templates: 'SMS Templates', forms: 'Forms', settings: 'Settings' };
+const PAGES = { dashboard: pageDashboard, conversations: pageConversations, contacts: pageContacts, opportunities: pageOpportunities, calendars: pageCalendars, campaigns: pageCampaigns, workflows: pageWorkflows, templates: pageTemplates, forms: pageForms, settings: pageSettings };
+const TITLES = { dashboard: 'Dashboard', conversations: 'Conversations', contacts: 'Contacts', opportunities: 'Opportunities', calendars: 'Calendars', campaigns: 'Campaigns', workflows: 'Workflows', templates: 'Templates', forms: 'Forms', settings: 'Settings' };
 async function route() {
   clearTimers();
   closePopover();
@@ -231,7 +233,11 @@ async function pageDashboard() {
     <div class="stat"><div class="stat-num">${st.received_7d.toLocaleString()}</div><div class="stat-label">Replies received (7 days)</div></div>
     <div class="stat"><div class="stat-num">${st.campaigns_active}</div><div class="stat-label">Active campaigns</div></div>
     <div class="stat"><div class="stat-num">${st.workflows_live}</div><div class="stat-label">Live workflows</div></div>
+    <div class="stat"><div class="stat-num">${money(st.pipeline_open_value)}</div><div class="stat-label">Open pipeline (${st.pipeline_open_count} deals)</div></div>
+    <div class="stat"><div class="stat-num">${money(st.won_30d)}</div><div class="stat-label">Won (30 days)</div></div>
+    <div class="stat"><div class="stat-num">${st.appointments_upcoming}</div><div class="stat-label">Upcoming appointments</div></div>
   </div>
+  ${st.upcoming.length ? `<div class="card"><h3>Upcoming appointments</h3>${st.upcoming.map((a) => `<div class="timeline-item"><div class="tl-ico">📅</div><div class="grow"><b>${fmtDate(a.start_at)}</b> · <a href="#/contacts/${a.contact_id}">${esc(a.contact_name || fmtPhone(a.contact_phone))}</a><div class="muted small">${esc(a.calendar_name)}</div></div></div>`).join('')}</div>` : ''}
   <div class="grid2">
     <div class="card"><h3>Recent activity</h3>${st.recent.length ? st.recent.map((a) => `<div class="timeline-item"><div class="tl-ico">${ico[a.type] || '•'}</div><div class="grow"><div><a href="#/contacts/${a.contact_id}">${esc(a.contact_name || fmtPhone(a.contact_phone) || 'Contact')}</a> <span class="muted small">${esc(a.type.replace('_', ' '))}</span></div><div class="small" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(a.detail)}</div><div class="muted small">${fmtDate(a.created_at)}</div></div></div>`).join('') : '<div class="empty">No activity yet</div>'}</div>
     <div class="card"><h3>Open tasks (${st.tasks_open})</h3>${st.tasks.length ? st.tasks.map((t) => `<div class="timeline-item"><input type="checkbox" onchange="completeTask(${t.id},this)"><div class="grow"><div>${esc(t.title)}</div><div class="muted small"><a href="#/contacts/${t.contact_id}">${esc(t.contact_name || fmtPhone(t.contact_phone) || 'Contact')}</a>${t.due_at ? ' · due ' + fmtDate(t.due_at) : ''}</div></div></div>`).join('') : '<div class="empty">No open tasks</div>'}</div>
@@ -256,6 +262,7 @@ const OPS_BY_TYPE = {
   tags: ['has_tag', 'not_has_tag', 'is_empty', 'is_not_empty'],
   bool: ['is'],
   dropdown: ['is', 'is_not', 'is_empty', 'is_not_empty'],
+  pipeline: ['is', 'is_not'], stage: ['is', 'is_not'], opp_status: ['is', 'is_not'],
 };
 function opsFor(type) {
   if (['text', 'textarea', 'phone', 'email', 'url'].includes(type)) return OPS_BY_TYPE.text;
@@ -263,6 +270,7 @@ function opsFor(type) {
   return OPS_BY_TYPE[type] || OPS_BY_TYPE.text;
 }
 const NO_VALUE_OPS = ['is_empty', 'is_not_empty'];
+const NON_EDITABLE = ['tags', 'dnd', 'email_dnd', 'replied', 'has_appointment', 'created_at', 'updated_at', 'last_activity_at', 'pipeline', 'opportunity_stage', 'opportunity_status'];
 function opLabel(op, type) {
   if (type === 'tags' && op === 'is_empty') return 'Has no tags';
   if (type === 'tags' && op === 'is_not_empty') return 'Has any tag';
@@ -272,6 +280,8 @@ function condText(c) {
   const f = fieldDef(c.field); const type = f?.type || 'text';
   let v = c.value;
   if (type === 'bool' || type === 'checkbox') v = ['1', 'true', 'yes'].includes(String(v).toLowerCase()) ? 'Yes' : 'No';
+  if (type === 'pipeline') v = S.pipelines.find((p) => String(p.id) === String(v))?.name || v;
+  if (type === 'stage') S.pipelines.forEach((p) => p.stages.forEach((s) => { if (String(s.id) === String(c.value)) v = `${p.name} / ${s.name}`; }));
   return `${f ? f.label : c.field} ${opLabel(c.operator, type).toLowerCase()}${NO_VALUE_OPS.includes(c.operator) ? '' : ' "' + v + '"'}`;
 }
 
@@ -284,6 +294,7 @@ async function pageContacts(args) {
       <input type="search" id="c-q" placeholder="Search name, phone, email, company…" value="${esc(CS.q)}">
       <button class="btn-sec" id="c-filter-btn" onclick="toggleFilters()">⚲ Filters</button>
       <button class="btn-sec" onclick="openColumns()">☷ Columns</button>
+      <button class="btn-sec" onclick="openDuplicates()">⧉ Duplicates</button>
       <span class="grow"></span>
       <span id="c-savebtn"></span>
     </div>
@@ -325,6 +336,9 @@ function valueInput(cond, i, prefix = 'draft') {
   const f = fieldDef(cond.field); const type = f?.type || 'text';
   const on = `oninput="${prefix}SetVal(${i},this.value)" onchange="${prefix}SetVal(${i},this.value)"`;
   if (NO_VALUE_OPS.includes(cond.operator)) return '<span class="muted small">—</span>';
+  if (type === 'pipeline') return `<select ${on}><option value="">Choose pipeline…</option>${S.pipelines.map((p) => `<option value="${p.id}" ${String(p.id) === String(cond.value) ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select>`;
+  if (type === 'stage') return `<select ${on}><option value="">Choose stage…</option>${S.pipelines.map((p) => `<optgroup label="${esc(p.name)}">${p.stages.map((s) => `<option value="${s.id}" ${String(s.id) === String(cond.value) ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}</optgroup>`).join('')}</select>`;
+  if (type === 'opp_status') return `<select ${on}><option value="">Choose…</option>${['open', 'won', 'lost', 'abandoned'].map((s) => `<option ${s === cond.value ? 'selected' : ''}>${s}</option>`).join('')}</select>`;
   if (type === 'tags') return `<select ${on}><option value="">Choose tag…</option>${S.tags.map((t) => `<option ${t.name.toLowerCase() === String(cond.value).toLowerCase() ? 'selected' : ''}>${esc(t.name)}</option>`).join('')}</select>`;
   if (type === 'bool' || type === 'checkbox') { if (cond.value === '' || cond.value == null) cond.value = 'true'; return `<select ${on}><option value="true" ${['1', 'true', 'yes'].includes(String(cond.value).toLowerCase()) ? 'selected' : ''}>Yes</option><option value="false" ${['0', 'false', 'no'].includes(String(cond.value).toLowerCase()) ? 'selected' : ''}>No</option></select>`; }
   if (type === 'dropdown' && f.options?.length) return `<select ${on}><option value="">Choose…</option>${f.options.map((o) => `<option ${o === cond.value ? 'selected' : ''}>${esc(o)}</option>`).join('')}</select>`;
@@ -393,7 +407,7 @@ async function loadContacts() {
 function cellValue(c, k) {
   if (k === 'tags') return (c.tag_list || []).map(tagHtml).join('');
   if (k === 'phone') return esc(fmtPhone(c.phone));
-  if (k === 'dnd') return c.dnd ? 'Yes' : 'No';
+  if (k === 'dnd' || k === 'email_dnd') return c[k] ? 'Yes' : 'No';
   if (['created_at', 'updated_at', 'last_activity_at'].includes(k)) return fmtDate(c[k]);
   if (k === 'date_of_birth') return fmtDate(c[k], false);
   if (k.startsWith('cf.')) {
@@ -422,6 +436,7 @@ function renderBulk() {
     <button class="btn-sec btn-sm" onclick="bulkTag('add_tag')">🏷 Add tag</button><button class="btn-sec btn-sm" onclick="bulkTag('remove_tag')">Remove tag</button>
     <button class="btn-sec btn-sm" onclick="bulkSms()">➚ Send SMS</button><button class="btn-sec btn-sm" onclick="bulkWorkflow()">⚙ Add to workflow</button>
     <button class="btn-sec btn-sm" onclick="bulkUpdateField()">✎ Edit field</button><button class="btn-sec btn-sm" onclick="bulkDnd(1)">DND on</button><button class="btn-sec btn-sm" onclick="bulkDnd(0)">DND off</button>
+    ${!CS.selectAll && n >= 2 && n <= 20 ? '<button class="btn-sec btn-sm" onclick="mergeSelected()">⧉ Merge</button>' : ''}
     <button class="btn-sec btn-sm" onclick="exportContacts(true)">⬇ Export</button><button class="btn-danger btn-sm" onclick="bulkDelete()">Delete</button></div>`;
 }
 async function bulkRun(body, msg) {
@@ -454,7 +469,7 @@ async function bulkWorkflow() {
 }
 function bulkUpdateField() {
   openModal(`${modalHead(`Edit a field on ${selCount().toLocaleString()} contacts`)}
-  <div class="fg"><label>Field</label><select id="bu-field">${fieldOptions('source', { exclude: ['tags', 'dnd', 'replied', 'created_at', 'updated_at', 'last_activity_at', 'name'] })}</select></div>
+  <div class="fg"><label>Field</label><select id="bu-field">${fieldOptions('source', { exclude: NON_EDITABLE.concat(['name']) })}</select></div>
   <div class="fg"><label>New value (leave blank to clear)</label><input id="bu-val"></div>
   <div class="modal-foot"><button class="btn-sec" onclick="closeModal(this)">Cancel</button><button id="bu-go">Update</button></div>`);
   $('#bu-go').onclick = async (e) => { if (await bulkRun({ action: 'update_field', field: $('#bu-field').value, value: $('#bu-val').value }, (r) => `Updated ${r.updated.toLocaleString()} contacts`)) closeModal(e.target); };
@@ -468,7 +483,7 @@ function exportContacts(selectionOnly) {
 }
 function openColumns() {
   const cols = getCols();
-  const choices = S.fields.filter((f) => f.key !== 'name');
+  const choices = S.fields.filter((f) => !['name', 'pipeline', 'opportunity_stage', 'opportunity_status', 'has_appointment', 'replied'].includes(f.key));
   openModal(`${modalHead('Table columns')}<div class="hint" style="margin-bottom:10px">Pick which fields show in the contacts table. Name is always shown.</div>
   <div class="grid3">${choices.map((f) => `<label class="check"><input type="checkbox" value="${esc(f.key)}" class="col-cb" ${cols.includes(f.key) ? 'checked' : ''}> ${esc(f.label)}</label>`).join('')}</div>
   <div class="modal-foot"><button class="btn-sec" onclick="localStorage.removeItem(colsKey());closeModal(this);loadContacts()">Reset</button><button id="col-go">Apply</button></div>`);
@@ -552,12 +567,14 @@ function openContactForm() {
 let CD = null;
 async function openContact(id) {
   const d = await act(() => api(`/contacts/${id}`)); if (!d) return;
-  CD = d;
+  const keep = CD && CD.contact && CD.contact.id === id ? { _tab: CD._tab, _ch: CD._ch } : {};
+  CD = Object.assign(d, keep);
   const existing = $('#cd-modal');
   const html = contactDetailHtml(d);
   if (existing) existing.querySelector('.modal').innerHTML = html;
   else { const m = openModal(html, 'xwide'); m.id = 'cd-modal'; }
   showCdTab(CD._tab || 'conversation');
+  if ($('#cd-ch-sms')) cdChannel();
   const th = $('#cd-thread'); if (th) th.scrollTop = th.scrollHeight;
 }
 function contactDetailHtml(d) {
@@ -569,15 +586,22 @@ function contactDetailHtml(d) {
     <div class="row" style="margin-top:6px"><input id="cd-newtag" list="tag-dl3" placeholder="Add tag…" class="grow" onkeydown="if(event.key==='Enter')cdAddTag()"><datalist id="tag-dl3">${S.tags.map((t) => `<option value="${esc(t.name)}">`).join('')}</datalist><button class="btn-sm" onclick="cdAddTag()">Add</button></div>
     <div class="section-title">Contact details</div>
     ${contactFields(c, 'cd')}
-    <label class="check" style="margin-bottom:12px"><input type="checkbox" id="cd-dnd" ${c.dnd ? 'checked' : ''}> Do not disturb (blocks all SMS/email)</label>
+    <label class="check" style="margin-bottom:6px"><input type="checkbox" id="cd-dnd" ${c.dnd ? 'checked' : ''}> Do not disturb (blocks all SMS/email)</label>
+    <label class="check" style="margin-bottom:12px"><input type="checkbox" id="cd-ednd" ${c.email_dnd ? 'checked' : ''}> Unsubscribed from email</label>
     <div class="row"><button onclick="cdSave()">Save changes</button><span class="grow"></span><button class="btn-danger btn-sm" onclick="cdDelete()">Delete contact</button></div>
     <div class="muted small" style="margin-top:10px">Created ${fmtDate(c.created_at)} · Source: ${esc(c.source)}<br>Updated ${fmtDate(c.updated_at)}${c.last_activity_at ? ' · Last activity ' + fmtDate(c.last_activity_at) : ''}</div>
   </div><div class="cd-main">
-    <div class="tabs">${[['conversation', 'Conversation'], ['notes', `Notes (${d.notes.length})`], ['tasks', `Tasks (${d.tasks.filter((t) => !t.done).length})`], ['activity', 'Activity'], ['workflows', `Workflows (${d.workflows.length})`]].map(([k, l]) => `<div class="tab" data-tab="${k}" onclick="showCdTab('${k}')">${l}</div>`).join('')}</div>
+    <div class="tabs">${[['conversation', 'Conversation'], ['notes', `Notes (${d.notes.length})`], ['tasks', `Tasks (${d.tasks.filter((t) => !t.done).length})`], ['opps', `Opportunities (${d.opportunities.length})`], ['appts', `Appointments (${d.appointments.length})`], ['activity', 'Activity'], ['workflows', `Workflows (${d.workflows.length})`]].map(([k, l]) => `<div class="tab" data-tab="${k}" onclick="showCdTab('${k}')">${l}</div>`).join('')}</div>
     <div id="cd-tab-conversation" class="cd-tab">
       <div class="thread" id="cd-thread" style="max-height:44vh;min-height:200px">${d.messages.map(msgHtml).join('') || '<div class="empty">No messages yet</div>'}</div>
-      ${c.phone ? composer('cd-sms', '', { rows: 3, contactId: c.id, placeholder: 'Type a message… variables like {{contact.first_name}} work here too' }) + `<div class="row" style="margin-top:8px;justify-content:flex-end"><button onclick="cdSendSms(this)">Send SMS</button></div>` : '<div class="muted">Add a phone number to text this contact.</div>'}
+      <div class="row" style="margin:8px 0"><label class="check"><input type="radio" name="cd-ch" value="sms" ${CD._ch !== 'email' ? 'checked' : ''} onchange="CD._ch='sms';cdChannel()"> SMS</label><label class="check"><input type="radio" name="cd-ch" value="email" ${CD._ch === 'email' ? 'checked' : ''} onchange="CD._ch='email';cdChannel()"> Email</label></div>
+      <div id="cd-ch-sms">${c.phone ? composer('cd-sms', '', { rows: 3, contactId: c.id, placeholder: 'Type a message… variables like {{contact.first_name}} work here too' }) + `<div class="row" style="margin-top:8px;justify-content:flex-end"><button onclick="cdSendSms(this)">Send SMS</button></div>` : '<div class="muted">Add a phone number to text this contact.</div>'}</div>
+      <div id="cd-ch-email" style="display:none">${c.email ? `<div class="fg"><input id="cd-esub" placeholder="Subject"></div>` + composer('cd-email', '', { rows: 5, contactId: c.id, sms: false, noTemplates: true, placeholder: 'Write your email… an unsubscribe link is added automatically' }) + `<div class="row" style="margin-top:8px;justify-content:flex-end"><button onclick="cdSendEmail(this)">Send email</button></div>` : '<div class="muted">Add an email address to email this contact.</div>'}</div>
     </div>
+    <div id="cd-tab-opps" class="cd-tab"><div class="row" style="margin-bottom:10px;justify-content:flex-end"><button class="btn-sm" onclick="openOppModal(null,{contact_id:${c.id},contact_name:${esc(JSON.stringify(displayName(c)))}})">+ Opportunity</button></div>
+      ${d.opportunities.map((o) => `<div class="timeline-item"><div class="tl-ico">$</div><div class="grow"><span class="link" onclick="openOppModal(${o.id})">${esc(o.name)}</span> ${pill(o.status)}<div class="muted small">${esc(o.pipeline_name)} → ${esc(o.stage_name)} · ${money(o.value)}</div></div></div>`).join('') || '<div class="empty">No opportunities</div>'}</div>
+    <div id="cd-tab-appts" class="cd-tab"><div class="row" style="margin-bottom:10px;justify-content:flex-end"><button class="btn-sm" onclick="openApptModal(null,{contact_id:${c.id},contact_name:${esc(JSON.stringify(displayName(c)))}})">+ Appointment</button></div>
+      ${d.appointments.map((a) => `<div class="timeline-item"><div class="tl-ico">📅</div><div class="grow"><b>${fmtDate(a.start_at)}</b> ${pill(a.status)}<div class="muted small">${esc(a.calendar_name)}${a.notes ? ' · ' + esc(a.notes) : ''}</div></div><button class="btn-sec btn-sm" onclick="openApptModal(${a.id})">Edit</button></div>`).join('') || '<div class="empty">No appointments</div>'}</div>
     <div id="cd-tab-notes" class="cd-tab"><textarea id="cd-note" rows="3" placeholder="Write a note…"></textarea><div class="row" style="margin:8px 0 14px;justify-content:flex-end"><button class="btn-sm" onclick="cdAddNote()">Add note</button></div>
       ${d.notes.map((n) => `<div class="note">${esc(n.body)}<div class="row muted small" style="margin-top:6px">${fmtDate(n.created_at)}<span class="grow"></span><button class="btn-link small" onclick="cdDeleteNote(${n.id})">delete</button></div></div>`).join('') || '<div class="empty">No notes</div>'}</div>
     <div id="cd-tab-tasks" class="cd-tab"><div class="row" style="margin-bottom:12px"><input id="cd-task" class="grow" placeholder="New task…"><input id="cd-task-due" type="datetime-local" style="width:auto"><button class="btn-sm" onclick="cdAddTask()">Add</button></div>
@@ -588,12 +612,22 @@ function contactDetailHtml(d) {
 }
 function msgHtml(m) {
   const failed = m.status === 'failed';
-  return `<div class="msg ${m.direction === 'inbound' ? 'in' : 'out'} ${failed ? 'failed' : ''}">${esc(m.body)}<div class="msg-meta">${fmtDate(m.sent_at)}${failed ? ' · FAILED: ' + esc(m.error || '') : ''}</div></div>`;
+  const email = m.channel === 'email';
+  return `<div class="msg ${m.direction === 'inbound' ? 'in' : 'out'} ${failed ? 'failed' : ''}">${email ? `<div style="font-weight:700;margin-bottom:4px">✉ ${esc(m.subject)}</div>` : ''}${esc(m.body)}<div class="msg-meta">${email ? 'Email · ' : ''}${fmtDate(m.sent_at)}${email && m.opened_at ? ' · opened' : ''}${failed ? ' · FAILED: ' + esc(m.error || '') : ''}</div></div>`;
+}
+function cdChannel() { $('#cd-ch-sms').style.display = CD._ch === 'email' ? 'none' : ''; $('#cd-ch-email').style.display = CD._ch === 'email' ? '' : 'none'; }
+async function cdSendEmail(btn) {
+  const subject = $('#cd-esub').value.trim(), body = $('#cd-email').value.trim();
+  if (!subject || !body) return toast('Enter a subject and message', 'err');
+  btn.disabled = true;
+  const r = await act(() => post(`/contacts/${CD.contact.id}/email`, { subject, body }), 'Email sent');
+  btn.disabled = false;
+  if (r) { CD._tab = 'conversation'; cdReload(); }
 }
 function showCdTab(k) { if (CD) CD._tab = k; $$('#cd-modal .tab').forEach((t) => t.classList.toggle('active', t.dataset.tab === k)); $$('#cd-modal .cd-tab').forEach((t) => { t.style.display = t.id === 'cd-tab-' + k ? 'block' : 'none'; }); }
 async function cdReload() { await openContact(CD.contact.id); if (location.hash.startsWith('#/contacts')) loadContacts(); }
 async function cdSave() {
-  const body = { ...readContactFields('cd'), dnd: $('#cd-dnd').checked ? 1 : 0 };
+  const body = { ...readContactFields('cd'), dnd: $('#cd-dnd').checked ? 1 : 0, email_dnd: $('#cd-ednd').checked ? 1 : 0 };
   if (await act(() => patch(`/contacts/${CD.contact.id}`, body), 'Contact saved')) cdReload();
 }
 async function cdAddTag() { const v = $('#cd-newtag').value.trim(); if (!v) return; if (await act(() => post(`/contacts/${CD.contact.id}/tags`, { tags: v }))) { await refreshTags(); cdReload(); } }
@@ -639,7 +673,7 @@ async function uploadImport(f) {
   renderImportMapping();
 }
 function mapOptions(h, cur) {
-  const std = S.fields.filter((f) => f.group === 'Contact' && !['tags', 'dnd'].includes(f.key));
+  const std = S.fields.filter((f) => f.group === 'Contact' && !['tags', 'dnd', 'email_dnd'].includes(f.key));
   const o = (v, l) => `<option value="${esc(v)}" ${v === cur ? 'selected' : ''}>${esc(l)}</option>`;
   return o('', '— Don\'t import —') +
     `<optgroup label="Contact fields">${std.map((f) => o(f.key, f.label)).join('')}${o('tags', 'Tags (comma separated)')}${o('notes', 'Add as a Note')}${o('dnd', 'DND (yes/no)')}</optgroup>` +
@@ -741,7 +775,7 @@ async function sendConv(btn) {
 // =====================================================================
 async function pageCampaigns() {
   $('#topbar-right').innerHTML = `<button onclick="openCampaignModal()">+ New Campaign</button>`;
-  $('#page').innerHTML = `<div class="card"><div class="table-wrap"><table><thead><tr><th>Campaign</th><th>Status</th><th>Recipients</th><th>Sent</th><th>Failed / skipped</th><th>Replies</th><th>When</th><th></th></tr></thead><tbody id="camp-body"><tr><td class="empty" colspan="8">Loading…</td></tr></tbody></table></div></div>`;
+  $('#page').innerHTML = `<div class="card"><div class="table-wrap"><table><thead><tr><th>Campaign</th><th>Status</th><th>Recipients</th><th>Sent</th><th>Failed / skipped</th><th>Replies / opens</th><th>When</th><th></th></tr></thead><tbody id="camp-body"><tr><td class="empty" colspan="8">Loading…</td></tr></tbody></table></div></div>`;
   await loadCampaigns();
   S.timers.push(setInterval(() => { if ($('#camp-body') && !$('.modal-bg')) loadCampaigns(); }, 8000));
 }
@@ -757,10 +791,11 @@ async function loadCampaigns() {
     if (['sending', 'scheduled'].includes(c.status)) acts.push(`<button class="btn-sec btn-sm" onclick="campPause('${esc(c.id)}')">Pause</button>`);
     acts.push(`<button class="btn-sec btn-sm" onclick="campStats('${esc(c.id)}')">Stats</button>`);
     if (c.status !== 'sending') acts.push(`<button class="icon-btn" title="Delete" onclick="campDelete('${esc(c.id)}')">🗑</button>`);
-    return `<tr><td><b>${esc(c.name)}</b><div class="muted small trunc" style="max-width:280px">${esc(c.message)}</div>${drip}</td><td>${pill(c.status)}</td><td>${c.total.toLocaleString()}</td><td>${c.sent.toLocaleString()}${c.status === 'sending' ? ` <span class="muted small">(${c.pending.toLocaleString()} left)</span>` : ''}</td><td>${c.failed} / ${c.skipped}</td><td>${c.replied} <span class="muted small">(${c.reply_rate}%)</span></td><td class="small">${when}</td><td><div class="row" style="gap:4px;flex-wrap:nowrap">${acts.join('')}</div></td></tr>`;
+    const isEmail = c.channel === 'email';
+    return `<tr><td><b>${isEmail ? '✉ ' : '💬 '}${esc(c.name)}</b><div class="muted small trunc" style="max-width:280px">${isEmail ? esc(c.subject) : esc(c.message)}</div>${drip}</td><td>${pill(c.status)}</td><td>${c.total.toLocaleString()}</td><td>${c.sent.toLocaleString()}${c.status === 'sending' ? ` <span class="muted small">(${c.pending.toLocaleString()} left)</span>` : ''}</td><td>${c.failed} / ${c.skipped}</td><td>${isEmail ? `${c.opened} opened <span class="muted small">(${c.open_rate}%)</span>` : `${c.replied} <span class="muted small">(${c.reply_rate}%)</span>`}</td><td class="small">${when}</td><td><div class="row" style="gap:4px;flex-wrap:nowrap">${acts.join('')}</div></td></tr>`;
   }).join('') || '<tr><td colspan="8" class="empty">No campaigns yet. Create one, or select contacts on the Contacts page and click "Send SMS".</td></tr>';
 }
-async function campSend(id, pending) { if (confirm(`Start sending to ${pending.toLocaleString()} recipients now? DND contacts are skipped automatically.`) && await act(() => post(`/campaigns/${id}/send`), 'Campaign sending')) loadCampaigns(); }
+async function campSend(id, pending) { if (confirm(`Start sending to ${pending.toLocaleString()} recipients now? DND / unsubscribed contacts are skipped automatically.`) && await act(() => post(`/campaigns/${id}/send`), 'Campaign sending')) loadCampaigns(); }
 async function campPause(id) { if (await act(() => post(`/campaigns/${id}/pause`), 'Campaign paused')) loadCampaigns(); }
 async function campDelete(id) { if (confirm('Delete this campaign and its stats? (Messages already sent stay in conversations.)') && await act(() => del(`/campaigns/${id}`), 'Deleted')) loadCampaigns(); }
 function campSchedule(id) {
@@ -769,15 +804,16 @@ function campSchedule(id) {
 }
 async function campStats(id) {
   const d = await act(() => api(`/campaigns/${id}/analytics`)); if (!d) return;
-  openModal(`${modalHead(esc(d.name))}<div class="stats"><div class="stat"><div class="stat-num">${d.total}</div><div class="stat-label">Recipients</div></div><div class="stat"><div class="stat-num" style="color:var(--ok)">${d.sent}</div><div class="stat-label">Sent</div></div><div class="stat"><div class="stat-num">${d.pending}</div><div class="stat-label">Pending</div></div><div class="stat"><div class="stat-num" style="color:var(--danger)">${d.failed}</div><div class="stat-label">Failed</div></div><div class="stat"><div class="stat-num" style="color:var(--warn)">${d.skipped}</div><div class="stat-label">Skipped (DND / no phone)</div></div><div class="stat"><div class="stat-num">${d.replied}</div><div class="stat-label">Replied (${d.reply_rate}%)</div></div></div>
-  <div class="section-title">Message</div><div class="note">${esc(d.message)}</div>
+  openModal(`${modalHead(esc(d.name))}<div class="stats"><div class="stat"><div class="stat-num">${d.total}</div><div class="stat-label">Recipients</div></div><div class="stat"><div class="stat-num" style="color:var(--ok)">${d.sent}</div><div class="stat-label">Sent</div></div><div class="stat"><div class="stat-num">${d.pending}</div><div class="stat-label">Pending</div></div><div class="stat"><div class="stat-num" style="color:var(--danger)">${d.failed}</div><div class="stat-label">Failed</div></div><div class="stat"><div class="stat-num" style="color:var(--warn)">${d.skipped}</div><div class="stat-label">Skipped (DND / no phone)</div></div><div class="stat"><div class="stat-num">${d.replied}</div><div class="stat-label">Replied (${d.reply_rate}%)</div></div>${d.channel === 'email' ? `<div class="stat"><div class="stat-num">${d.opened}</div><div class="stat-label">Opened (${d.open_rate}%)</div></div>` : ''}</div>
+  <div class="section-title">Message</div><div class="note">${d.channel === 'email' ? `<b>${esc(d.subject)}</b>\n\n` : ''}${esc(d.message)}</div>
   ${d.failures.length ? `<div class="section-title">Failed / skipped</div><div class="table-wrap" style="max-height:35vh"><table><thead><tr><th>Contact</th><th>Status</th><th>Reason</th></tr></thead><tbody>${d.failures.map((f) => `<tr><td><span class="link" onclick="openContact(${f.contact_id})">${esc(f.name || fmtPhone(f.phone))}</span></td><td>${pill(f.status)}</td><td class="small">${esc(f.error)}</td></tr>`).join('')}</tbody></table></div>` : ''}`, 'wide');
 }
 async function openCampaignModal(opts = {}) {
   const sel = opts.audience?.type === 'selection' ? opts.audience : null;
   openModal(`${modalHead(sel ? `Send SMS to ${sel.count.toLocaleString()} selected contacts` : 'New SMS campaign')}
-  <div class="fg"><label>Campaign name</label><input id="cm-name" placeholder="November promo"></div>
-  <div class="fg"><label>Message</label>${composer('cm-msg', '', { rows: 5 })}<div class="hint">Use variables like {{contact.first_name|there}} — the text after | is used when the field is empty. Include opt-out wording (e.g. "Reply STOP to opt out") on cold outreach.</div></div>
+  <div class="grid2"><div class="fg"><label>Campaign name</label><input id="cm-name" placeholder="November promo"></div><div class="fg"><label>Channel</label><select id="cm-ch" onchange="$('#cm-subj-wrap').style.display=this.value==='email'?'':'none';$('#cm-hint').textContent=this.value==='email'?'An unsubscribe link and your business address are added to every email automatically. Unsubscribed and DND contacts are skipped.':'Use variables like {{contact.first_name|there}} — the text after | is used when the field is empty. Include opt-out wording (e.g. Reply STOP to opt out) on cold outreach.'"><option value="sms">SMS</option><option value="email">Email</option></select></div></div>
+  <div class="fg" id="cm-subj-wrap" style="display:none"><label>Email subject</label><div class="row"><input id="cm-subj" class="grow" placeholder="Quick question, {{contact.first_name|there}}"><button class="btn-sec btn-sm" data-pop onclick="openVarPicker(this,'cm-subj')">{ }</button></div></div>
+  <div class="fg"><label>Message</label>${composer('cm-msg', '', { rows: 5 })}<div class="hint" id="cm-hint">Use variables like {{contact.first_name|there}} — the text after | is used when the field is empty. Include opt-out wording (e.g. Reply STOP to opt out) on cold outreach.</div></div>
   ${sel ? '' : `<div class="fg"><label>Recipients</label><select id="cm-aud" onchange="campAudChange()"><option value="all">All contacts</option><option value="tag">Contacts with a tag</option><option value="smart_list">A smart list</option></select></div>
   <div class="fg" id="cm-aud-tag" style="display:none"><label>Tag</label><select id="cm-tag">${S.tags.map((t) => `<option>${esc(t.name)}</option>`).join('')}</select></div>
   <div class="fg" id="cm-aud-sl" style="display:none"><label>Smart list</label><select id="cm-sl">${S.smartLists.map((l) => `<option value="${esc(l.id)}">${esc(l.name)} (${l.contact_count})</option>`).join('')}</select></div>`}
@@ -786,8 +822,9 @@ async function openCampaignModal(opts = {}) {
   <div class="fg" style="margin-top:12px"><label>When</label><div class="row"><label class="check"><input type="radio" name="cm-when" value="draft" checked> Save as draft</label><label class="check"><input type="radio" name="cm-when" value="now"> Send now</label><label class="check"><input type="radio" name="cm-when" value="later"> Schedule</label><input type="datetime-local" id="cm-at" style="width:auto"></div></div>
   <div class="modal-foot"><button class="btn-sec" onclick="closeModal(this)">Cancel</button><button id="cm-go">Create campaign</button></div>`, 'wide');
   $('#cm-go').onclick = async (e) => {
-    const body = { name: $('#cm-name').value.trim(), message: $('#cm-msg').value.trim(), drip_size: +$('#cm-ds').value || 0, drip_interval: +$('#cm-di').value || 0 };
+    const body = { name: $('#cm-name').value.trim(), message: $('#cm-msg').value.trim(), drip_size: +$('#cm-ds').value || 0, drip_interval: +$('#cm-di').value || 0, channel: $('#cm-ch').value, subject: $('#cm-subj').value.trim() };
     if (!body.name || !body.message) return toast('Enter a name and message', 'err');
+    if (body.channel === 'email' && !body.subject) return toast('Enter an email subject', 'err');
     if (sel) Object.assign(body, sel.payload);
     else {
       const t = $('#cm-aud').value;
@@ -811,8 +848,10 @@ function campAudChange() { const v = $('#cm-aud').value; $('#cm-aud-tag').style.
 // =====================================================================
 const ACTIONS = {
   send_sms: 'Send SMS', send_email: 'Send email', internal_notify: 'Notify me (email)', wait: 'Wait', add_tag: 'Add tag', remove_tag: 'Remove tag',
-  update_field: 'Update contact field', condition: 'If / Else (continue only if…)', set_dnd: 'Set DND', add_note: 'Add note', create_task: 'Create task', ai_reply: 'AI reply', webhook: 'Webhook',
+  update_field: 'Update contact field', condition: 'If / Else (continue only if…)', opportunity: 'Create / update opportunity', set_dnd: 'Set DND', add_note: 'Add note', create_task: 'Create task', ai_reply: 'AI reply', webhook: 'Webhook',
 };
+function pipelineSelect(cur, on) { return `<select onchange="${on}"><option value="">Any pipeline</option>${S.pipelines.map((p) => `<option value="${p.id}" ${String(p.id) === String(cur) ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select>`; }
+function stageSelect(pid, cur, on, anyLabel = 'Any stage') { const p = S.pipelines.find((x) => String(x.id) === String(pid)); return `<select onchange="${on}"><option value="">${anyLabel}</option>${(p ? p.stages : []).map((s) => `<option value="${s.id}" ${String(s.id) === String(cur) ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}</select>`; }
 let WF = null;
 async function pageWorkflows() {
   $('#topbar-right').innerHTML = `<button onclick="openWorkflow()">+ New Workflow</button>`;
@@ -846,6 +885,17 @@ function wfRender() {
   if (t === 'form_submitted') cfg = `<div class="fg"><label>Form</label><select onchange="WF.trigger_config.form_key=this.value"><option value="">Any form</option>${WF.forms.map((f) => `<option value="${esc(f.form_key)}" ${tc.form_key === f.form_key ? 'selected' : ''}>${esc(f.name)}</option>`).join('')}</select></div>`;
   if (t === 'customer_replied') cfg = `<div class="fg"><label>Only if the reply contains (optional)</label><input value="${esc(tc.keyword || '')}" oninput="WF.trigger_config.keyword=this.value" placeholder="e.g. yes"></div>`;
   if (t === 'manual') cfg = `<div class="hint">Contacts enter this workflow only when you add them from the Contacts page (select → "Add to workflow").</div>`;
+  if (['opportunity_created', 'opportunity_stage_changed', 'opportunity_status_changed'].includes(t)) {
+    cfg = `<div class="grid2"><div class="fg"><label>Pipeline</label>${pipelineSelect(tc.pipeline_id, "WF.trigger_config.pipeline_id=this.value;WF.trigger_config.stage_id='';wfRender()")}</div>`;
+    if (t === 'opportunity_stage_changed') cfg += `<div class="fg"><label>Moved into stage</label>${stageSelect(tc.pipeline_id, tc.stage_id, 'WF.trigger_config.stage_id=this.value', tc.pipeline_id ? 'Any stage' : 'Pick a pipeline first')}</div>`;
+    if (t === 'opportunity_status_changed') cfg += `<div class="fg"><label>New status</label><select onchange="WF.trigger_config.status=this.value"><option value="">Any status</option>${['open', 'won', 'lost', 'abandoned'].map((s) => `<option ${tc.status === s ? 'selected' : ''}>${s}</option>`).join('')}</select></div>`;
+    cfg += '</div>';
+  }
+  if (['appointment_booked', 'appointment_status_changed'].includes(t)) {
+    cfg = `<div class="grid2"><div class="fg"><label>Calendar</label><select onchange="WF.trigger_config.calendar_id=this.value"><option value="">Any calendar</option>${S.calendars.map((c) => `<option value="${c.id}" ${String(c.id) === String(tc.calendar_id) ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}</select></div>`;
+    if (t === 'appointment_status_changed') cfg += `<div class="fg"><label>New status</label><select onchange="WF.trigger_config.status=this.value"><option value="">Any</option>${['confirmed', 'cancelled', 'showed', 'noshow'].map((s) => `<option ${tc.status === s ? 'selected' : ''}>${s}</option>`).join('')}</select></div>`;
+    cfg += '</div>';
+  }
   $('#wf-body').innerHTML = `<div class="fg"><label>Workflow name</label><input value="${esc(WF.name)}" oninput="WF.name=this.value" placeholder="New lead follow-up"></div>
   <div class="trigger-box"><div class="step-head"><span class="step-num">⚡</span><span class="step-type">Trigger</span></div>
     <div class="fg"><select onchange="WF.trigger_type=this.value;WF.trigger_config={stop_on_reply:WF.trigger_config.stop_on_reply,allow_reentry:WF.trigger_config.allow_reentry};wfRender()">${Object.entries(S.triggers).map(([k, l]) => `<option value="${k}" ${k === t ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select></div>${cfg}
@@ -856,7 +906,7 @@ function wfRender() {
   ensureCondSetters();
 }
 function wfAdd(a) {
-  const defaults = { wait: { minutes: 60, _unit: 'hours', _amount: 1 }, set_dnd: { dnd: 1 }, condition: { match: 'all', conditions: [{ field: 'tags', operator: 'has_tag', value: '' }] }, create_task: { title: 'Follow up with {{contact.first_name}}', due_in_days: 1 }, internal_notify: { to: '{{user.email}}', subject: '', body: '' } };
+  const defaults = { opportunity: { pipeline_id: S.pipelines[0]?.id || '' }, wait: { minutes: 60, _unit: 'hours', _amount: 1 }, set_dnd: { dnd: 1 }, condition: { match: 'all', conditions: [{ field: 'tags', operator: 'has_tag', value: '' }] }, create_task: { title: 'Follow up with {{contact.first_name}}', due_in_days: 1 }, internal_notify: { to: '{{user.email}}', subject: '', body: '' } };
   WF.steps.push({ action: a, config: JSON.parse(JSON.stringify(defaults[a] || {})) });
   wfRender();
   const steps = $$('#wf-steps .step'); steps[steps.length - 1]?.scrollIntoView({ behavior: 'smooth', block: 'center' });
@@ -867,6 +917,7 @@ function wfSet(i, k, v) { WF.steps[i].config[k] = v; }
 function waitParts(cfg) {
   const m = Number(cfg.minutes || 0);
   if (cfg._unit) return [cfg._amount ?? '', cfg._unit];
+  if (cfg.mode === 'before_appointment' && !m) return [0, 'minutes'];
   if (m && m % 1440 === 0) return [m / 1440, 'days'];
   if (m && m % 60 === 0) return [m / 60, 'hours'];
   return [m, 'minutes'];
@@ -884,9 +935,9 @@ function stepHtml(s, i) {
     case 'send_sms': body = composer(`wf-sms-${i}`, c.message || '', { rows: 3, oninput: `wfSet(${i},'message',this.value)` }); break;
     case 'send_email': body = `<div class="fg"><label>Subject</label><div class="row"><input id="wf-es-${i}" class="grow" value="${esc(c.subject || '')}" ${on('subject')}><button class="btn-sec btn-sm" data-pop onclick="openVarPicker(this,'wf-es-${i}')">{ }</button></div></div><label>Body</label>${composer(`wf-eb-${i}`, c.body || '', { rows: 4, oninput: `wfSet(${i},'body',this.value)`, sms: false, noTemplates: true })}<div class="hint">Sent from your server's mail address; replies go to your Business Email (Settings).</div>`; break;
     case 'internal_notify': body = `<div class="fg"><label>Send to</label><input value="${esc(c.to || '')}" ${on('to')} placeholder="{{user.email}} or you@company.com"></div><div class="fg"><label>Subject</label><input value="${esc(c.subject || '')}" ${on('subject')} placeholder="New reply from {{contact.full_name}}"></div><label>Body</label>${composer(`wf-nb-${i}`, c.body || '', { rows: 3, oninput: `wfSet(${i},'body',this.value)`, sms: false, noTemplates: true })}`; break;
-    case 'wait': { const [amt, unit] = waitParts(c); body = `<div class="row"><span>Wait</span><input type="number" min="1" id="wf-w-amt-${i}" value="${esc(amt)}" style="width:110px" oninput="wfWait(${i})"><select id="wf-w-unit-${i}" style="width:auto" onchange="wfWait(${i})">${['minutes', 'hours', 'days'].map((u) => `<option ${u === unit ? 'selected' : ''}>${u}</option>`).join('')}</select><span class="muted small">then continue</span></div>`; break; }
+    case 'wait': { const [amt, unit] = waitParts(c); const before = c.mode === 'before_appointment'; body = `<div class="row"><select style="width:auto" onchange="WF.steps[${i}].config.mode=this.value==='before'?'before_appointment':'';wfRender()"><option value="delay" ${!before ? 'selected' : ''}>Wait for</option><option value="before" ${before ? 'selected' : ''}>Wait until … before appointment</option></select><input type="number" min="${before ? 0 : 1}" id="wf-w-amt-${i}" value="${esc(amt)}" style="width:100px" oninput="wfWait(${i})"><select id="wf-w-unit-${i}" style="width:auto" onchange="wfWait(${i})">${['minutes', 'hours', 'days'].map((u) => `<option ${u === unit ? 'selected' : ''}>${u}</option>`).join('')}</select><span class="muted small">${before ? "before the contact's next appointment (continues right away if there is none)" : 'then continue'}</span></div>`; break; }
     case 'add_tag': case 'remove_tag': body = `<input list="wf-tags2" value="${esc(c.tag || '')}" ${on('tag')} placeholder="Tag name (comma separate for several)"><datalist id="wf-tags2">${S.tags.map((x) => `<option value="${esc(x.name)}">`).join('')}</datalist>`; break;
-    case 'update_field': body = `<div class="grid2"><div><label>Field</label><select onchange="wfSet(${i},'field',this.value)"><option value="">Choose…</option>${fieldOptions(c.field || '', { exclude: ['tags', 'dnd', 'replied', 'created_at', 'updated_at', 'last_activity_at'] })}</select></div><div><label>New value (variables allowed)</label><input id="wf-uv-${i}" value="${esc(c.value || '')}" ${on('value')}></div></div>`; break;
+    case 'update_field': body = `<div class="grid2"><div><label>Field</label><select onchange="wfSet(${i},'field',this.value)"><option value="">Choose…</option>${fieldOptions(c.field || '', { exclude: NON_EDITABLE })}</select></div><div><label>New value (variables allowed)</label><input id="wf-uv-${i}" value="${esc(c.value || '')}" ${on('value')}></div></div>`; break;
     case 'condition': {
       const conds = c.conditions || (c.conditions = c.field ? [{ field: c.field, operator: ({ equals: 'is', not_equals: 'is_not' })[c.operator] || c.operator, value: c.value }] : []);
       body = `<div class="row" style="margin-bottom:8px"><span class="small muted">Continue only if the contact matches</span><select style="width:auto" onchange="wfSet(${i},'match',this.value)">${['all', 'any'].map((m) => `<option value="${m}" ${(c.match || 'all') === m ? 'selected' : ''}>${m.toUpperCase()}</option>`).join('')}</select><span class="small muted">of:</span></div>` +
@@ -894,6 +945,9 @@ function stepHtml(s, i) {
         `<button class="btn-sec btn-sm" onclick="WF.steps[${i}].config.conditions.push({field:'tags',operator:'has_tag',value:''});wfRender()">+ Add rule</button><div class="hint">If the contact doesn't match, they exit the workflow here.</div>`;
       break;
     }
+    case 'opportunity': body = `<div class="grid2"><div class="fg"><label>Pipeline *</label>${pipelineSelect(c.pipeline_id, `wfSet(${i},'pipeline_id',this.value);wfSet(${i},'stage_id','');wfRender()`).replace('Any pipeline', 'Choose…')}</div><div class="fg"><label>Stage</label>${stageSelect(c.pipeline_id, c.stage_id, `wfSet(${i},'stage_id',this.value)`, 'First stage / keep current')}</div></div>
+      <div class="grid3"><div><label>Name (optional)</label><input value="${esc(c.name || '')}" oninput="wfSet(${i},'name',this.value)" placeholder="{{contact.full_name}}"></div><div><label>Value (optional)</label><input type="number" step="any" value="${esc(c.value || '')}" oninput="wfSet(${i},'value',this.value)"></div><div><label>Status</label><select onchange="wfSet(${i},'status',this.value)"><option value="">Keep / open</option>${['open', 'won', 'lost', 'abandoned'].map((s) => `<option ${c.status === s ? 'selected' : ''}>${s}</option>`).join('')}</select></div></div>
+      <div class="hint">Creates an opportunity for the contact in this pipeline, or moves/updates their existing one.</div>`; break;
     case 'set_dnd': body = `<select onchange="wfSet(${i},'dnd',+this.value)"><option value="1" ${c.dnd ? 'selected' : ''}>Turn DND on (stop all messages)</option><option value="0" ${!c.dnd ? 'selected' : ''}>Turn DND off</option></select>`; break;
     case 'add_note': body = composer(`wf-note-${i}`, c.body || '', { rows: 2, oninput: `wfSet(${i},'body',this.value)`, sms: false, noTemplates: true, noPreview: true }); break;
     case 'create_task': body = `<div class="grid2"><div><label>Task</label><input value="${esc(c.title || '')}" ${on('title')}></div><div><label>Due in (days, 0 = no due date)</label><input type="number" min="0" step="any" value="${esc(c.due_in_days ?? 1)}" ${on('due_in_days')}></div></div>`; break;
@@ -1066,6 +1120,259 @@ curl -X POST -H "X-API-Key: …" -H "Content-Type: application/json" \\
 curl -G -H "X-API-Key: …" ${esc(location.origin)}/api/contacts \\
   --data-urlencode 'filters=[{"field":"tags","operator":"has_tag","value":"hot"},{"field":"created_at","operator":"in_last_days","value":"7"}]'</div>
   <div class="section-title">Inbound webhooks</div><div class="small muted">Twilio inbound SMS: <span class="mono">${esc(s.inbound_sms_webhook)}</span><br>Other providers: <span class="mono">${esc(s.generic_inbound_webhook)}</span></div></div>`;
+}
+
+
+// =====================================================================
+// CONTACT PICKER (typeahead used by opportunity / appointment modals)
+// =====================================================================
+function contactPicker(id, preset) {
+  return `<div class="cpick" id="${id}-wrap"><input type="hidden" id="${id}" value="${preset?.contact_id || ''}">
+  <input id="${id}-q" placeholder="Search contacts by name, phone or email…" value="${esc(preset?.contact_name || '')}" autocomplete="off" oninput="cpSearch('${id}')">
+  <div class="cpick-list" id="${id}-list"></div></div>`;
+}
+const cpSearch = debounce(async (id) => {
+  const q = $(`#${id}-q`).value.trim();
+  const list = $(`#${id}-list`);
+  $(`#${id}`).value = '';
+  if (!q) { list.innerHTML = ''; return; }
+  const d = await api('/contacts?' + qs({ q, per_page: 8 })).catch(() => ({ contacts: [] }));
+  list.innerHTML = d.contacts.map((c) => `<div class="pop-item" data-id="${c.id}" data-name="${esc(displayName(c))}"><span>${esc(displayName(c))}</span><code>${esc(fmtPhone(c.phone) || c.email)}</code></div>`).join('') || `<div class="pop-item muted" data-new="1">No match — a new contact will be created</div>`;
+  list.onclick = (e) => { const it = e.target.closest('.pop-item'); if (!it || it.dataset.new) return; $(`#${id}`).value = it.dataset.id; $(`#${id}-q`).value = it.dataset.name; list.innerHTML = ''; };
+}, 250);
+
+// =====================================================================
+// OPPORTUNITIES (pipeline board)
+// =====================================================================
+const OP = { pipelineId: null, status: 'open', q: '', view: 'board', rows: [] };
+async function refreshPipelines() { S.pipelines = (await api('/pipelines')).pipelines; }
+async function pageOpportunities() {
+  await refreshPipelines();
+  if (!S.pipelines.find((p) => p.id === OP.pipelineId)) OP.pipelineId = S.pipelines[0]?.id;
+  $('#topbar-right').innerHTML = `<button class="btn-sec" onclick="openPipelineEditor()">⚙ Pipelines</button><button onclick="openOppModal()">+ Opportunity</button>`;
+  $('#page').innerHTML = `<div class="toolbar">
+    <select id="op-pipe" style="width:auto" onchange="OP.pipelineId=+this.value;loadOpps()">${S.pipelines.map((p) => `<option value="${p.id}" ${p.id === OP.pipelineId ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select>
+    <select style="width:auto" onchange="OP.status=this.value;loadOpps()">${['open', 'won', 'lost', 'abandoned', 'all'].map((s) => `<option value="${s}" ${OP.status === s ? 'selected' : ''}>${s === 'all' ? 'All statuses' : s[0].toUpperCase() + s.slice(1)}</option>`).join('')}</select>
+    <input type="search" placeholder="Search opportunities…" value="${esc(OP.q)}" oninput="OP.q=this.value;loadOppsDebounced()" style="max-width:260px">
+    <span class="grow"></span><span id="op-total" class="muted"></span>
+    <div class="row" style="gap:2px"><button class="btn-sm ${OP.view === 'board' ? '' : 'btn-sec'}" onclick="OP.view='board';renderOpps()">Board</button><button class="btn-sm ${OP.view === 'list' ? '' : 'btn-sec'}" onclick="OP.view='list';renderOpps()">List</button></div></div>
+  <div id="op-body"></div>`;
+  await loadOpps();
+}
+const loadOppsDebounced = debounce(() => loadOpps(), 300);
+async function loadOpps() {
+  const d = await act(() => api('/opportunities?' + qs({ pipeline_id: OP.pipelineId || '', status: OP.status, q: OP.q }))); if (!d) return;
+  OP.rows = d.opportunities; renderOpps();
+}
+function renderOpps() {
+  const el = $('#op-body'); if (!el) return;
+  const p = S.pipelines.find((x) => x.id === OP.pipelineId);
+  if (!p) { el.innerHTML = '<div class="card empty">No pipelines yet</div>'; return; }
+  const total = OP.rows.reduce((s, o) => s + (o.value || 0), 0);
+  $('#op-total').textContent = `${OP.rows.length} opportunities · ${money(total)}`;
+  if (OP.view === 'list') {
+    el.innerHTML = `<div class="card"><div class="table-wrap"><table><thead><tr><th>Opportunity</th><th>Contact</th><th>Stage</th><th>Status</th><th>Value</th><th>Updated</th></tr></thead><tbody>${OP.rows.map((o) => `<tr><td><span class="link" onclick="openOppModal(${o.id})">${esc(o.name)}</span></td><td><span class="link" onclick="openContact(${o.contact_id})">${esc(o.contact_name || fmtPhone(o.contact_phone) || o.contact_email)}</span></td><td>${esc(o.stage_name)}</td><td>${pill(o.status)}</td><td>${money(o.value)}</td><td class="small">${fmtDate(o.updated_at)}</td></tr>`).join('') || '<tr><td colspan="6" class="empty">No opportunities</td></tr>'}</tbody></table></div></div>`;
+    return;
+  }
+  el.innerHTML = `<div class="board">${p.stages.map((s) => { const items = OP.rows.filter((o) => o.stage_id === s.id); return `<div class="board-col" data-stage="${s.id}" ondragover="event.preventDefault();this.classList.add('over')" ondragleave="this.classList.remove('over')" ondrop="oppDrop(event,${s.id})">
+    <div class="board-head"><b>${esc(s.name)}</b><span class="muted small">${items.length} · ${money(items.reduce((a, o) => a + (o.value || 0), 0))}</span></div>
+    <div class="board-cards">${items.map((o) => `<div class="opp-card" draggable="true" ondragstart="event.dataTransfer.setData('text/plain','${o.id}')" onclick="openOppModal(${o.id})"><div class="row" style="justify-content:space-between;gap:6px"><b>${esc(o.name)}</b>${o.status !== 'open' ? pill(o.status) : ''}</div>${o.contact_name && o.contact_name === o.name ? `<div class="muted small">${esc(fmtPhone(o.contact_phone) || o.contact_email)}</div>` : `<div class="muted small">${esc(o.contact_name || fmtPhone(o.contact_phone) || o.contact_email)}</div>`}<div class="row" style="justify-content:space-between;margin-top:6px"><span class="opp-val">${money(o.value)}</span><span class="muted small">${fmtDate(o.stage_changed_at || o.updated_at, false)}</span></div></div>`).join('')}</div>
+    <button class="btn-link small" style="margin-top:6px" onclick="openOppModal(null,{stage_id:${s.id}})">+ Add</button></div>`; }).join('')}</div>`;
+}
+async function oppDrop(e, stageId) {
+  e.preventDefault(); e.currentTarget.classList.remove('over');
+  const id = +e.dataTransfer.getData('text/plain');
+  const o = OP.rows.find((x) => x.id === id); if (!o || o.stage_id === stageId) return;
+  o.stage_id = stageId; renderOpps();
+  if (!(await act(() => patch(`/opportunities/${id}`, { stage_id: stageId }), 'Moved'))) loadOpps();
+  else refreshPipelines();
+}
+async function openOppModal(id, preset = {}) {
+  if (!S.pipelines.length) await refreshPipelines();
+  let o = { name: '', value: '', status: 'open', pipeline_id: preset.pipeline_id || OP.pipelineId || S.pipelines[0]?.id, stage_id: preset.stage_id || '', source: '', notes: '', contact_id: preset.contact_id, contact_name: preset.contact_name };
+  if (id) {
+    const d = await act(() => api(`/opportunities?status=all`)); if (!d) return;
+    const f = d.opportunities.find((x) => x.id === id); if (!f) return toast('Opportunity not found', 'err');
+    o = f;
+  }
+  const stagesFor = (pid) => (S.pipelines.find((p) => String(p.id) === String(pid))?.stages || []).map((s) => `<option value="${s.id}" ${String(s.id) === String(o.stage_id) ? 'selected' : ''}>${esc(s.name)}</option>`).join('');
+  const m = openModal(`${modalHead(id ? 'Edit opportunity' : 'New opportunity')}
+  ${id ? `<div class="fg"><label>Contact</label><div><span class="link" onclick="openContact(${o.contact_id})">${esc(o.contact_name || fmtPhone(o.contact_phone) || o.contact_email)}</span></div></div>` : `<div class="fg"><label>Contact</label>${contactPicker('op-contact', preset)}<div class="hint">Pick an existing contact, or type a new name and fill phone/email below.</div></div>
+  <div class="grid2" id="op-newc"><div class="fg"><label>New contact phone</label><input id="op-nphone"></div><div class="fg"><label>New contact email</label><input id="op-nemail"></div></div>`}
+  <div class="fg"><label>Opportunity name</label><input id="op-name" value="${esc(o.name)}" placeholder="Defaults to the contact's name"></div>
+  <div class="grid3"><div class="fg"><label>Pipeline</label><select id="op-pipe-sel" onchange="opStages(this.value)">${S.pipelines.map((p) => `<option value="${p.id}" ${String(p.id) === String(o.pipeline_id) ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select></div>
+  <div class="fg"><label>Stage</label><select id="op-stage">${stagesFor(o.pipeline_id)}</select></div>
+  <div class="fg"><label>Status</label><select id="op-status">${['open', 'won', 'lost', 'abandoned'].map((s) => `<option ${o.status === s ? 'selected' : ''}>${s}</option>`).join('')}</select></div></div>
+  <div class="grid2"><div class="fg"><label>Value ($)</label><input id="op-value" type="number" step="any" value="${esc(o.value)}"></div><div class="fg"><label>Source</label><input id="op-source" value="${esc(o.source)}"></div></div>
+  <div class="fg"><label>Notes</label><textarea id="op-notes" rows="2">${esc(o.notes)}</textarea></div>
+  <div class="modal-foot">${id ? '<button class="btn-danger" id="op-del" style="margin-right:auto">Delete</button>' : ''}<button class="btn-sec" onclick="closeModal(this)">Cancel</button><button id="op-go">Save</button></div>`, 'wide');
+  if (id) $('#op-del').onclick = async (e) => { if (confirm('Delete this opportunity?') && await act(() => del(`/opportunities/${id}`), 'Deleted')) { closeModal(e.target); afterOppChange(); } };
+  $('#op-go').onclick = async (e) => {
+    const body = { name: $('#op-name').value.trim(), pipeline_id: +$('#op-pipe-sel').value, stage_id: +$('#op-stage').value, status: $('#op-status').value, value: $('#op-value').value || 0, source: $('#op-source').value, notes: $('#op-notes').value };
+    if (!id) {
+      const cid = $('#op-contact').value;
+      if (cid) body.contact_id = +cid;
+      else {
+        const nm = $('#op-contact-q').value.trim();
+        body.new_contact = { name: nm, phone: $('#op-nphone').value.trim(), email: $('#op-nemail').value.trim() };
+        if (!nm && !body.new_contact.phone && !body.new_contact.email) return toast('Pick a contact or enter a new one', 'err');
+      }
+    }
+    const r = await act(() => (id ? patch(`/opportunities/${id}`, body) : post('/opportunities', body)), 'Opportunity saved');
+    if (r) { closeModal(e.target); afterOppChange(); }
+  };
+  return m;
+}
+function opStages(pid) { const p = S.pipelines.find((x) => String(x.id) === String(pid)); $('#op-stage').innerHTML = (p ? p.stages : []).map((s) => `<option value="${s.id}">${esc(s.name)}</option>`).join(''); }
+function afterOppChange() { refreshPipelines(); if (location.hash.startsWith('#/opportunities')) loadOpps(); if ($('#cd-modal') && CD) { CD._tab = 'opps'; cdReload(); } }
+function openPipelineEditor() {
+  const render = () => `${modalHead('Pipelines')}<p class="muted small" style="margin-bottom:12px">Rename stages, drag order with ↑↓, add or remove stages. Deals in a removed stage move to the first stage.</p>
+  ${S.pipelines.map((p, pi) => `<div class="card" style="background:var(--card2)"><div class="row" style="margin-bottom:10px"><input value="${esc(p.name)}" class="grow" oninput="S.pipelines[${pi}].name=this.value"><button class="btn-sm" onclick="savePipeline(${pi})">Save</button><button class="icon-btn" title="Delete pipeline" onclick="deletePipeline(${pi})">🗑</button></div>
+    ${p.stages.map((s, si) => `<div class="row" style="margin-bottom:6px"><span class="muted small" style="width:18px">${si + 1}</span><input value="${esc(s.name)}" class="grow" oninput="S.pipelines[${pi}].stages[${si}].name=this.value"><span class="muted small" style="width:70px">${s.open_count || 0} deals</span><button class="icon-btn" onclick="stageMove(${pi},${si},-1)">↑</button><button class="icon-btn" onclick="stageMove(${pi},${si},1)">↓</button><button class="icon-btn" onclick="stageDel(${pi},${si})">✕</button></div>`).join('')}
+    <button class="btn-sec btn-sm" onclick="S.pipelines[${pi}].stages.push({name:'New stage'});rerenderPipes()">+ Add stage</button></div>`).join('')}
+  <div class="row"><input id="np-name" placeholder="New pipeline name (e.g. Roofing Jobs)" class="grow"><button onclick="newPipeline()">+ Create pipeline</button></div>`;
+  const m = openModal(render(), 'wide'); m.id = 'pipe-modal';
+  window.rerenderPipes = () => { $('#pipe-modal .modal').innerHTML = render(); };
+}
+function stageMove(pi, si, d) { const st = S.pipelines[pi].stages; const j = si + d; if (j < 0 || j >= st.length) return; [st[si], st[j]] = [st[j], st[si]]; rerenderPipes(); }
+function stageDel(pi, si) { const s = S.pipelines[pi].stages[si]; if (S.pipelines[pi].stages.length < 2) return toast('A pipeline needs at least one stage', 'err'); if (s.open_count && !confirm(`"${s.name}" has ${s.open_count} open deals. They'll move to the first stage when you save. Continue?`)) return; S.pipelines[pi].stages.splice(si, 1); rerenderPipes(); }
+async function savePipeline(pi) { const p = S.pipelines[pi]; if (await act(() => patch(`/pipelines/${p.id}`, { name: p.name, stages: p.stages.map((s) => ({ id: s.id, name: s.name })) }), 'Pipeline saved')) { await refreshPipelines(); rerenderPipes(); if (location.hash.startsWith('#/opportunities')) pageOpportunities(); } }
+async function deletePipeline(pi) {
+  const p = S.pipelines[pi]; if (!confirm(`Delete pipeline "${p.name}"?`)) return;
+  try { await del(`/pipelines/${p.id}`); } catch (e) { if (e.status === 409 && confirm(e.message + '\nDelete it AND all its opportunities?')) { if (!(await act(() => api(`/pipelines/${p.id}?force=1`, { method: 'DELETE' })))) return; } else { if (e.status !== 409) toast(e.message, 'err'); return; } }
+  toast('Pipeline deleted'); await refreshPipelines(); rerenderPipes(); if (location.hash.startsWith('#/opportunities')) pageOpportunities();
+}
+async function newPipeline() { const name = $('#np-name').value.trim(); if (!name) return; if (await act(() => post('/pipelines', { name }), 'Pipeline created')) { await refreshPipelines(); rerenderPipes(); if (location.hash.startsWith('#/opportunities')) pageOpportunities(); } }
+
+// =====================================================================
+// CALENDARS + APPOINTMENTS
+// =====================================================================
+const CAL = { view: 'upcoming', calId: '' };
+async function refreshCalendars() { S.calendars = (await api('/calendars')).calendars; }
+async function pageCalendars() {
+  await refreshCalendars();
+  $('#topbar-right').innerHTML = `<button class="btn-sec" onclick="openCalendarEditor()">+ New Calendar</button><button onclick="openApptModal()">+ Appointment</button>`;
+  $('#page').innerHTML = `<div class="card"><div class="card-head"><h3>Booking calendars</h3></div>
+    ${S.calendars.length ? `<div class="table-wrap" style="max-height:none;min-height:0"><table><thead><tr><th>Calendar</th><th>Length</th><th>Public booking link</th><th>Status</th><th></th></tr></thead><tbody>${S.calendars.map((c) => `<tr><td><b>${esc(c.name)}</b></td><td>${c.duration} min</td><td><a href="${esc(c.booking_url)}" target="_blank">${esc(c.booking_url)}</a> <button class="btn-sec btn-sm" onclick="navigator.clipboard.writeText(${esc(JSON.stringify(c.booking_url))}).then(()=>toast('Link copied'))">Copy</button></td><td>${c.active ? pill('active') : pill('paused')}</td><td><div class="row" style="gap:4px;flex-wrap:nowrap"><button class="btn-sec btn-sm" onclick="openCalendarEditor(${c.id})">Edit</button><button class="icon-btn" onclick="deleteCalendar(${c.id})">🗑</button></div></td></tr>`).join('')}</tbody></table></div>
+    <div class="hint" style="margin-top:8px">Put the booking link in texts with the variable <span class="mono">{{calendar.your_slug}}</span> (Variables → Business), on your website, or in your email signature.</div>` : '<div class="empty">Create a calendar to get a public booking page like Calendly / HighLevel.</div>'}</div>
+  <div class="card"><div class="card-head"><h3>Appointments</h3><div class="row"><select style="width:auto" onchange="CAL.calId=this.value;loadAppts()"><option value="">All calendars</option>${S.calendars.map((c) => `<option value="${c.id}" ${String(c.id) === String(CAL.calId) ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}</select>
+    <select style="width:auto" onchange="CAL.view=this.value;loadAppts()">${[['upcoming', 'Upcoming'], ['past', 'Past'], ['cancelled', 'Cancelled']].map(([k, l]) => `<option value="${k}" ${CAL.view === k ? 'selected' : ''}>${l}</option>`).join('')}</select></div></div><div id="appt-list"></div></div>`;
+  await loadAppts();
+}
+async function loadAppts() {
+  const now = new Date().toISOString();
+  const params = { calendar_id: CAL.calId };
+  if (CAL.view === 'upcoming') Object.assign(params, { from: now });
+  if (CAL.view === 'past') Object.assign(params, { to: now, order: 'desc' });
+  if (CAL.view === 'cancelled') Object.assign(params, { status: 'cancelled', order: 'desc' });
+  const d = await act(() => api('/appointments?' + qs(params))); if (!d) return;
+  let rows = d.appointments;
+  if (CAL.view === 'upcoming') rows = rows.filter((a) => a.status !== 'cancelled');
+  const groups = {};
+  rows.forEach((a) => { const k = new Date(a.start_at).toLocaleDateString([], { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' }); (groups[k] = groups[k] || []).push(a); });
+  $('#appt-list').innerHTML = Object.entries(groups).map(([day, items]) => `<div class="section-title">${esc(day)}</div>${items.map((a) => `<div class="timeline-item"><div class="tl-ico">📅</div><div class="grow"><b>${new Date(a.start_at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })} – ${new Date(a.end_at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}</b> · <span class="link" onclick="openContact(${a.contact_id})">${esc(a.contact_name || fmtPhone(a.contact_phone) || a.contact_email)}</span> ${pill(a.status)}<div class="muted small">${esc(a.calendar_name)}${a.contact_phone ? ' · ' + esc(fmtPhone(a.contact_phone)) : ''}${a.notes ? ' · ' + esc(a.notes) : ''}</div></div>
+    <select style="width:auto" onchange="setApptStatus(${a.id},this.value)">${['confirmed', 'showed', 'noshow', 'cancelled'].map((s) => `<option value="${s}" ${a.status === s ? 'selected' : ''}>${{ confirmed: 'Confirmed', showed: 'Showed', noshow: 'No-show', cancelled: 'Cancelled' }[s]}</option>`).join('')}</select><button class="btn-sec btn-sm" onclick="openApptModal(${a.id})">Edit</button></div>`).join('')}`).join('') || '<div class="empty">No appointments</div>';
+}
+async function setApptStatus(id, status) { if (await act(() => patch(`/appointments/${id}`, { status }), 'Updated')) loadAppts(); }
+async function deleteCalendar(id) { const c = S.calendars.find((x) => x.id === id); if (confirm(`Delete calendar "${c.name}" and all its appointments? The booking link will stop working.`) && await act(() => del(`/calendars/${id}`), 'Calendar deleted')) pageCalendars(); }
+const DAY_LABELS = { mon: 'Monday', tue: 'Tuesday', wed: 'Wednesday', thu: 'Thursday', fri: 'Friday', sat: 'Saturday', sun: 'Sunday' };
+function openCalendarEditor(id) {
+  const c = id ? S.calendars.find((x) => x.id === id) : { name: '', description: '', duration: 30, slot_interval: 30, buffer_minutes: 0, min_notice_minutes: 120, days_ahead: 30, timezone: S.settings?.timezone || S.me?.timezone || 'America/New_York', availability: { mon: [['09:00', '17:00']], tue: [['09:00', '17:00']], wed: [['09:00', '17:00']], thu: [['09:00', '17:00']], fri: [['09:00', '17:00']], sat: [], sun: [] }, confirmation_sms: "Hi {{contact.first_name|there}}, you're booked with {{location.name}} for {{appointment.date_time}}. Need to cancel? {{appointment.cancel_link}}", notify_owner: 1, active: 1, slug: '' };
+  const av = c.availability || {};
+  openModal(`${modalHead(id ? 'Edit calendar' : 'New booking calendar')}
+  <div class="grid2"><div class="fg"><label>Calendar name</label><input id="ce-name" value="${esc(c.name)}" placeholder="Free Estimate"></div><div class="fg"><label>Booking link</label><div class="row" style="gap:4px;flex-wrap:nowrap"><span class="muted small">/book/</span><input id="ce-slug" value="${esc(c.slug)}" placeholder="auto"></div></div></div>
+  <div class="fg"><label>Description (shown on booking page)</label><textarea id="ce-desc" rows="2">${esc(c.description)}</textarea></div>
+  <div class="grid3"><div class="fg"><label>Appointment length (min)</label><input id="ce-dur" type="number" value="${c.duration}"></div><div class="fg"><label>Slot every (min)</label><input id="ce-int" type="number" value="${c.slot_interval}"></div><div class="fg"><label>Buffer between (min)</label><input id="ce-buf" type="number" value="${c.buffer_minutes}"></div></div>
+  <div class="grid3"><div class="fg"><label>Minimum notice (hours)</label><input id="ce-notice" type="number" step="any" value="${c.min_notice_minutes / 60}"></div><div class="fg"><label>Bookable days ahead</label><input id="ce-ahead" type="number" value="${c.days_ahead}"></div><div class="fg"><label>Timezone</label><select id="ce-tz">${[...new Set([c.timezone, ...TZS])].filter(Boolean).map((t) => `<option ${t === c.timezone ? 'selected' : ''}>${esc(t)}</option>`).join('')}</select></div></div>
+  <div class="section-title">Weekly availability</div>
+  ${Object.keys(DAY_LABELS).map((d) => { const w = (av[d] || [])[0]; return `<div class="row" style="margin-bottom:6px"><label class="check" style="width:130px"><input type="checkbox" id="ce-on-${d}" ${w ? 'checked' : ''}> ${DAY_LABELS[d]}</label><input type="time" id="ce-a-${d}" value="${w ? w[0] : '09:00'}" style="width:130px"><span class="muted">to</span><input type="time" id="ce-b-${d}" value="${w ? w[1] : '17:00'}" style="width:130px"></div>`; }).join('')}
+  <div class="section-title">Confirmation text (sent right after booking; leave blank for none)</div>${composer('ce-sms', c.confirmation_sms || '', { rows: 3 })}
+  <div class="row" style="margin-top:10px"><label class="check"><input type="checkbox" id="ce-notify" ${c.notify_owner ? 'checked' : ''}> Email me when someone books</label><label class="check"><input type="checkbox" id="ce-active" ${c.active ? 'checked' : ''}> Booking page active</label></div>
+  <div class="hint">For reminders, use the "Appointment Reminders" workflow template.</div>
+  <div class="modal-foot"><button class="btn-sec" onclick="closeModal(this)">Cancel</button><button id="ce-go">Save calendar</button></div>`, 'wide');
+  $('#ce-go').onclick = async (e) => {
+    const availability = {};
+    Object.keys(DAY_LABELS).forEach((d) => { availability[d] = $(`#ce-on-${d}`).checked ? [[$(`#ce-a-${d}`).value, $(`#ce-b-${d}`).value]] : []; });
+    const body = { name: $('#ce-name').value.trim(), description: $('#ce-desc').value, duration: +$('#ce-dur').value, slot_interval: +$('#ce-int').value, buffer_minutes: +$('#ce-buf').value || 0,
+      min_notice_minutes: Math.round((+$('#ce-notice').value || 0) * 60), days_ahead: +$('#ce-ahead').value, timezone: $('#ce-tz').value, availability, confirmation_sms: $('#ce-sms').value,
+      notify_owner: $('#ce-notify').checked ? 1 : 0, active: $('#ce-active').checked ? 1 : 0 };
+    if ($('#ce-slug').value.trim()) body.slug = $('#ce-slug').value.trim();
+    if (await act(() => (id ? patch(`/calendars/${id}`, body) : post('/calendars', body)), 'Calendar saved')) { closeModal(e.target); await refreshFields(); pageCalendars(); }
+  };
+}
+async function openApptModal(id, preset = {}) {
+  await refreshCalendars();
+  if (!S.calendars.length) { toast('Create a calendar first (Calendars → New Calendar)', 'err'); return; }
+  let a = { calendar_id: S.calendars[0].id, start_at: '', notes: '', title: '', contact_id: preset.contact_id, contact_name: preset.contact_name, status: 'confirmed' };
+  if (id) { const d = await act(() => api('/appointments?' + qs({ order: 'desc' }))); const f = d?.appointments.find((x) => x.id === id); if (!f) return toast('Appointment not found', 'err'); a = f; }
+  const local = (iso) => { if (!iso) return ''; const d = new Date(iso); d.setMinutes(d.getMinutes() - d.getTimezoneOffset()); return d.toISOString().slice(0, 16); };
+  openModal(`${modalHead(id ? 'Edit appointment' : 'New appointment')}
+  ${id ? `<div class="fg"><label>Contact</label><span class="link" onclick="openContact(${a.contact_id})">${esc(a.contact_name || fmtPhone(a.contact_phone))}</span></div>` : `<div class="fg"><label>Contact</label>${contactPicker('ap-contact', preset)}</div>`}
+  <div class="grid2"><div class="fg"><label>Calendar</label><select id="ap-cal" ${id ? 'disabled' : ''}>${S.calendars.map((c) => `<option value="${c.id}" ${c.id === a.calendar_id ? 'selected' : ''}>${esc(c.name)} (${c.duration} min)</option>`).join('')}</select></div>
+  <div class="fg"><label>Date & time (your local time)</label><input type="datetime-local" id="ap-start" value="${local(a.start_at)}"></div></div>
+  <div class="fg"><label>Notes</label><textarea id="ap-notes" rows="2">${esc(a.notes)}</textarea></div>
+  ${id ? `<div class="fg"><label>Status</label><select id="ap-status">${['confirmed', 'showed', 'noshow', 'cancelled'].map((s) => `<option ${a.status === s ? 'selected' : ''}>${s}</option>`).join('')}</select></div>` : '<label class="check"><input type="checkbox" id="ap-confirm" checked> Send the calendar\'s confirmation text</label>'}
+  <label class="check" style="margin-top:6px"><input type="checkbox" id="ap-force"> Allow double-booking</label>
+  <div class="modal-foot">${id ? '<button class="btn-danger" id="ap-del" style="margin-right:auto">Delete</button>' : ''}<button class="btn-sec" onclick="closeModal(this)">Cancel</button><button id="ap-go">Save</button></div>`, 'wide');
+  if (id) $('#ap-del').onclick = async (e) => { if (confirm('Delete this appointment? (To keep history, set status to Cancelled instead.)') && await act(() => del(`/appointments/${id}`), 'Deleted')) { closeModal(e.target); afterApptChange(); } };
+  $('#ap-go').onclick = async (e) => {
+    const v = $('#ap-start').value; if (!v) return toast('Pick a date and time', 'err');
+    const body = { start_at: new Date(v).toISOString(), notes: $('#ap-notes').value, allow_conflict: $('#ap-force').checked };
+    let r;
+    if (id) { if (local(a.start_at) === v) delete body.start_at; body.status = $('#ap-status').value; r = await act(() => patch(`/appointments/${id}`, body), 'Appointment updated'); }
+    else {
+      const cid = $('#ap-contact').value; if (!cid) return toast('Pick a contact from the search results', 'err');
+      Object.assign(body, { contact_id: +cid, calendar_id: +$('#ap-cal').value, send_confirmation: $('#ap-confirm').checked });
+      r = await act(() => post('/appointments', body), 'Appointment booked');
+    }
+    if (r) { closeModal(e.target); afterApptChange(); }
+  };
+}
+function afterApptChange() { if (location.hash.startsWith('#/calendars')) loadAppts(); if ($('#cd-modal') && CD) { CD._tab = 'appts'; cdReload(); } }
+
+// =====================================================================
+// DUPLICATES + MERGE
+// =====================================================================
+function contactSummary(c) { return `${esc(displayName(c))}<div class="muted small">${esc(fmtPhone(c.phone))}${c.email ? ' · ' + esc(c.email) : ''}${c.company_name ? ' · ' + esc(c.company_name) : ''} · added ${fmtDate(c.created_at, false)}</div>${(c.tag_list || []).map(tagHtml).join('')}`; }
+let DUP = [];
+async function openDuplicates() {
+  const d = await act(() => api('/contacts/duplicates')); if (!d) return;
+  DUP = d.groups;
+  const m = openModal(`${modalHead(`Possible duplicates (${DUP.length})`)}<div id="dup-body"></div>`, 'wide'); m.id = 'dup-modal';
+  renderDup();
+}
+function renderDup() {
+  const exact = DUP.filter((g) => g.match !== 'name').length;
+  $('#dup-body').innerHTML = DUP.length ? `<p class="muted small" style="margin-bottom:10px">Pick the record to keep in each group. Merging fills its empty fields from the others and moves over all tags, notes, tasks, messages, opportunities and appointments — nothing is lost.</p>
+  ${exact ? `<div class="row" style="margin-bottom:12px"><button onclick="mergeAllExact(this)">Merge all ${exact} exact phone/email matches</button><span class="muted small">keeps the oldest record in each group</span></div>` : ''}
+  ${DUP.map((g, gi) => `<div class="card" style="background:var(--card2)"><div class="row" style="margin-bottom:8px"><b>Same ${esc(g.match)}:</b><span class="mono small">${esc(g.match === 'phone' ? fmtPhone(g.value) : g.value)}</span>${g.match === 'name' ? '<span class="pill st-paused">check before merging</span>' : ''}<span class="grow"></span><button class="btn-sm" onclick="mergeGroup(${gi},this)">Merge ${g.contacts.length}</button></div>
+    ${g.contacts.map((c, ci) => `<label class="check" style="align-items:flex-start;margin-bottom:6px"><input type="radio" name="dup-${gi}" value="${c.id}" ${ci === 0 ? 'checked' : ''}><div>${contactSummary(c)}</div></label>`).join('')}</div>`).join('')}` : '<div class="empty">No duplicates found 🎉</div>';
+}
+async function mergeGroup(gi, btn) {
+  const g = DUP[gi]; const primary = +$(`input[name=dup-${gi}]:checked`).value;
+  btn.disabled = true;
+  if (await act(() => post('/contacts/merge', { primary_id: primary, ids: g.contacts.map((c) => c.id).filter((i) => i !== primary) }), 'Merged')) { DUP.splice(gi, 1); renderDup(); if (location.hash.startsWith('#/contacts')) loadContacts(); }
+  else btn.disabled = false;
+}
+async function mergeAllExact(btn) {
+  const groups = DUP.filter((g) => g.match !== 'name');
+  if (!confirm(`Merge ${groups.length} groups? The oldest record in each group is kept.`)) return;
+  btn.disabled = true;
+  const seen = new Set(); const payload = [];
+  groups.forEach((g) => { const ids = g.contacts.map((c) => c.id).filter((i) => !seen.has(i)); if (ids.length > 1) { ids.forEach((i) => seen.add(i)); payload.push({ primary_id: ids[0], ids: ids.slice(1) }); } });
+  const r = await act(() => post('/contacts/merge', { groups: payload }));
+  if (r) { toast(`Merged ${r.merged} duplicate contacts`); closeModal($('#dup-modal')); if (location.hash.startsWith('#/contacts')) loadContacts(); openDuplicates(); }
+  else btn.disabled = false;
+}
+async function mergeSelected() {
+  const rows = CS.rows.filter((r) => CS.selected.has(r.id));
+  const extra = [...CS.selected].filter((id) => !rows.find((r) => r.id === id));
+  const all = rows.concat(await Promise.all(extra.map((id) => api(`/contacts/${id}`).then((d) => d.contact))));
+  all.sort((a, b) => (a.created_at || '').localeCompare(b.created_at || ''));
+  openModal(`${modalHead(`Merge ${all.length} contacts`)}<p class="muted small" style="margin-bottom:10px">Choose the record to keep. Empty fields are filled from the others; tags, notes, tasks, messages, opportunities and appointments are all moved over. The other records are then deleted.</p>
+  ${all.map((c, i) => `<label class="check" style="align-items:flex-start;margin-bottom:8px"><input type="radio" name="ms" value="${c.id}" ${i === 0 ? 'checked' : ''}><div>${contactSummary(c)}</div></label>`).join('')}
+  <div class="modal-foot"><button class="btn-sec" onclick="closeModal(this)">Cancel</button><button id="ms-go">Merge</button></div>`, 'wide');
+  $('#ms-go').onclick = async (e) => { const p = +$('input[name=ms]:checked').value; if (await act(() => post('/contacts/merge', { primary_id: p, ids: all.map((c) => c.id).filter((i) => i !== p) }), 'Contacts merged')) { closeModal(e.target); clearSelection(); loadContacts(); openContact(p); } };
 }
 
 // ---------- start ----------

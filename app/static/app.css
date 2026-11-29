@@ -1,6 +1,6 @@
 *{box-sizing:border-box;margin:0;padding:0}
 :root{--bg:#0a0c12;--card:#121622;--card2:#0e1220;--input:#0b0e17;--accent:#8c72f5;--accent-h:#7a62e5;--text:#e4e7ef;--muted:#a5aec0;--border:#ffffff17;--sidebar:230px;--ok:#39d98a;--warn:#f5b84a;--danger:#ef4444}
-html,body{height:100%}
+html,body{color-scheme:dark;height:100%}
 body{font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--text);font-size:14px}
 a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
 .layout{display:flex;min-height:100vh}
@@ -146,5 +146,16 @@ td.trunc{max-width:220px;white-space:nowrap;overflow:hidden;text-overflow:ellips
 .progress>div{height:100%;background:var(--accent);transition:width .3s}
 .code-box{background:var(--input);border:1px solid var(--border);border-radius:8px;padding:10px;font-family:ui-monospace,Consolas,monospace;font-size:12px;word-break:break-all;white-space:pre-wrap;color:#9ff3c4}
 .map-table td{padding:7px 8px}.map-table select{padding:6px 8px}
+.board{scrollbar-color:#333a50 transparent;display:flex;gap:12px;overflow-x:auto;padding-bottom:10px;align-items:flex-start;min-height:calc(100vh - 170px)}
+.board-col{flex:0 0 270px;background:var(--card);border:1px solid var(--border);border-radius:12px;padding:10px;max-height:calc(100vh - 170px);display:flex;flex-direction:column}
+.board-col.over{border-color:var(--accent);background:#8c72f514}
+.board-head{display:flex;justify-content:space-between;align-items:baseline;gap:6px;padding:2px 4px 10px;border-bottom:1px solid var(--border);margin-bottom:8px}
+.board-cards{overflow-y:auto;display:flex;flex-direction:column;gap:8px;min-height:40px}
+.opp-card{background:var(--card2);border:1px solid var(--border);border-radius:10px;padding:10px;cursor:pointer}
+.opp-card:hover{border-color:var(--accent)}
+.opp-val{font-weight:700;color:var(--ok)}
+.cpick{position:relative}
+.cpick-list{position:absolute;left:0;right:0;top:100%;z-index:30;background:#151a29;border:1px solid var(--border);border-radius:8px;max-height:260px;overflow:auto;box-shadow:0 10px 30px #000a}
+.cpick-list:empty{display:none}
 @media(max-width:900px){.sidebar{width:62px}.sidebar-logo{font-size:0;padding:16px 26px}.account-switcher,.sidebar-user{display:none}.nav a span:not(.ico){display:none}.main{margin-left:62px;padding:12px}
 .conv-layout,.cd-layout{grid-template-columns:1fr;height:auto}.grid2,.grid3{grid-template-columns:1fr}.filter-row{grid-template-columns:1fr 1fr}}
