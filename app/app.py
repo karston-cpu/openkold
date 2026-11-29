@@ -1912,7 +1912,8 @@ async function sendCode(){const email=document.getElementById('email').value.tri
 async function verifyCode(){const email=document.getElementById('email').value.trim(),code=document.getElementById('code').value.trim();if(!code){show('Enter the code');return}const d=await post('/api/auth/verify',{email,code});if(d.ok){location.href='/dashboard'}else{show(d.error||'Invalid code')}}
 document.getElementById('email').addEventListener('keydown',e=>{if(e.key==='Enter')sendCode()});document.getElementById('code').addEventListener('keydown',e=>{if(e.key==='Enter')verifyCode()});
 const pre=new URLSearchParams(location.search).get('email');if(pre)document.getElementById('email').value=pre;
-</script></body></html>'''
+</script><p style="text-align:center;font-size:12px;opacity:.7;margin-top:18px"><a href="/privacy" style="color:inherit">Privacy Policy</a> · <a href="/terms" style="color:inherit">Terms of Service</a></p>
+</body></html>'''
 
 
 @app.get('/setup')
@@ -5387,6 +5388,66 @@ def google_calendars(conn_id):
     cals = [{'id': x['id'], 'name': x.get('summaryOverride') or x.get('summary') or x['id'], 'primary': bool(x.get('primary'))} for x in d.get('items', [])]
     cals.sort(key=lambda x: (not x['primary'], x['name'].lower()))
     return jsonify({'calendars': cals})
+
+
+
+# =====================================================================
+# Public legal pages (required for Google OAuth publishing / verification)
+# =====================================================================
+
+LEGAL_HTML = """<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{{ title }} — KoldEmail CRM</title>
+<style>body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#f6f7f9;color:#1d2230;margin:0;line-height:1.6}.w{max-width:780px;margin:40px auto;background:#fff;border-radius:14px;padding:36px 40px;box-shadow:0 4px 24px #0000000f}h1{margin-top:0}h2{font-size:18px;margin-top:28px}a{color:#2563eb}.m{color:#6b7385;font-size:14px}footer{max-width:780px;margin:0 auto 40px;color:#6b7385;font-size:13px;text-align:center}</style></head>
+<body><div class="w"><h1>{{ title }}</h1><p class="m">Last updated: November 28, 2026</p>{{ body|safe }}</div>
+<footer>KoldEmail CRM · <a href="/privacy">Privacy Policy</a> · <a href="/terms">Terms of Service</a> · <a href="/login">Sign in</a></footer></body></html>"""
+
+PRIVACY_BODY = """
+<p>KoldEmail CRM ("KoldEmail", "we", "us") is a customer relationship management application operated by Koldleads at app.koldemail.com. This policy explains what information we collect, how we use it, and the choices you have.</p>
+<h2>Information we collect</h2>
+<ul><li><b>Account information</b> — your name and email address, used to sign you in with one-time email codes.</li>
+<li><b>Business data you add</b> — contacts, messages, notes, tasks, pipelines, appointments and settings that you or your team enter or import.</li>
+<li><b>Connected service credentials</b> — API credentials you choose to save (for example Twilio or an AI provider) and, if you connect Google Calendar, OAuth tokens issued by Google.</li>
+<li><b>Technical data</b> — basic server logs (IP address, timestamps, pages requested) used for security and troubleshooting.</li></ul>
+<h2>Google user data</h2>
+<p>If you connect a Google account, KoldEmail requests access to Google Calendar (<code>calendar.events</code> and <code>calendar.readonly</code>) and your email address. We use this access only to:</p>
+<ul><li>read free/busy times on the calendar you choose so those times are not offered on your booking pages;</li>
+<li>list your calendars so you can pick which one to sync; and</li>
+<li>create, update and delete calendar events for appointments booked, rescheduled or cancelled in KoldEmail.</li></ul>
+<p>We do not read the contents of your other events beyond free/busy status, we do not use Google user data for advertising, we do not sell it, and we do not transfer it to third parties except as necessary to provide this feature, to comply with law, or with your consent. KoldEmail's use and transfer of information received from Google APIs adheres to the <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API Services User Data Policy</a>, including the Limited Use requirements. Humans do not read your Google data unless you ask us to for support, it is needed for security, or required by law.</p>
+<p>You can disconnect Google at any time in Settings → Integrations, which revokes our token and stops all syncing. You can also remove access at <a href="https://myaccount.google.com/permissions">myaccount.google.com/permissions</a>.</p>
+<h2>How we use information</h2>
+<p>To provide and secure the service: sending the messages and emails you schedule, running your workflows, syncing your calendar, showing analytics, and supporting you. We do not sell personal information.</p>
+<h2>Sharing</h2>
+<p>We share data only with service providers needed to run the features you enable (for example your SMS provider, email delivery, Google Calendar, or the AI provider whose key you supply), or when required by law.</p>
+<h2>Storage and security</h2>
+<p>Data is stored on servers we control. Access is restricted, connections use HTTPS, and credentials are stored server-side and never shown in full in the interface.</p>
+<h2>Retention and deletion</h2>
+<p>We keep your data while your account is active. You can delete contacts and disconnect integrations at any time. To delete your account and all associated data, email us and we will do so within 30 days.</p>
+<h2>Messaging recipients</h2>
+<p>Contacts who receive texts can reply STOP to opt out, and email recipients can unsubscribe with one click. Opt-outs are honored automatically.</p>
+<h2>Contact</h2>
+<p>Questions or deletion requests: <a href="mailto:karstonfox@gmail.com">karstonfox@gmail.com</a>.</p>"""
+
+TERMS_BODY = """
+<p>These Terms of Service govern your use of KoldEmail CRM at app.koldemail.com (the "Service"), operated by Koldleads. By using the Service you agree to these terms.</p>
+<h2>Your account</h2><p>You are responsible for activity under your account and for keeping access to your email secure. You must provide accurate information and be authorized to act for any business you add.</p>
+<h2>Acceptable use</h2><p>You agree to comply with all applicable laws, including the TCPA, CAN-SPAM, carrier messaging rules and data-protection laws. You must have the necessary consent to message your contacts, honor opt-out requests, and not send spam, unlawful, deceptive or harmful content. We may suspend accounts that violate these rules.</p>
+<h2>Your data</h2><p>You own the data you put into the Service. You grant us permission to process it only to operate the Service for you, as described in our <a href="/privacy">Privacy Policy</a>.</p>
+<h2>Third-party services</h2><p>Features such as SMS, email delivery, Google Calendar and AI replies rely on third-party providers whose terms also apply. You are responsible for charges from providers you connect (for example Twilio).</p>
+<h2>Availability</h2><p>We aim to keep the Service available but provide it "as is" without warranties of any kind. We may change or discontinue features.</p>
+<h2>Limitation of liability</h2><p>To the maximum extent permitted by law, Koldleads is not liable for indirect, incidental or consequential damages, or for lost profits or data, arising from use of the Service. Our total liability is limited to the amount you paid us in the 12 months before the claim.</p>
+<h2>Termination</h2><p>You may stop using the Service at any time. We may suspend or terminate access for violations of these terms.</p>
+<h2>Changes</h2><p>We may update these terms; continued use after changes means you accept them.</p>
+<h2>Contact</h2><p><a href="mailto:karstonfox@gmail.com">karstonfox@gmail.com</a></p>"""
+
+
+@app.get('/privacy')
+def privacy_page():
+    return render_template_string(LEGAL_HTML, title='Privacy Policy', body=PRIVACY_BODY)
+
+
+@app.get('/terms')
+def terms_page():
+    return render_template_string(LEGAL_HTML, title='Terms of Service', body=TERMS_BODY)
 
 
 # --- Startup ---
