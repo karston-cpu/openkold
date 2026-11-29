@@ -231,8 +231,8 @@ async function refreshUnread() {
 }
 
 // ---------- router ----------
-const PAGES = { dashboard: pageDashboard, conversations: pageConversations, contacts: pageContacts, opportunities: pageOpportunities, calendars: pageCalendars, campaigns: pageCampaigns, workflows: pageWorkflows, templates: pageTemplates, forms: pageForms, settings: pageSettings };
-const TITLES = { dashboard: 'Dashboard', conversations: 'Conversations', contacts: 'Contacts', opportunities: 'Opportunities', calendars: 'Calendars', campaigns: 'Campaigns', workflows: 'Workflows', templates: 'Templates', forms: 'Forms', settings: 'Settings' };
+const PAGES = { dashboard: pageDashboard, conversations: pageConversations, contacts: pageContacts, opportunities: pageOpportunities, calendars: pageCalendars, campaigns: pageCampaigns, workflows: pageWorkflows, templates: pageTemplates, links: pageLinks, forms: pageForms, settings: pageSettings };
+const TITLES = { dashboard: 'Dashboard', conversations: 'Conversations', contacts: 'Contacts', opportunities: 'Opportunities', calendars: 'Calendars', campaigns: 'Campaigns', workflows: 'Workflows', templates: 'Templates', links: 'Trigger Links', forms: 'Forms', settings: 'Settings' };
 async function route() {
   clearTimers();
   closePopover();
@@ -252,7 +252,7 @@ window.addEventListener('hashchange', route);
 async function pageDashboard() {
   const st = await api('/stats');
   const set = await api('/settings');
-  const ico = { note: '📝', task: '✓', dnd: '🚫', sms_out: '➚', sms_in: '✉', sms_failed: '⚠', tag: '🏷', created: '＋', form: '☰', email_out: '@' };
+  const ico = { link_click: '🔗', email_in: '✉', note: '📝', task: '✓', dnd: '🚫', sms_out: '➚', sms_in: '✉', sms_failed: '⚠', tag: '🏷', created: '＋', form: '☰', email_out: '@' };
   $('#page').innerHTML = `
   ${!set.sms_provider ? `<div class="card" style="border-color:#f5b84a66"><b>Connect a phone number to start texting.</b> <span class="muted">Add your Twilio details in</span> <a href="#/settings/phone">Settings → Phone & SMS</a>.</div>` : ''}
   <div class="stats">
@@ -265,6 +265,14 @@ async function pageDashboard() {
     <div class="stat"><div class="stat-num">${money(st.pipeline_open_value)}</div><div class="stat-label">Open pipeline (${st.pipeline_open_count} deals)</div></div>
     <div class="stat"><div class="stat-num">${money(st.won_30d)}</div><div class="stat-label">Won (30 days)</div></div>
     <div class="stat"><div class="stat-num">${st.appointments_upcoming}</div><div class="stat-label">Upcoming appointments</div></div>
+  </div>
+  <div class="small muted" style="margin:4px 2px 8px;font-weight:600;letter-spacing:.02em">LAST 30 DAYS</div>
+  <div class="stats">
+    <div class="stat"><div class="stat-num">${st.sms_30d.toLocaleString()}</div><div class="stat-label">Texts sent</div></div>
+    <div class="stat"><div class="stat-num">${st.email_30d.toLocaleString()}</div><div class="stat-label">Emails sent</div></div>
+    <div class="stat"><div class="stat-num">${st.replied_contacts_30d.toLocaleString()}</div><div class="stat-label">Contacts who replied</div></div>
+    <div class="stat"><div class="stat-num" style="color:var(--ok)">${st.reply_rate_30d}%</div><div class="stat-label">Reply rate</div></div>
+    <div class="stat"><div class="stat-num">${st.clicks_30d.toLocaleString()}</div><div class="stat-label">Link clicks</div></div>
   </div>
   ${st.upcoming.length ? `<div class="card"><h3>Upcoming appointments</h3>${st.upcoming.map((a) => `<div class="timeline-item"><div class="tl-ico">${ic('calendar')}</div><div class="grow"><b>${fmtDate(a.start_at)}</b> · <a href="#/contacts/${a.contact_id}">${esc(a.contact_name || fmtPhone(a.contact_phone))}</a><div class="muted small">${esc(a.calendar_name)}</div></div></div>`).join('')}</div>` : ''}
   <div class="grid2">
@@ -829,7 +837,7 @@ async function startImport() {
 // =====================================================================
 // CONVERSATIONS
 // =====================================================================
-const CV = { id: null, q: '', unread: false };
+const CV = { id: null, q: '', unread: false, ch: 'sms', chFor: null };
 async function pageConversations(args) {
   if (args[0]) CV.id = Number(args[0]);
   $('#page').innerHTML = `<div class="conv-layout"><div class="card conv-list" style="margin:0;padding:0;display:flex;flex-direction:column">
@@ -859,7 +867,13 @@ async function openConv(id, silent) {
   if (silent && thread) { thread.innerHTML = d.messages.map(msgHtml).join(''); if (atBottom) thread.scrollTop = thread.scrollHeight; return; }
   pane.innerHTML = `<div class="card-head" style="border-bottom:1px solid var(--border);padding-bottom:10px"><div><h3><span class="link" onclick="openContact(${c.contact_id})">${esc(displayName(c))}</span> ${c.dnd ? '<span class="pill st-failed">DND</span>' : ''}</h3><div class="muted small">${esc(fmtPhone(c.phone))}${c.email ? ' · ' + esc(c.email) : ''}</div></div><button class="btn-sec btn-sm" onclick="openContact(${c.contact_id})">View contact</button></div>
     <div class="thread" id="cv-thread">${d.messages.map(msgHtml).join('') || '<div class="empty">No messages</div>'}</div>
-    <div style="border-top:1px solid var(--border);padding-top:10px">${composer('cv-msg', draft, { rows: 2, contactId: c.contact_id, placeholder: c.dnd ? 'Contact is DND — messages are blocked' : 'Type a reply…' })}<div class="row" style="justify-content:flex-end;margin-top:6px"><button id="cv-send" onclick="sendConv(this)" ${c.dnd ? 'disabled' : ''}>Send</button></div></div>`;
+    <div style="border-top:1px solid var(--border);padding-top:10px">${(() => {
+      const lastIn = [...d.messages].reverse().find((m) => m.direction === 'inbound');
+      const lastEmail = [...d.messages].reverse().find((m) => m.channel === 'email');
+      if (CV.chFor !== id) { CV.ch = lastIn && lastIn.channel === 'email' && c.email ? 'email' : 'sms'; CV.chFor = id; }
+      const subj = lastEmail ? (/^re:/i.test(lastEmail.subject || '') ? lastEmail.subject : 'Re: ' + (lastEmail.subject || '')) : '';
+      return `<div class="row" style="gap:6px;margin-bottom:6px"><div class="seg"><button class="${CV.ch === 'sms' ? 'on' : ''}" onclick="CV.ch='sms';openConv(${id})">${ic('sms')}SMS</button><button class="${CV.ch === 'email' ? 'on' : ''}" ${c.email ? '' : 'disabled title="This contact has no email address"'} onclick="CV.ch='email';openConv(${id})">${ic('mail')}Email</button></div>${CV.ch === 'email' ? `<input id="cv-subj" class="grow" value="${esc(subj)}" placeholder="Subject">` : ''}</div>`;
+    })()}${composer('cv-msg', draft, { rows: CV.ch === 'email' ? 4 : 2, contactId: c.contact_id, sms: CV.ch !== 'email', placeholder: CV.ch === 'email' ? (c.email_dnd ? 'Contact unsubscribed from email' : 'Write an email reply… (sent from your connected email)') : (c.dnd ? 'Contact is DND — messages are blocked' : 'Type a reply…') })}<div class="row" style="justify-content:flex-end;margin-top:6px"><button id="cv-send" onclick="sendConv(this)" ${(CV.ch === 'email' ? c.dnd || c.email_dnd : c.dnd) ? 'disabled' : ''}>Send ${CV.ch === 'email' ? 'email' : 'text'}</button></div></div>`;
   $('#cv-msg').addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) sendConv($('#cv-send')); });
   const th = $('#cv-thread'); th.scrollTop = th.scrollHeight;
   $$('.conv-item').forEach((el) => el.classList.toggle('active', el.getAttribute('onclick') === `openConv(${id})`));
@@ -868,7 +882,7 @@ async function openConv(id, silent) {
 async function sendConv(btn) {
   const body = $('#cv-msg').value.trim(); if (!body) return;
   btn.disabled = true;
-  const r = await act(() => post(`/conversations/${CV.id}/reply`, { body }));
+  const r = await act(() => post(`/conversations/${CV.id}/reply`, CV.ch === 'email' ? { body, channel: 'email', subject: ($('#cv-subj')?.value || '').trim() } : { body }), CV.ch === 'email' ? 'Email sent' : undefined);
   btn.disabled = false;
   if (r) { $('#cv-msg').value = ''; openConv(CV.id); loadConvList(); }
 }
@@ -895,7 +909,7 @@ async function loadCampaigns() {
     acts.push(`<button class="btn-sec btn-sm" onclick="campStats('${esc(c.id)}')">Stats</button>`);
     if (c.status !== 'sending') acts.push(`<button class="icon-btn" title="Delete" onclick="campDelete('${esc(c.id)}')">${ic('trash')}</button>`);
     const isEmail = c.channel === 'email';
-    return `<tr><td><b>${isEmail ? '✉ ' : '💬 '}${esc(c.name)}</b><div class="muted small trunc" style="max-width:280px">${isEmail ? esc(c.subject) : esc(c.message)}</div>${drip}</td><td>${pill(c.status)}</td><td>${c.total.toLocaleString()}</td><td>${c.sent.toLocaleString()}${c.status === 'sending' ? ` <span class="muted small">(${c.pending.toLocaleString()} left)</span>` : ''}</td><td>${c.failed} / ${c.skipped}</td><td>${isEmail ? `${c.opened} opened <span class="muted small">(${c.open_rate}%)</span>` : `${c.replied} <span class="muted small">(${c.reply_rate}%)</span>`}</td><td class="small">${when}</td><td><div class="row" style="gap:4px;flex-wrap:nowrap">${acts.join('')}</div></td></tr>`;
+    return `<tr><td><b>${isEmail ? '✉ ' : '💬 '}${esc(c.name)}</b><div class="muted small trunc" style="max-width:280px">${isEmail ? esc(c.subject) : esc(c.message)}</div>${drip}</td><td>${pill(c.status)}</td><td>${c.total.toLocaleString()}</td><td>${c.sent.toLocaleString()}${c.status === 'sending' ? ` <span class="muted small">(${c.pending.toLocaleString()} left)</span>` : ''}</td><td>${c.failed} / ${c.skipped}</td><td>${isEmail ? `${c.opened} opened <span class="muted small">(${c.open_rate}%)</span>` : `${c.replied} <span class="muted small">(${c.reply_rate}%)</span>`}${c.clicked ? `<div class="small muted">🔗 ${c.clicked} clicked (${c.click_rate}%)</div>` : ''}</td><td class="small">${when}</td><td><div class="row" style="gap:4px;flex-wrap:nowrap">${acts.join('')}</div></td></tr>`;
   }).join('') || '<tr><td colspan="8" class="empty">No campaigns yet. Create one, or select contacts on the Contacts page and click "Send SMS".</td></tr>';
 }
 async function campSend(id, pending) { if (confirm(`Start sending to ${pending.toLocaleString()} recipients now? DND / unsubscribed contacts are skipped automatically.`) && await act(() => post(`/campaigns/${id}/send`), 'Campaign sending')) loadCampaigns(); }
@@ -907,7 +921,7 @@ function campSchedule(id) {
 }
 async function campStats(id) {
   const d = await act(() => api(`/campaigns/${id}/analytics`)); if (!d) return;
-  openModal(`${modalHead(esc(d.name))}<div class="stats"><div class="stat"><div class="stat-num">${d.total}</div><div class="stat-label">Recipients</div></div><div class="stat"><div class="stat-num" style="color:var(--ok)">${d.sent}</div><div class="stat-label">Sent</div></div><div class="stat"><div class="stat-num">${d.pending}</div><div class="stat-label">Pending</div></div><div class="stat"><div class="stat-num" style="color:var(--danger)">${d.failed}</div><div class="stat-label">Failed</div></div><div class="stat"><div class="stat-num" style="color:var(--warn)">${d.skipped}</div><div class="stat-label">Skipped (DND / no phone)</div></div><div class="stat"><div class="stat-num">${d.replied}</div><div class="stat-label">Replied (${d.reply_rate}%)</div></div>${d.channel === 'email' ? `<div class="stat"><div class="stat-num">${d.opened}</div><div class="stat-label">Opened (${d.open_rate}%)</div></div>` : ''}</div>
+  openModal(`${modalHead(esc(d.name))}<div class="stats"><div class="stat"><div class="stat-num">${d.total}</div><div class="stat-label">Recipients</div></div><div class="stat"><div class="stat-num" style="color:var(--ok)">${d.sent}</div><div class="stat-label">Sent</div></div><div class="stat"><div class="stat-num">${d.pending}</div><div class="stat-label">Pending</div></div><div class="stat"><div class="stat-num" style="color:var(--danger)">${d.failed}</div><div class="stat-label">Failed</div></div><div class="stat"><div class="stat-num" style="color:var(--warn)">${d.skipped}</div><div class="stat-label">Skipped (DND / no phone)</div></div><div class="stat"><div class="stat-num">${d.replied}</div><div class="stat-label">Replied (${d.reply_rate}%)</div></div>${d.channel === 'email' ? `<div class="stat"><div class="stat-num">${d.opened}</div><div class="stat-label">Opened (${d.open_rate}%)</div></div>` : ''}<div class="stat"><div class="stat-num">${d.clicked || 0}</div><div class="stat-label">Clicked a link (${d.click_rate || 0}%)</div></div></div>
   <div class="section-title">Message</div><div class="note">${d.channel === 'email' ? `<b>${esc(d.subject)}</b>\n\n` : ''}${esc(d.message)}</div>
   ${d.failures.length ? `<div class="section-title">Failed / skipped</div><div class="table-wrap" style="max-height:35vh"><table><thead><tr><th>Contact</th><th>Status</th><th>Reason</th></tr></thead><tbody>${d.failures.map((f) => `<tr><td><span class="link" onclick="openContact(${f.contact_id})">${esc(f.name || fmtPhone(f.phone))}</span></td><td>${pill(f.status)}</td><td class="small">${esc(f.error)}</td></tr>`).join('')}</tbody></table></div>` : ''}`, 'wide');
 }
@@ -975,11 +989,11 @@ async function wfToggle(id, status) { if (await act(() => patch(`/workflows/${id
 async function wfDelete(id) { if (confirm('Delete this workflow and its history? Contacts in it will stop receiving its steps.') && await act(() => del(`/workflows/${id}`), 'Deleted')) pageWorkflows(); }
 async function openWorkflow(id, tplIndex) {
   if (!S.triggers) { const d = await api('/workflows'); S.triggers = d.triggers; }
-  const forms = (await api('/forms')).forms;
+  const [forms, links] = await Promise.all([api('/forms').then((d) => d.forms), api('/trigger-links').then((d) => d.links).catch(() => [])]);
   if (id) { const d = await act(() => api(`/workflows/${id}`)); if (!d) return; WF = { id, ...d.workflow }; }
   else if (tplIndex !== undefined) { const t = JSON.parse(JSON.stringify(S.wfTemplates[tplIndex])); WF = { id: null, name: t.name, trigger_type: t.trigger_type, trigger_config: t.trigger_config || {}, steps: t.steps, status: 'draft' }; }
   else WF = { id: null, name: '', trigger_type: 'contact_created', trigger_config: {}, steps: [], status: 'draft' };
-  WF.forms = forms;
+  WF.forms = forms; WF.links = links;
   const m = openModal(`${modalHead(id ? 'Edit workflow' : 'New workflow')}<div id="wf-body"></div>
     <div class="modal-foot"><button class="btn-sec" onclick="closeModal(this)">Cancel</button><button class="btn-sec" onclick="wfSave('draft')">Save as draft</button><button class="btn-ok" onclick="wfSave('published')">Save &amp; publish</button></div>`, 'wide');
   m.id = 'wf-modal';
@@ -990,8 +1004,10 @@ function wfRender() {
   const t = WF.trigger_type;
   let cfg = '';
   if (t === 'tag_added' || t === 'tag_removed') cfg = `<div class="fg"><label>Tag</label><input list="wf-tags" value="${esc(tc.tag || '')}" oninput="WF.trigger_config.tag=this.value" placeholder="Any tag (leave blank)"><datalist id="wf-tags">${S.tags.map((x) => `<option value="${esc(x.name)}">`).join('')}</datalist></div>`;
+  if (t === 'trigger_link_clicked') cfg = `<div class="fg"><label>Link</label><select onchange="WF.trigger_config.link_id=this.value"><option value="">Any trigger link</option>${(WF.links || []).map((l) => `<option value="${l.id}" ${String(tc.link_id) === String(l.id) ? 'selected' : ''}>${esc(l.name)}</option>`).join('')}</select><div class="hint">Fires the first time a contact clicks the link. Create links under Marketing → Trigger Links.</div></div>`;
   if (t === 'form_submitted') cfg = `<div class="fg"><label>Form</label><select onchange="WF.trigger_config.form_key=this.value"><option value="">Any form</option>${WF.forms.map((f) => `<option value="${esc(f.form_key)}" ${tc.form_key === f.form_key ? 'selected' : ''}>${esc(f.name)}</option>`).join('')}</select></div>`;
   if (t === 'customer_replied') cfg = `<div class="fg"><label>Only if the reply contains (optional)</label><input value="${esc(tc.keyword || '')}" oninput="WF.trigger_config.keyword=this.value" placeholder="e.g. yes"></div>
+    <div class="fg"><label>Channel</label><select onchange="WF.trigger_config.channel=this.value"><option value="">SMS or email</option><option value="sms" ${tc.channel === 'sms' ? 'selected' : ''}>SMS only</option><option value="email" ${tc.channel === 'email' ? 'selected' : ''}>Email only</option></select></div>
     <div class="fg"><label>Only if the reply type is (Sendivo AI classification)</label><select onchange="WF.trigger_config.reply_class=this.value"><option value="">Any reply</option>${Object.entries(REPLY_CLASSES).map(([k, v]) => `<option value="${k}" ${tc.reply_class === k ? 'selected' : ''}>${v[0]}</option>`).join('')}</select><div class="hint">Sendivo labels each reply automatically — e.g. start a workflow only when a lead replies Positive.</div></div>`;
   if (t === 'manual') cfg = `<div class="hint">Contacts enter this workflow only when you add them from the Contacts page (select → "Add to workflow").</div>`;
   if (['opportunity_created', 'opportunity_stage_changed', 'opportunity_status_changed'].includes(t)) {
@@ -1102,6 +1118,23 @@ function openTemplate(id) {
   $('#tp-go').onclick = async (e) => { const body = { name: $('#tp-name').value.trim(), body: $('#tp-body').value.trim() }; if (await act(() => (id ? patch(`/templates/${id}`, body) : post('/templates', body)), 'Template saved')) { closeModal(e.target); pageTemplates(); } };
 }
 async function delTemplate(id) { if (confirm('Delete this template?') && await act(() => del(`/templates/${id}`), 'Deleted')) pageTemplates(); }
+
+async function pageLinks() {
+  $('#topbar-right').innerHTML = `<button onclick="openLink()">${ic('plus')}New Trigger Link</button>`;
+  const d = await api('/trigger-links');
+  S.links = d.links;
+  $('#page').innerHTML = `<div class="card"><p class="muted small" style="margin-bottom:12px">Trigger links give every contact their own tracked link. Put one in a text, email, campaign or workflow (pick it from the <b>{ }</b> merge-field menu under <b>Trigger Links</b>). When someone clicks, it's logged on their contact, counted on the campaign, and can start a workflow with the <b>Trigger Link Clicked</b> trigger. Link previews from phones and email security scanners are ignored.</p>
+    ${d.links.length ? `<div class="table-wrap"><table><thead><tr><th>Name</th><th>Goes to</th><th>Merge field</th><th>Clicked by</th><th>Total clicks</th><th></th></tr></thead><tbody>${d.links.map((l) => `<tr><td><span class="link" onclick="openLink(${l.id})"><b>${esc(l.name)}</b></span></td><td class="trunc small" style="max-width:280px"><a href="${esc(l.url)}" target="_blank" rel="noopener">${esc(l.url)}</a></td><td><span class="mono small">${esc(l.token)}</span> <button class="btn-sm btn-sec" onclick="navigator.clipboard.writeText('${esc(l.token)}').then(()=>toast('Copied'))">${ic('copy')}</button></td><td>${l.contacts.toLocaleString()} contact${l.contacts === 1 ? '' : 's'}</td><td>${l.clicks.toLocaleString()}</td><td><div class="row" style="gap:4px;flex-wrap:nowrap"><button class="btn-sm btn-sec" onclick="openLink(${l.id})">${ic('edit')}</button><button class="btn-sm btn-sec" onclick="delLink(${l.id})">${ic('trash')}</button></div></td></tr>`).join('')}</tbody></table></div>`
+    : `<div class="empty"><div style="font-size:15px;margin-bottom:6px"><b>No trigger links yet</b></div>Create one for your booking page, website, review page or offer.<div style="margin-top:12px"><button onclick="openLink()">${ic('plus')}New Trigger Link</button></div></div>`}</div>
+    <div class="card"><h3>Tips</h3><ul class="small muted" style="line-height:1.8;padding-left:18px"><li>Email links are tracked automatically (turn it off in Settings → Email). Text links are tracked only when you use a trigger link.</li><li>Changing a link's URL also updates links you've already sent.</li><li>Use <span class="mono">{Hi|Hey|Hello}</span> spintax in any text or email to vary the wording per contact.</li></ul></div>`;
+}
+function openLink(id) {
+  const l = id ? S.links.find((x) => x.id === id) : { name: '', url: '' };
+  openModal(`${modalHead(id ? 'Edit trigger link' : 'New trigger link')}<div class="fg"><label>Name</label><input id="lk-name" value="${esc(l.name)}" placeholder="e.g. Book a call"></div><div class="fg"><label>Destination URL</label><input id="lk-url" value="${esc(l.url)}" placeholder="https://…"></div>${id ? `<div class="hint">Merge field: <span class="mono">${esc(l.token)}</span></div>` : ''}
+    <div class="modal-foot"><button class="btn-sec" onclick="closeModal(this)">Cancel</button><button id="lk-go">Save</button></div>`);
+  $('#lk-go').onclick = async (e) => { const body = { name: $('#lk-name').value.trim(), url: $('#lk-url').value.trim() }; if (await act(() => (id ? patch(`/trigger-links/${id}`, body) : post('/trigger-links', body)), 'Link saved')) { closeModal(e.target); S.merge = (await api('/merge-fields')).groups; pageLinks(); } };
+}
+async function delLink(id) { if (confirm('Delete this trigger link? Links already sent keep working, but new messages can\'t use it.') && await act(() => del(`/trigger-links/${id}`), 'Deleted')) { S.merge = (await api('/merge-fields')).groups; pageLinks(); } }
 
 // =====================================================================
 // FORMS
@@ -1216,6 +1249,12 @@ function setPhone(s) {
     <div class="sms-provs">${SMS_PROVIDERS.map(card).join('')}</div>
     <div style="margin-top:16px">${body}</div>
     <div class="section-title">Send a test SMS</div><div class="row"><input id="sp-test" placeholder="Your cell, e.g. 555-123-4567" style="max-width:260px"><button class="btn-sec" onclick="testSms(this)">Send test</button>${active ? `<span class="small muted">sends with ${esc(SMS_PROVIDERS.find((p) => p[0] === active)?.[1] || active)}</span>` : ''}</div></div>
+  <div class="card" style="max-width:820px"><h3>Quiet hours</h3><p class="muted small" style="margin-bottom:10px">Campaign and workflow texts only go out inside this window (${esc(s.timezone || 'America/New_York')} time). Anything scheduled outside it waits and sends when the window opens. Your own manual texts and replies always send right away.</p>
+    <label class="check" style="margin-bottom:10px"><input type="checkbox" id="qh-on" ${s.quiet_hours_enabled ? 'checked' : ''}> Only send automated texts during these hours</label>
+    <div class="row" style="gap:10px;align-items:flex-end"><div class="fg" style="margin:0"><label>From</label><input id="qh-start" type="time" value="${esc(s.quiet_start || '09:00')}"></div><div class="fg" style="margin:0"><label>Until</label><input id="qh-end" type="time" value="${esc(s.quiet_end || '20:00')}"></div>
+      <div class="fg" style="margin:0"><label>Days</label><div class="seg">${['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].map((dn, i) => `<button type="button" class="${(s.quiet_days || '0123456').includes(String(i)) ? 'on' : ''}" data-day="${i}" onclick="this.classList.toggle('on')">${dn}</button>`).join('')}</div></div>
+      <button onclick="saveSettings({quiet_hours_enabled:$('#qh-on').checked?1:0,quiet_start:$('#qh-start').value,quiet_end:$('#qh-end').value,quiet_days:[...document.querySelectorAll('[data-day].on')].map(b=>b.dataset.day).join('')},'Quiet hours saved')">Save</button></div>
+    <div class="hint">Common choice for cold outreach: 9:00 AM – 8:00 PM, Monday – Saturday.</div></div>
   <div class="card" style="max-width:820px"><h3>Default form auto-reply</h3><p class="muted small" style="margin-bottom:10px">Used for forms that don't have their own auto-reply.</p>${composer('sp-ar', s.auto_reply || '', { rows: 2 })}<label class="check" style="margin:10px 0"><input type="checkbox" id="sp-are" ${s.auto_reply_enabled ? 'checked' : ''}> Enabled</label><button onclick="saveSettings({auto_reply:$('#sp-ar').value,auto_reply_enabled:$('#sp-are').checked?1:0})">Save</button></div>`;
   if (pick === 'sendivo' && s.sendivo_key_set) loadSendivoOverview();
 }
@@ -1299,6 +1338,7 @@ function setEmail(s) {
       <div class="fg"><label>Port</label><input id="em-port" type="number" value="${esc(v('smtp_port', p.port))}"></div>
       <div class="fg"><label>Security</label><select id="em-sec">${[['starttls', 'STARTTLS (587)'], ['ssl', 'SSL/TLS (465)'], ['none', 'None']].map(([k, l]) => `<option value="${k}" ${v('smtp_security', p.sec) === k ? 'selected' : ''}>${l}</option>`).join('')}</select></div></div>
       <div class="fg"><label>Daily sending limit</label><input id="em-limit" type="number" min="0" value="${esc(v('email_daily_limit', p.limit))}" style="max-width:160px"><div class="hint">0 = no limit. When a campaign hits the limit it pauses and continues tomorrow, which protects your mailbox from being suspended.</div></div></details>
+    <label class="check" style="margin:0 0 12px"><input type="checkbox" ${s.track_email_clicks !== 0 ? 'checked' : ''} onchange="saveSettings({track_email_clicks:this.checked?1:0},this.checked?'Link click tracking on':'Link click tracking off')"> Track link clicks in emails (links are routed through app.koldemail.com so clicks show on contacts and campaigns)</label>
     <div class="section-title">Replies</div>
     <label class="check" style="margin-bottom:8px"><input type="checkbox" id="em-imap" ${s.imap_enabled && sameP ? 'checked' : (!sameP && p.imap ? 'checked' : '')} onchange="$('#em-imap-box').style.display=this.checked?'':'none'"> Check this inbox for replies (IMAP) — replies from contacts show up in their conversation and trigger "Customer Replied" workflows; bounced emails unsubscribe the contact</label>
     <div id="em-imap-box" style="${(s.imap_enabled && sameP) || (!sameP && p.imap) ? '' : 'display:none'}"><div class="grid-srv"><div class="fg"><label>IMAP server</label><input id="em-ihost" value="${esc(v('imap_host', p.imap))}" placeholder="imap.yourhost.com"></div><div class="fg"><label>Port</label><input id="em-iport" type="number" value="${esc(v('imap_port', 993))}"></div><div class="fg"><label>Status</label><div style="padding-top:8px" class="small">${stHtml || '<span class="muted">Not checked yet</span>'}</div></div></div>

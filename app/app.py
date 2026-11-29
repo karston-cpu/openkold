@@ -183,6 +183,11 @@ CREATE TABLE IF NOT EXISTS appointments (id INTEGER PRIMARY KEY AUTOINCREMENT, a
 CREATE TABLE IF NOT EXISTS bulk_actions (id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL, user_email TEXT DEFAULT '', action TEXT NOT NULL, label TEXT DEFAULT '', detail TEXT DEFAULT '', total INTEGER DEFAULT 0, succeeded INTEGER DEFAULT 0, skipped INTEGER DEFAULT 0, status TEXT DEFAULT 'completed', created_at TEXT NOT NULL, FOREIGN KEY(account_id) REFERENCES accounts(id));
 CREATE TABLE IF NOT EXISTS google_connections (id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL, user_id INTEGER, google_email TEXT DEFAULT '', refresh_token TEXT DEFAULT '', access_token TEXT DEFAULT '', token_expires_at TEXT DEFAULT '', status TEXT DEFAULT 'active', error TEXT DEFAULT '', created_at TEXT NOT NULL, FOREIGN KEY(account_id) REFERENCES accounts(id));
 CREATE TABLE IF NOT EXISTS app_config (key TEXT PRIMARY KEY, value TEXT DEFAULT '');
+CREATE TABLE IF NOT EXISTS trigger_links (id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL, name TEXT NOT NULL, slug TEXT NOT NULL, url TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE(account_id, slug), FOREIGN KEY(account_id) REFERENCES accounts(id));
+CREATE TABLE IF NOT EXISTS short_links (code TEXT PRIMARY KEY, account_id INTEGER NOT NULL, contact_id INTEGER, link_id INTEGER, campaign_id TEXT, channel TEXT DEFAULT '', url TEXT NOT NULL, clicks INTEGER DEFAULT 0, first_clicked_at TEXT DEFAULT '', created_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_short_links_campaign ON short_links(campaign_id);
+CREATE TABLE IF NOT EXISTS link_clicks (id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL, code TEXT NOT NULL, contact_id INTEGER, link_id INTEGER, campaign_id TEXT, url TEXT DEFAULT '', clicked_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_link_clicks_account ON link_clicks(account_id, clicked_at);
 CREATE TABLE IF NOT EXISTS import_jobs (id TEXT PRIMARY KEY, account_id INTEGER NOT NULL, filename TEXT DEFAULT '', delimiter TEXT DEFAULT ',', headers TEXT DEFAULT '[]', total_rows INTEGER DEFAULT 0, status TEXT DEFAULT 'uploaded', options TEXT DEFAULT '{}', processed INTEGER DEFAULT 0, created INTEGER DEFAULT 0, updated INTEGER DEFAULT 0, skipped INTEGER DEFAULT 0, errors TEXT DEFAULT '[]', created_at TEXT NOT NULL, finished_at TEXT DEFAULT '', FOREIGN KEY(account_id) REFERENCES accounts(id));
 '''
 
@@ -202,6 +207,8 @@ MIGRATION_COLUMNS = {
         'smtp_security': "TEXT DEFAULT 'starttls'", 'smtp_user': "TEXT DEFAULT ''", 'smtp_pass': "TEXT DEFAULT ''",
         'email_from_name': "TEXT DEFAULT ''", 'email_from_address': "TEXT DEFAULT ''", 'email_daily_limit': 'INTEGER DEFAULT 0',
         'imap_enabled': 'INTEGER DEFAULT 0', 'imap_host': "TEXT DEFAULT ''", 'imap_port': 'INTEGER DEFAULT 993', 'imap_user': "TEXT DEFAULT ''",
+        'quiet_hours_enabled': 'INTEGER DEFAULT 0', 'quiet_start': "TEXT DEFAULT '09:00'", 'quiet_end': "TEXT DEFAULT '20:00'", 'quiet_days': "TEXT DEFAULT '0123456'",
+        'track_email_clicks': 'INTEGER DEFAULT 1',
         'imap_pass': "TEXT DEFAULT ''", 'imap_last_uid': 'INTEGER DEFAULT 0', 'imap_uidvalidity': "TEXT DEFAULT ''", 'imap_status': "TEXT DEFAULT ''",
     },
     'users': {'last_login_at': "TEXT DEFAULT ''"},
@@ -900,6 +907,11 @@ def build_merge_context(c, account, contact=None, user=None):
         'right_now.hour': str(now.hour),
         'right_now.minute': f'{now.minute:02d}',
     })
+    try:
+        for l in c.execute('SELECT slug FROM trigger_links WHERE account_id=?', (account['id'],)):
+            ctx[f"trigger_link.{l['slug']}"] = f"{BASE_URL or 'http://localhost:5000'}/l/abc1234"  # preview only; real sends get a per-contact link
+    except Exception:
+        pass
     return ctx
 
 
@@ -926,7 +938,76 @@ def render_merge(text, ctx):
         if not v and k in ('name', 'full_name', 'first_name'):
             return 'there'
         return v
-    return LEGACY_MERGE_RE.sub(legacy, out)
+    return spin(LEGACY_MERGE_RE.sub(legacy, out))
+
+
+SPIN_RE = re.compile(r'\{([^{}]*\|[^{}]*)\}')
+
+
+def spin(text):
+    """Spintax: {Hi|Hey|Hello} picks one option per message (nested groups resolve inside-out)."""
+    if not text or '|' not in text or '{' not in text:
+        return text
+    for _ in range(20):
+        new = SPIN_RE.sub(lambda m: secrets.choice(m.group(1).split('|')), text)
+        if new == text:
+            break
+        text = new
+    return text
+
+
+# --- Trigger links & click tracking ---
+
+URL_RE = re.compile(r'https?://[^\s<>"\')\]]+[^\s<>"\')\].,;:!?]')
+TRIGGER_TOKEN_RE = re.compile(r'\{\{\s*trigger_link\.([a-z0-9_-]+)\s*\}\}', re.I)
+BOT_UA_RE = re.compile(r'bot|crawl|spider|preview|facebookexternalhit|slack|whatsapp|telegram|discord|skype|curl|wget|python-requests|httpclient|scanner|safelinks|proofpoint|mimecast|barracuda|go-http', re.I)
+
+
+def new_short_code(c):
+    for _ in range(10):
+        code = secrets.token_urlsafe(5).replace('-', 'x').replace('_', 'z')[:7]
+        if not c.execute('SELECT 1 FROM short_links WHERE code=?', (code,)).fetchone():
+            return code
+    return secrets.token_hex(6)
+
+
+def short_url(c, account_id, contact_id, url, link_id=None, campaign_id=None, channel=''):
+    code = new_short_code(c)
+    c.execute('INSERT INTO short_links(code, account_id, contact_id, link_id, campaign_id, channel, url, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+              (code, account_id, contact_id, link_id, campaign_id, channel, url, now_iso()))
+    return f"{BASE_URL or 'http://localhost:5000'}/l/{code}"
+
+
+def expand_trigger_links(c, account_id, contact_id, text, campaign_id=None, channel='sms'):
+    """Replace {{trigger_link.slug}} with a per-contact tracked short link."""
+    if not text or 'trigger_link' not in text:
+        return text
+
+    def rep(m):
+        link = c.execute('SELECT * FROM trigger_links WHERE account_id=? AND slug=?', (account_id, m.group(1).lower())).fetchone()
+        return short_url(c, account_id, contact_id, link['url'], link['id'], campaign_id, channel) if link else ''
+    return TRIGGER_TOKEN_RE.sub(rep, text)
+
+
+def track_email_links(c, account_id, contact_id, text, campaign_id=None):
+    """Wrap every plain URL in an email body in a tracked redirect (one short link per distinct URL)."""
+    base = BASE_URL or 'http://localhost:5000'
+    seen = {}
+
+    def rep(m):
+        u = m.group(0)
+        if u.startswith(base + '/l/') or u.startswith(base + '/u/'):
+            return u
+        if u not in seen:
+            seen[u] = short_url(c, account_id, contact_id, u, None, campaign_id, 'email')
+        return seen[u]
+    return URL_RE.sub(rep, text)
+
+
+def link_stats(c, account_id):
+    rows = c.execute("""SELECT link_id, COUNT(*) clicks, COUNT(DISTINCT contact_id) contacts FROM link_clicks
+                         WHERE account_id=? AND link_id IS NOT NULL GROUP BY link_id""", (account_id,)).fetchall()
+    return {r['link_id']: {'clicks': r['clicks'], 'contacts': r['contacts']} for r in rows}
 
 
 def merge_field_catalog(c, account_id):
@@ -977,6 +1058,9 @@ def merge_field_catalog(c, account_id):
             {'label': 'Year', 'token': '{{right_now.year}}'},
         ]},
     ]
+    links = c.execute('SELECT name, slug FROM trigger_links WHERE account_id=? ORDER BY name', (account_id,)).fetchall()
+    if links:
+        groups.append({'label': 'Trigger Links', 'fields': [{'label': l['name'], 'token': '{{trigger_link.%s}}' % l['slug']} for l in links]})
     return groups
 
 # --- Auth ---
@@ -1191,10 +1275,12 @@ class WebhookSMS:
 
 
 def _acct(account, k):
+    """Account value or '' when missing/NULL. Keeps 0 as 0 so on/off switches can be turned off."""
     try:
-        return account[k] or ''
+        v = account[k]
     except (IndexError, KeyError):
         return ''
+    return '' if v is None else v
 
 
 def sms_provider_name(account):
@@ -1233,7 +1319,41 @@ def is_blocked(c, account_id, phone):
     return c.execute('SELECT 1 FROM blocked_numbers WHERE account_id=? AND phone=? LIMIT 1', (account_id, phone)).fetchone() is not None
 
 
-def deliver_sms(account, contact_id, body, source='manual', render=True, user=None):
+def _hhmm(s, default):
+    m = re.fullmatch(r'(\d{1,2}):(\d{2})', str(s or '').strip())
+    return (int(m.group(1)), int(m.group(2))) if m and int(m.group(1)) < 24 and int(m.group(2)) < 60 else default
+
+
+def sms_quiet_resume(account, now=None):
+    """None if automated texts may go out now; else the UTC datetime the next allowed window opens.
+    Window = quiet_start..quiet_end on allowed days (0=Mon … 6=Sun) in the account's timezone."""
+    if not _acct(account, 'quiet_hours_enabled'):
+        return None
+    from zoneinfo import ZoneInfo
+    try:
+        tz = ZoneInfo(_acct(account, 'timezone') or 'America/New_York')
+    except Exception:
+        tz = ZoneInfo('America/New_York')
+    days = {int(ch) for ch in str(_acct(account, 'quiet_days') or '0123456') if ch.isdigit() and int(ch) < 7} or set(range(7))
+    sh, sm = _hhmm(_acct(account, 'quiet_start'), (9, 0))
+    eh, em = _hhmm(_acct(account, 'quiet_end'), (20, 0))
+    local = (now or now_dt()).astimezone(tz)
+    for add in range(-1, 9):  # yesterday's window may still be open if it crosses midnight
+        d = local.date() + timedelta(days=add)
+        if d.weekday() not in days:
+            continue
+        start = datetime(d.year, d.month, d.day, sh, sm, tzinfo=tz)
+        end = datetime(d.year, d.month, d.day, eh, em, tzinfo=tz)
+        if end <= start:
+            end += timedelta(days=1)
+        if start <= local < end:
+            return None
+        if local < start:
+            return start.astimezone(timezone.utc)
+    return None
+
+
+def deliver_sms(account, contact_id, body, source='manual', render=True, user=None, campaign_id=None):
     """Render merge fields, enforce DND, send via the account's provider and record the message
     in the contact's conversation. Returns dict(ok, skipped, error, body)."""
     c = db()
@@ -1245,11 +1365,13 @@ def deliver_sms(account, contact_id, body, source='manual', render=True, user=No
             return {'ok': False, 'skipped': True, 'error': 'Contact has no phone number'}
         if contact['dnd'] or is_blocked(c, account['id'], contact['phone']):
             return {'ok': False, 'skipped': True, 'error': 'Contact is DND / opted out'}
+        sms = get_sms_provider(account)
+        if sms and body and 'trigger_link' in body:
+            body = expand_trigger_links(c, account['id'], contact_id, body, campaign_id, 'sms')
         text = render_merge(body, build_merge_context(c, account, contact, user)) if render else (body or '')
         text = text.strip()
         if not text:
             return {'ok': False, 'skipped': True, 'error': 'Message is empty'}
-        sms = get_sms_provider(account)
         if not sms:
             return {'ok': False, 'skipped': False, 'error': NO_PROVIDER}
         try:
@@ -1415,7 +1537,7 @@ def unsubscribe_url(contact_id):
     return f"{BASE_URL or 'http://localhost:5000'}/u/{contact_id}/{sign_token('unsub', contact_id)}"
 
 
-def deliver_email(account, contact_id, subject, body, source='manual', user=None, render=True):
+def deliver_email(account, contact_id, subject, body, source='manual', user=None, render=True, campaign_id=None, extra_headers=None, footer=True):
     """Render, enforce DND/unsubscribe, send with unsubscribe footer + open pixel, record in conversation.
     Returns dict(ok, skipped, error, message_id)."""
     import html as _html
@@ -1428,6 +1550,7 @@ def deliver_email(account, contact_id, subject, body, source='manual', user=None
             return {'ok': False, 'skipped': True, 'error': 'Contact has no email'}
         if contact['dnd'] or contact['email_dnd']:
             return {'ok': False, 'skipped': True, 'error': 'Contact is DND / unsubscribed from email'}
+        body = expand_trigger_links(c, account['id'], contact_id, body, campaign_id, 'email') if body and 'trigger_link' in body else body
         ctx = build_merge_context(c, account, contact, user) if render else {}
         subj = (render_merge(subject, ctx) if render else subject).strip() or '(no subject)'
         text = (render_merge(body, ctx) if render else body).strip()
@@ -1439,21 +1562,26 @@ def deliver_email(account, contact_id, subject, body, source='manual', user=None
             return {'ok': False, 'skipped': False, 'deferred': True, 'error': f'Daily email limit reached ({limit}/day) — remaining emails send tomorrow'}
         conv = get_or_create_conversation(c, account['id'], contact_id)
         now = now_iso()
+        sent_text = text
+        if _acct(account, 'track_email_clicks') not in (0, '0'):
+            sent_text = track_email_links(c, account['id'], contact_id, sent_text, campaign_id)
         mid = c.execute("INSERT INTO messages(conversation_id, direction, body, sent_at, status, channel, subject) VALUES (?, 'outbound', ?, ?, 'sending', 'email', ?)",
                         (conv['id'], text, now, subj)).lastrowid
         c.commit()
         unsub = unsubscribe_url(contact_id)
         addr = ' · '.join(x for x in [account['name'], account['business_address']] if x)
-        footer_txt = f"\n\n--\n{addr}\nUnsubscribe: {unsub}"
+        footer_txt = f"\n\n--\n{addr}\nUnsubscribe: {unsub}" if footer else ''
         pixel = f"{BASE_URL or 'http://localhost:5000'}/e/o/{mid}/{sign_token('open', mid)}.gif"
-        html_body = ('<div style="font-family:Arial,sans-serif;font-size:15px;line-height:1.5;color:#222">' + _html.escape(text).replace('\n', '<br>') +
-                     f'<hr style="border:0;border-top:1px solid #ddd;margin:24px 0 8px"><div style="font-size:12px;color:#888">{_html.escape(addr)}<br>'
-                     f'<a href="{unsub}" style="color:#888">Unsubscribe</a></div><img src="{pixel}" width="1" height="1" alt=""></div>')
+        body_html = URL_RE.sub(lambda m: f'<a href="{m.group(0)}">{m.group(0)}</a>', _html.escape(sent_text, quote=False)).replace('\n', '<br>')
+        foot_html = (f'<hr style="border:0;border-top:1px solid #ddd;margin:24px 0 8px"><div style="font-size:12px;color:#888">{_html.escape(addr)}<br>'
+                     f'<a href="{unsub}" style="color:#888">Unsubscribe</a></div>') if footer else ''
+        html_body = f'<div style="font-family:Arial,sans-serif;font-size:15px;line-height:1.5;color:#222">{body_html}{foot_html}<img src="{pixel}" width="1" height="1" alt=""></div>'
         hdrs = {'List-Unsubscribe': f'<{unsub}>', 'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click'}
+        hdrs.update(extra_headers or {})
         if cfg:
-            ok, err_msg, msgid = send_email_via(cfg, contact['email'], subj, text + footer_txt, html=html_body, headers=hdrs)
+            ok, err_msg, msgid = send_email_via(cfg, contact['email'], subj, sent_text + footer_txt, html=html_body, headers=hdrs)
         else:
-            ok = send_email(contact['email'], subj, text + footer_txt, reply_to=account['business_email'] or None, from_name=account['name'], html=html_body, headers=hdrs)
+            ok = send_email(contact['email'], subj, sent_text + footer_txt, reply_to=account['business_email'] or None, from_name=account['name'], html=html_body, headers=hdrs)
             err_msg, msgid = ('' if ok else 'SMTP send failed'), ''
         c.execute('UPDATE messages SET status=?, error=?, provider_id=? WHERE id=?', ('sent' if ok else 'failed', err_msg, msgid or '', mid))
         c.execute('UPDATE conversations SET last_message=?, last_direction=?, last_at=? WHERE id=?', (f'✉ {subj}', 'outbound', now, conv['id']))
@@ -1528,7 +1656,8 @@ WORKFLOW_TRIGGERS = {
     'form_submitted': 'Form Submitted',
     'tag_added': 'Contact Tag Added',
     'tag_removed': 'Contact Tag Removed',
-    'customer_replied': 'Customer Replied (SMS)',
+    'customer_replied': 'Customer Replied',
+    'trigger_link_clicked': 'Trigger Link Clicked',
     'opportunity_created': 'Opportunity Created',
     'opportunity_stage_changed': 'Pipeline Stage Changed',
     'opportunity_status_changed': 'Opportunity Status Changed (won/lost)',
@@ -1730,6 +1859,22 @@ def process_workflow_enrollment(enrollment_id):
                 c.close()
                 wlog(enrollment_id, i, 'wait', 'done', f'Waited until {fmt_minutes(minutes)} before the appointment' if wcfg.get('mode') == 'before_appointment' else f'Waited {fmt_minutes(minutes)}')
                 continue
+            if step.get('action') == 'send_sms':
+                resume = sms_quiet_resume(account)
+                if resume:
+                    if not enr['next_run_at']:
+                        c.execute('UPDATE workflow_enrollments SET next_run_at=? WHERE id=?', (to_iso(resume), enrollment_id))
+                        c.commit()
+                        c.close()
+                        wlog(enrollment_id, i, 'send_sms', 'skipped', f'Quiet hours — this text will send when the window opens ({to_iso(resume)})')
+                    else:
+                        c.execute('UPDATE workflow_enrollments SET next_run_at=? WHERE id=?', (to_iso(resume), enrollment_id))
+                        c.commit()
+                        c.close()
+                    return
+                if enr['next_run_at']:
+                    c.execute("UPDATE workflow_enrollments SET next_run_at='' WHERE id=?", (enrollment_id,))
+                    c.commit()
             c.close()
             result = run_workflow_step(enrollment_id, i, step, enr['contact_id'], account)
             c = db()
@@ -1804,6 +1949,10 @@ def trigger_workflows(trigger_type, contact_id, account_id, trigger_data=None, k
                     continue
                 if trigger_type == 'appointment_status_changed' and cfg.get('status') and cfg['status'] != trigger_data.get('status'):
                     continue
+            if trigger_type == 'customer_replied' and cfg.get('channel') and cfg['channel'] != trigger_data.get('channel', 'sms'):
+                continue
+            if trigger_type == 'trigger_link_clicked' and cfg.get('link_id') and str(cfg['link_id']) != str(trigger_data.get('link_id')):
+                continue
             if trigger_type == 'customer_replied' and cfg.get('reply_class') and cfg['reply_class'] != trigger_data.get('reply_class'):
                 continue
             if trigger_type == 'customer_replied' and str(cfg.get('keyword', '')).strip():
@@ -1873,6 +2022,13 @@ def run_campaign_batch(campaign_id):
     drip = int(camp['drip_size'] or 0)
     interval = int(camp['drip_interval'] or 0)
     dripping = drip > 0 and interval > 0
+    if (camp['channel'] or 'sms') != 'email':
+        resume = sms_quiet_resume(account)
+        if resume:
+            c.execute('UPDATE campaigns SET next_batch_at=? WHERE id=?', (to_iso(resume), campaign_id))
+            c.commit()
+            c.close()
+            return  # quiet hours: continue when the sending window opens
     rows = c.execute("SELECT id, contact_id FROM campaign_contacts WHERE campaign_id=? AND status='pending' ORDER BY id LIMIT ?",
                      (campaign_id, drip if dripping else CAMPAIGN_CHUNK)).fetchall()
     c.close()
@@ -1886,9 +2042,15 @@ def run_campaign_batch(campaign_id):
         c.commit()
         c.close()
         if (camp['channel'] or 'sms') == 'email':
-            res = deliver_email(account, r['contact_id'], camp['subject'], camp['message'], source=f"campaign: {camp['name']}")
+            res = deliver_email(account, r['contact_id'], camp['subject'], camp['message'], source=f"campaign: {camp['name']}", campaign_id=campaign_id)
         else:
-            res = deliver_sms(account, r['contact_id'], camp['message'], source=f"campaign: {camp['name']}")
+            if sms_quiet_resume(account):
+                c = db()
+                c.execute("UPDATE campaign_contacts SET status='pending' WHERE id=?", (r['id'],))
+                c.commit()
+                c.close()
+                break  # window closed mid-batch; the post-batch update reschedules
+            res = deliver_sms(account, r['contact_id'], camp['message'], source=f"campaign: {camp['name']}", campaign_id=campaign_id)
         c = db()
         if not res['ok'] and res.get('deferred'):
             tomorrow = (datetime.now(timezone.utc) + timedelta(days=1)).replace(hour=0, minute=5, second=0, microsecond=0)
@@ -1912,6 +2074,8 @@ def run_campaign_batch(campaign_id):
     c.execute('UPDATE campaigns SET sent_count=?, failed_count=?, total_count=? WHERE id=?', (r['s'] or 0, r['f'] or 0, r['t'] or 0, campaign_id))
     if not r['p']:
         c.execute("UPDATE campaigns SET status='completed', completed_at=?, next_batch_at='' WHERE id=? AND status='sending'", (now_iso(), campaign_id))
+    elif (camp['channel'] or 'sms') != 'email' and sms_quiet_resume(account):
+        c.execute('UPDATE campaigns SET next_batch_at=? WHERE id=?', (to_iso(sms_quiet_resume(account)), campaign_id))
     elif dripping:
         c.execute('UPDATE campaigns SET next_batch_at=? WHERE id=?', (to_iso(now_dt() + timedelta(minutes=interval)), campaign_id))
     else:
@@ -2502,7 +2666,9 @@ def get_settings():
         'smtp_security': a['smtp_security'], 'smtp_user': a['smtp_user'], 'smtp_pass_set': bool(a['smtp_pass']), 'email_from_name': a['email_from_name'],
         'email_from_address': a['email_from_address'], 'email_daily_limit': a['email_daily_limit'], 'imap_enabled': a['imap_enabled'], 'imap_host': a['imap_host'],
         'imap_port': a['imap_port'], 'imap_user': a['imap_user'], 'imap_pass_set': bool(a['imap_pass']), 'imap_status': a['imap_status'],
-        'system_email_from': os.environ.get('SMTP_FROM', 'noreply@koldemail.com'), 'sendivo_reply_tags': a['sendivo_reply_tags'], 'sendivo_optout_sync': a['sendivo_optout_sync'],
+        'system_email_from': os.environ.get('SMTP_FROM', 'noreply@koldemail.com'),
+        'quiet_hours_enabled': a['quiet_hours_enabled'], 'quiet_start': a['quiet_start'], 'quiet_end': a['quiet_end'], 'quiet_days': a['quiet_days'],
+        'track_email_clicks': a['track_email_clicks'], 'sendivo_reply_tags': a['sendivo_reply_tags'], 'sendivo_optout_sync': a['sendivo_optout_sync'],
         'sms_webhook_url': a['sms_webhook_url'],
         'auto_reply': a['auto_reply'], 'auto_reply_enabled': bool(a['auto_reply_enabled']),
         'ai_provider': a['ai_provider'] or 'openai', 'ai_key_set': bool(a['ai_key']), 'ai_key_masked': mask(a['ai_key']), 'ai_model': a['ai_model'],
@@ -2515,7 +2681,7 @@ def get_settings():
 SETTINGS_FIELDS = ['name', 'business_email', 'business_phone', 'business_address', 'business_website', 'timezone', 'twilio_sid', 'twilio_token', 'twilio_phone',
                    'sendivo_key', 'sendivo_base', 'sendivo_from', 'sms_provider', 'sendivo_webhook_secret', 'sendivo_reply_tags', 'sendivo_optout_sync', 'email_provider', 'email_preset', 'smtp_host', 'smtp_port',
                    'smtp_security', 'smtp_user', 'smtp_pass', 'email_from_name', 'email_from_address', 'email_daily_limit', 'imap_enabled', 'imap_host',
-                   'imap_port', 'imap_user', 'imap_pass', 'sms_webhook_url', 'auto_reply', 'auto_reply_enabled', 'ai_provider', 'ai_key', 'ai_model', 'ai_prompt', 'ai_enabled']
+                   'imap_port', 'imap_user', 'imap_pass', 'quiet_hours_enabled', 'quiet_start', 'quiet_end', 'quiet_days', 'track_email_clicks', 'sms_webhook_url', 'auto_reply', 'auto_reply_enabled', 'ai_provider', 'ai_key', 'ai_model', 'ai_prompt', 'ai_enabled']
 SECRET_FIELDS = {'twilio_token', 'sendivo_key', 'ai_key', 'sendivo_webhook_secret', 'smtp_pass', 'imap_pass'}
 
 
@@ -2531,7 +2697,7 @@ def save_settings(d):
                 continue  # blank = keep the stored secret
             if v == '__clear__':
                 v = ''
-        elif k in ('auto_reply_enabled', 'ai_enabled', 'sendivo_reply_tags', 'sendivo_optout_sync', 'imap_enabled'):
+        elif k in ('auto_reply_enabled', 'ai_enabled', 'sendivo_reply_tags', 'sendivo_optout_sync', 'imap_enabled', 'quiet_hours_enabled', 'track_email_clicks'):
             v = 1 if v in (1, True, '1', 'true', 'on') else 0
         else:
             v = str(v).strip()
@@ -2554,6 +2720,12 @@ def save_settings(d):
                 raise ValueError('Port must be between 1 and 65535')
             if k == 'email_daily_limit' and not 0 <= v <= 100000:
                 raise ValueError('Daily limit must be between 0 and 100000')
+        if k in ('quiet_start', 'quiet_end') and not re.fullmatch(r'([01]?\d|2[0-3]):[0-5]\d', v):
+            raise ValueError('Times must look like 09:00 or 20:30')
+        if k == 'quiet_days':
+            v = ''.join(sorted({ch for ch in v if ch in '0123456'}))
+            if not v:
+                raise ValueError('Pick at least one sending day')
         if k == 'smtp_security' and v not in ('starttls', 'ssl', 'none'):
             raise ValueError('Security must be starttls, ssl or none')
         if k == 'email_provider' and v not in ('', 'smtp'):
@@ -2661,8 +2833,14 @@ def stats():
         'appointments_upcoming': one("SELECT COUNT(*) FROM appointments WHERE account_id=? AND status='confirmed' AND start_at>=?", (aid, now_iso())),
         'pipeline_open_value': one("SELECT COALESCE(SUM(value),0) FROM opportunities WHERE account_id=? AND status='open'", (aid,)),
         'pipeline_open_count': one("SELECT COUNT(*) FROM opportunities WHERE account_id=? AND status='open'", (aid,)),
+        'sms_30d': one("SELECT COUNT(*) FROM messages m JOIN conversations cv ON cv.id=m.conversation_id WHERE cv.account_id=? AND m.direction='outbound' AND COALESCE(m.channel,'sms')='sms' AND m.sent_at>=? AND COALESCE(m.status,'')!='failed'", (aid, to_iso(now_dt() - timedelta(days=30)))),
+        'email_30d': one("SELECT COUNT(*) FROM messages m JOIN conversations cv ON cv.id=m.conversation_id WHERE cv.account_id=? AND m.direction='outbound' AND m.channel='email' AND m.sent_at>=? AND COALESCE(m.status,'')!='failed'", (aid, to_iso(now_dt() - timedelta(days=30)))),
+        'replied_contacts_30d': one("SELECT COUNT(DISTINCT cv.contact_id) FROM messages m JOIN conversations cv ON cv.id=m.conversation_id WHERE cv.account_id=? AND m.direction='inbound' AND m.sent_at>=?", (aid, to_iso(now_dt() - timedelta(days=30)))),
+        'messaged_contacts_30d': one("SELECT COUNT(DISTINCT cv.contact_id) FROM messages m JOIN conversations cv ON cv.id=m.conversation_id WHERE cv.account_id=? AND m.direction='outbound' AND m.sent_at>=? AND COALESCE(m.status,'')!='failed'", (aid, to_iso(now_dt() - timedelta(days=30)))),
+        'clicks_30d': one('SELECT COUNT(DISTINCT code) FROM link_clicks WHERE account_id=? AND clicked_at>=?', (aid, to_iso(now_dt() - timedelta(days=30)))),
         'won_30d': one("SELECT COALESCE(SUM(value),0) FROM opportunities WHERE account_id=? AND status='won' AND updated_at>=?", (aid, to_iso(now_dt() - timedelta(days=30)))),
     }
+    out['reply_rate_30d'] = round(out['replied_contacts_30d'] / out['messaged_contacts_30d'] * 100, 1) if out['messaged_contacts_30d'] else 0
     out['upcoming'] = [dict(r) for r in c.execute(APPT_SELECT + "WHERE a.account_id=? AND a.status='confirmed' AND a.start_at>=? ORDER BY a.start_at LIMIT 8", (aid, now_iso()))]
     out['recent'] = [dict(r) for r in c.execute('SELECT a.*, ct.name AS contact_name, ct.phone AS contact_phone FROM activity_log a JOIN contacts ct ON ct.id=a.contact_id WHERE a.account_id=? ORDER BY a.id DESC LIMIT 15', (aid,))]
     out['tasks'] = [dict(r) for r in c.execute("SELECT t.*, ct.name AS contact_name, ct.phone AS contact_phone FROM tasks t JOIN contacts ct ON ct.id=t.contact_id WHERE t.account_id=? AND t.done=0 ORDER BY (t.due_at=''), t.due_at LIMIT 10", (aid,))]
@@ -3610,6 +3788,8 @@ def campaign_row(c, r):
     d['reply_rate'] = round(d['replied'] / d['sent'] * 100, 1) if d['sent'] else 0
     d['opened'] = c.execute("SELECT COUNT(*) FROM campaign_contacts cc JOIN messages m ON m.id=cc.message_id WHERE cc.campaign_id=? AND COALESCE(m.opened_at,'')!=''", (r['id'],)).fetchone()[0]
     d['open_rate'] = round(d['opened'] / d['sent'] * 100, 1) if d['sent'] else 0
+    d['clicked'] = c.execute("SELECT COUNT(DISTINCT contact_id) FROM short_links WHERE campaign_id=? AND first_clicked_at<>''", (r['id'],)).fetchone()[0]
+    d['click_rate'] = round(d['clicked'] / d['sent'] * 100, 1) if d['sent'] else 0
     return d
 
 
@@ -3815,7 +3995,7 @@ def list_conversations():
 @require_auth
 def get_conversation(conv_id):
     c = db()
-    conv = c.execute('SELECT cv.*, ct.name, ct.phone, ct.dnd, ct.email FROM conversations cv JOIN contacts ct ON ct.id=cv.contact_id WHERE cv.id=? AND cv.account_id=?', (conv_id, g.account['id'])).fetchone()
+    conv = c.execute('SELECT cv.*, ct.name, ct.phone, ct.dnd, ct.email, ct.email_dnd FROM conversations cv JOIN contacts ct ON ct.id=cv.contact_id WHERE cv.id=? AND cv.account_id=?', (conv_id, g.account['id'])).fetchone()
     if not conv:
         c.close()
         return err('Not found', 404)
@@ -3829,14 +4009,27 @@ def get_conversation(conv_id):
 @app.post('/api/conversations/<int:conv_id>/reply')
 @require_auth
 def reply_conversation(conv_id):
-    body = str(req_json().get('body', '')).strip()
+    d = req_json()
+    body = str(d.get('body', '')).strip()
     if not body:
         return err('Message is empty')
     c = db()
     conv = c.execute('SELECT * FROM conversations WHERE id=? AND account_id=?', (conv_id, g.account['id'])).fetchone()
+    last_email = c.execute("SELECT subject, provider_id FROM messages WHERE conversation_id=? AND channel='email' AND provider_id<>'' ORDER BY id DESC LIMIT 1", (conv_id,)).fetchone() if conv else None
     c.close()
     if not conv:
         return err('Not found', 404)
+    if d.get('channel') == 'email':
+        subject = str(d.get('subject') or '').strip()
+        if not subject and last_email:
+            subject = last_email['subject'] if last_email['subject'].lower().startswith('re:') else f"Re: {last_email['subject']}"
+        if not subject:
+            return err('Add a subject line')
+        hdrs = {'In-Reply-To': last_email['provider_id'], 'References': last_email['provider_id']} if last_email else None
+        r = deliver_email(g.account, conv['contact_id'], subject, body, user=g.user, extra_headers=hdrs, footer=False)
+        if not r['ok']:
+            return err(r['error'], 400 if r.get('skipped') else 502)
+        return jsonify({'ok': True, 'body': r['body']})
     r = deliver_sms(g.account, conv['contact_id'], body, user=g.user)
     if not r['ok']:
         return err(r['error'], 400 if r.get('skipped') else 502)
@@ -4260,7 +4453,7 @@ def handle_inbound_sms(acct, from_phone, body, reply_class='', media=None):
     for t in added_tags:
         trigger_workflows('tag_added', cid, aid, {'tag': t})
     if kw != 'stop':
-        trigger_workflows('customer_replied', cid, aid, {'body': body, 'reply_class': reply_class})
+        trigger_workflows('customer_replied', cid, aid, {'body': body, 'reply_class': reply_class, 'channel': 'sms'})
     if kw is None and reply_class not in ('auto_reply', 'wrong_contact') and acct['ai_enabled'] and acct['ai_key'] and not contact['dnd']:
         threading.Thread(target=ai_reply_to_contact, args=(aid, cid), daemon=True).start()
     return cid
@@ -4422,6 +4615,110 @@ def sendivo_inbound(api_key):
         return jsonify({'ok': True, 'ignored': 'own number'})
     cid = handle_inbound_sms(acct, phone, body, data.get('response_class') or data.get('reply_class') or '', media)
     return jsonify({'ok': True, 'contact_id': cid})
+
+
+SLUG_RE = re.compile(r'^[a-z0-9][a-z0-9_-]{0,40}$')
+
+
+def trigger_link_slug(name):
+    return re.sub(r'[^a-z0-9]+', '_', name.lower()).strip('_')[:40] or 'link'
+
+
+@app.get('/api/trigger-links')
+@require_auth
+def list_trigger_links():
+    c = db()
+    st = link_stats(c, g.account['id'])
+    rows = [dict(r, **st.get(r['id'], {'clicks': 0, 'contacts': 0}), token='{{trigger_link.%s}}' % r['slug'])
+            for r in c.execute('SELECT * FROM trigger_links WHERE account_id=? ORDER BY name', (g.account['id'],))]
+    c.close()
+    return jsonify({'links': rows})
+
+
+@app.post('/api/trigger-links')
+@require_auth
+def create_trigger_link():
+    d = req_json()
+    name, url = str(d.get('name', '')).strip(), str(d.get('url', '')).strip()
+    if not name:
+        return err('Give the link a name')
+    if not re.match(r'^https?://[^\s]+\.[^\s]+', url):
+        return err('Enter a full URL starting with https://')
+    slug = trigger_link_slug(name)
+    c = db()
+    base, n = slug, 2
+    while c.execute('SELECT 1 FROM trigger_links WHERE account_id=? AND slug=?', (g.account['id'], slug)).fetchone():
+        slug = f'{base}_{n}'
+        n += 1
+    lid = c.execute('INSERT INTO trigger_links(account_id, name, slug, url, created_at) VALUES (?, ?, ?, ?, ?)', (g.account['id'], name[:100], slug, url[:2000], now_iso())).lastrowid
+    c.commit()
+    c.close()
+    return jsonify({'id': lid, 'slug': slug, 'token': '{{trigger_link.%s}}' % slug}), 201
+
+
+@app.patch('/api/trigger-links/<int:link_id>')
+@require_auth
+def update_trigger_link(link_id):
+    d = req_json()
+    c = db()
+    row = c.execute('SELECT * FROM trigger_links WHERE id=? AND account_id=?', (link_id, g.account['id'])).fetchone()
+    if not row:
+        c.close()
+        return err('Not found', 404)
+    name = str(d.get('name', row['name'])).strip() or row['name']
+    url = str(d.get('url', row['url'])).strip()
+    if not re.match(r'^https?://[^\s]+\.[^\s]+', url):
+        c.close()
+        return err('Enter a full URL starting with https://')
+    c.execute('UPDATE trigger_links SET name=?, url=? WHERE id=?', (name[:100], url[:2000], link_id))
+    c.execute('UPDATE short_links SET url=? WHERE link_id=? AND account_id=?', (url[:2000], link_id, g.account['id']))  # already-sent links follow the new URL
+    c.commit()
+    c.close()
+    return jsonify({'ok': True})
+
+
+@app.delete('/api/trigger-links/<int:link_id>')
+@require_auth
+def delete_trigger_link(link_id):
+    c = db()
+    n = c.execute('DELETE FROM trigger_links WHERE id=? AND account_id=?', (link_id, g.account['id'])).rowcount
+    c.commit()
+    c.close()
+    return jsonify({'ok': True}) if n else err('Not found', 404)
+
+
+@app.route('/l/<code>', methods=['GET', 'HEAD'])
+def follow_link(code):
+    """Tracked redirect. Link-preview bots, mail scanners and HEAD requests are redirected without counting a click."""
+    c = db()
+    s = c.execute('SELECT * FROM short_links WHERE code=?', (code,)).fetchone()
+    if not s:
+        c.close()
+        return ('Link not found', 404)
+    url = s['url']
+    ua = request.headers.get('User-Agent', '')
+    if request.method == 'HEAD' or not ua or BOT_UA_RE.search(ua):
+        c.close()
+        return redirect(url, 302)
+    first = not s['first_clicked_at']
+    now = now_iso()
+    c.execute('UPDATE short_links SET clicks=clicks+1, first_clicked_at=CASE WHEN first_clicked_at=\'\' THEN ? ELSE first_clicked_at END WHERE code=?', (now, code))
+    c.execute('INSERT INTO link_clicks(account_id, code, contact_id, link_id, campaign_id, url, clicked_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+              (s['account_id'], code, s['contact_id'], s['link_id'], s['campaign_id'], url, now))
+    name = ''
+    if s['link_id']:
+        lk = c.execute('SELECT name FROM trigger_links WHERE id=?', (s['link_id'],)).fetchone()
+        name = lk['name'] if lk else ''
+    fire = False
+    if s['contact_id'] and first:
+        log_activity(c, s['contact_id'], s['account_id'], 'link_click', f'Clicked {name or "a link"}: {url[:200]}')
+        c.execute('UPDATE contacts SET last_activity_at=? WHERE id=?', (now, s['contact_id']))
+        fire = bool(s['link_id']) and not c.execute('SELECT 1 FROM link_clicks WHERE contact_id=? AND link_id=? AND code<>? LIMIT 1', (s['contact_id'], s['link_id'], code)).fetchone()
+    c.commit()
+    c.close()
+    if fire:
+        threading.Thread(target=trigger_workflows, args=('trigger_link_clicked', s['contact_id'], s['account_id'], {'link_id': s['link_id'], 'url': url}), daemon=True).start()
+    return redirect(url, 302)
 
 
 @app.post('/api/settings/email/test')

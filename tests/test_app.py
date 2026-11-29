@@ -970,6 +970,178 @@ def test_email_connect():
     print('EMAIL CONNECT TESTS PASSED')
 
 
+def test_growth_features():
+    import re as _re
+    from datetime import datetime as _dt, timezone as _tz
+    client = A.app.test_client()
+    login(client, 'owner@example.com')
+    client.post('/api/accounts/switch-back')
+    BR = {'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148'}
+    # --- spintax ---
+    for _ in range(20):
+        assert A.spin('{Hi|Hey|Hello} there') in ('Hi there', 'Hey there', 'Hello there')
+        assert A.spin('{a|{b|c}}') in ('a', 'b', 'c')
+    assert A.spin('no {spin} here') == 'no {spin} here'
+    assert A.render_merge('{{contact.first_name|there}}', {}) == 'there'
+    assert A.render_merge('{Hi|Hi} {{contact.first_name}}', {'contact.first_name': 'Al'}) == 'Hi Al'
+    # --- quiet hours ---
+    acct = {'quiet_hours_enabled': 1, 'timezone': 'America/New_York', 'quiet_start': '09:00', 'quiet_end': '20:00', 'quiet_days': '012345'}
+    U = lambda *a: _dt(*a, tzinfo=_tz.utc)
+    assert A.sms_quiet_resume(acct, U(2026, 11, 30, 15, 0)) is None                         # Mon 10:00 ET
+    assert A.sms_quiet_resume(acct, U(2026, 11, 30, 2, 0)) == U(2026, 11, 30, 14, 0)        # Sun 21:00 ET -> Mon 9:00 ET
+    assert A.sms_quiet_resume(acct, U(2026, 12, 6, 2, 30)) == U(2026, 12, 7, 14, 0)         # Sat 21:30 ET, no Sundays -> Mon
+    assert A.sms_quiet_resume(dict(acct, quiet_hours_enabled=0), U(2026, 11, 30, 2, 0)) is None
+    night = dict(acct, quiet_start='22:00', quiet_end='06:00', quiet_days='0123456')
+    assert A.sms_quiet_resume(night, U(2026, 12, 1, 4, 0)) is None                           # 23:00 ET
+    assert A.sms_quiet_resume(night, U(2026, 12, 1, 10, 0)) is None                          # 05:00 ET (yesterday's window)
+    assert A.sms_quiet_resume(night, U(2026, 12, 1, 17, 0)) == U(2026, 12, 2, 3, 0)          # 12:00 ET -> 22:00 ET
+    assert client.patch('/api/settings', json={'quiet_start': '25:00'}).status_code == 400
+    assert client.patch('/api/settings', json={'quiet_days': 'x'}).status_code == 400
+    # --- trigger links ---
+    assert client.post('/api/trigger-links', json={'name': 'Bad', 'url': 'not a url'}).status_code == 400
+    r = client.post('/api/trigger-links', json={'name': 'Book a Call', 'url': 'https://cal.example.com/book'})
+    assert r.status_code == 201 and r.json['token'] == '{{trigger_link.book_a_call}}', r.json
+    lid = r.json['id']
+    r2 = client.post('/api/trigger-links', json={'name': 'Book a call', 'url': 'https://cal.example.com/b2'}).json
+    assert r2['slug'] == 'book_a_call_2'
+    groups = client.get('/api/merge-fields').json['groups']
+    assert any(g['label'] == 'Trigger Links' and any(f['token'] == '{{trigger_link.book_a_call}}' for f in g['fields']) for g in groups)
+    wf = client.post('/api/workflows', json={'name': 'Clicked', 'trigger_type': 'trigger_link_clicked', 'trigger_config': {'link_id': lid}, 'status': 'published',
+                                               'steps': [{'action': 'add_tag', 'config': {'tag': 'clicked-book'}}]}).json
+    if client.get(f"/api/workflows/{wf['id']}").json['workflow']['status'] != 'published':
+        client.patch(f"/api/workflows/{wf['id']}", json={'status': 'published'})
+    cid = client.post('/api/contacts', json={'first_name': 'Lina', 'phone': '5552223333', 'email': 'lina@example.com'}).json['id']
+    SENT.clear()
+    r = client.post(f'/api/contacts/{cid}/sms', json={'body': '{Hi|Hey} {{contact.first_name}}, grab a time: {{trigger_link.book_a_call}}'})
+    assert r.status_code == 200, r.json
+    body = SENT[-1][1]
+    assert _re.match(r'^(Hi|Hey) Lina, grab a time: http://\S+/l/\w+$', body), body
+    code = _re.search(r'/l/(\w+)', body).group(1)
+    pub = A.app.test_client()
+    assert pub.get(f'/l/{code}', headers={'User-Agent': 'facebookexternalhit/1.1 Facebot Twitterbot/1.0'}).status_code == 302  # iMessage preview
+    assert pub.head(f'/l/{code}', headers=BR).status_code == 302
+    links = client.get('/api/trigger-links').json['links']
+    assert [l for l in links if l['id'] == lid][0]['clicks'] == 0, 'bot/HEAD must not count'
+    r = pub.get(f'/l/{code}', headers=BR)
+    assert r.status_code == 302 and r.headers['Location'] == 'https://cal.example.com/book'
+    pub.get(f'/l/{code}', headers=BR)
+    drain_workflows()
+    for _ in range(30):
+        if 'clicked-book' in json.dumps(client.get(f'/api/contacts/{cid}').json['contact']):
+            break
+        time.sleep(0.1); drain_workflows()
+    lk = [l for l in client.get('/api/trigger-links').json['links'] if l['id'] == lid][0]
+    assert lk['clicks'] == 2 and lk['contacts'] == 1, lk
+    cd = client.get(f'/api/contacts/{cid}').json
+    assert 'clicked-book' in json.dumps(cd['contact']), cd['contact']
+    assert any(a['type'] == 'link_click' for a in cd['activity']), 'click logged once'
+    assert sum(1 for a in cd['activity'] if a['type'] == 'link_click') == 1
+    enr = A.db().execute('SELECT COUNT(*) FROM workflow_enrollments WHERE workflow_id=? AND contact_id=?', (wf['id'], cid)).fetchone()[0]
+    assert enr == 1, enr
+    # editing the URL updates already-sent links
+    client.patch(f'/api/trigger-links/{lid}', json={'url': 'https://cal.example.com/new'})
+    assert pub.get(f'/l/{code}', headers=BR).headers['Location'] == 'https://cal.example.com/new'
+    assert pub.get('/l/doesnotexist').status_code == 404
+    # --- email: auto link tracking + reply threading from Conversations ---
+    sent = []
+    class FakeSMTP:
+        def send_message(self, msg):
+            sent.append(msg)
+        def quit(self):
+            pass
+    def part(msg, kind):
+        for p in msg.walk():
+            if p.get_content_type() == f'text/{kind}':
+                return p.get_payload(decode=True).decode('utf-8')
+        return ''
+    o_smtp = A._smtp_http
+    A._smtp_http = lambda cfg: FakeSMTP()
+    try:
+        client.patch('/api/settings', json={'email_provider': 'smtp', 'smtp_host': 'smtp.example.com', 'smtp_user': 'me@biz.com', 'smtp_pass': 'pw',
+                                            'email_from_address': 'me@biz.com', 'email_daily_limit': 0, 'imap_enabled': 0, 'track_email_clicks': 1})
+        r = client.post(f'/api/contacts/{cid}/email', json={'subject': 'Info', 'body': 'See https://example.com/pricing?a=1 for details.'})
+        assert r.status_code == 200, r.json
+        plain = part(sent[-1], 'plain')
+        html = part(sent[-1], 'html')
+        assert '/l/' in plain and 'example.com/pricing' not in plain and 'Unsubscribe' in plain, plain
+        assert 'href="http' in html and '/l/' in html
+        ecode = _re.search(r'/l/(\w+)', plain).group(1)
+        assert pub.get(f'/l/{ecode}', headers=BR).headers['Location'] == 'https://example.com/pricing?a=1'
+        client.patch('/api/settings', json={'track_email_clicks': 0})
+        _r = client.post(f'/api/contacts/{cid}/email', json={'subject': 'Info2', 'body': 'See https://example.com/x'})
+        assert _r.status_code == 200 and sent[-1]['Subject'] == 'Info2', (_r.json, sent[-1]['Subject'])
+        assert 'https://example.com/x' in part(sent[-1], 'plain'), (part(sent[-1], 'plain'), client.get('/api/settings').json['track_email_clicks'])
+        client.patch('/api/settings', json={'track_email_clicks': 1})
+        first_id = sent[-1]['Message-ID']
+        conv = [cv for cv in client.get('/api/conversations').json['conversations'] if cv['contact_id'] == cid][0]
+        r = client.post(f"/api/conversations/{conv['id']}/reply", json={'body': 'Following up on this', 'channel': 'email'})
+        assert r.status_code == 200, r.json
+        m = sent[-1]
+        assert m['Subject'] == 'Re: Info2' and m['In-Reply-To'] == first_id and m['References'] == first_id, (m['Subject'], m['In-Reply-To'])
+        assert 'Unsubscribe' not in part(m, 'plain'), 'no footer on 1:1 replies'
+        assert client.post(f"/api/conversations/{conv['id']}/reply", json={'body': 'sms still works'}).status_code == 200
+        assert SENT[-1][1] == 'sms still works'
+    finally:
+        A._smtp_http = o_smtp
+        client.patch('/api/settings', json={'email_provider': ''})
+    # --- customer replied channel filter ---
+    wf2 = client.post('/api/workflows', json={'name': 'Email replies', 'trigger_type': 'customer_replied', 'trigger_config': {'channel': 'email'}, 'status': 'published',
+                                                'steps': [{'action': 'add_tag', 'config': {'tag': 'email-replier'}}]}).json
+    if client.get(f"/api/workflows/{wf2['id']}").json['workflow']['status'] != 'published':
+        client.patch(f"/api/workflows/{wf2['id']}", json={'status': 'published'})
+    acct_row = A.db().execute("SELECT * FROM accounts WHERE id=(SELECT account_id FROM users WHERE email='owner@example.com')").fetchone()
+    A.handle_inbound_sms(acct_row, '+15552223333', 'sms reply')
+    drain_workflows()
+    assert 'email-replier' not in json.dumps(client.get(f'/api/contacts/{cid}').json['contact'])
+    A.trigger_workflows('customer_replied', cid, acct_row['id'], {'body': 'email reply', 'channel': 'email'})
+    drain_workflows()
+    assert 'email-replier' in json.dumps(client.get(f'/api/contacts/{cid}').json['contact'])
+    # --- quiet hours hold campaigns and workflow texts ---
+    try:
+        from zoneinfo import ZoneInfo
+        now_local = _dt.now(ZoneInfo(acct_row['timezone'] or 'America/New_York'))
+        closed_day = str((now_local.weekday() + 1) % 7)  # only tomorrow allowed -> closed right now
+        client.patch('/api/settings', json={'quiet_hours_enabled': 1, 'quiet_start': '00:00', 'quiet_end': '23:59', 'quiet_days': closed_day})
+        client.patch(f'/api/contacts/{cid}', json={'tags': ['quiet-test']})
+        r = client.post('/api/campaigns', json={'name': 'Quiet', 'message': 'hello', 'audience': {'type': 'tag', 'tag': 'quiet-test'}})
+        camp = r.json['id']
+        SENT.clear()
+        client.post(f'/api/campaigns/{camp}/send')
+        run_workers()
+        a = client.get(f'/api/campaigns/{camp}/analytics').json
+        assert a['sent'] == 0 and a['pending'] == 1 and SENT == [], (a, SENT)
+        nb = A.db().execute('SELECT next_batch_at FROM campaigns WHERE id=?', (camp,)).fetchone()[0]
+        assert nb and A.parse_iso(nb) > A.now_dt(), nb
+        wf3 = client.post('/api/workflows', json={'name': 'Q', 'trigger_type': 'manual', 'status': 'published', 'steps': [{'action': 'send_sms', 'config': {'message': 'later'}}]}).json
+        if client.get(f"/api/workflows/{wf3['id']}").json['workflow']['status'] != 'published':
+            client.patch(f"/api/workflows/{wf3['id']}", json={'status': 'published'})
+        assert client.post('/api/contacts/bulk', json={'action': 'add_to_workflow', 'workflow_id': wf3['id'], 'contact_ids': [cid]}).status_code == 200
+        drain_workflows()
+        assert SENT == [], SENT
+        e = A.db().execute('SELECT * FROM workflow_enrollments WHERE workflow_id=? AND contact_id=?', (wf3['id'], cid)).fetchone()
+        assert e and e['status'] == 'active' and e['current_step'] == 0 and e['next_run_at'], dict(e) if e else None
+        # window opens -> sends
+        client.patch('/api/settings', json={'quiet_hours_enabled': 0})
+        c = A.db(); c.execute("UPDATE workflow_enrollments SET next_run_at=? WHERE id=?", (A.now_iso(), e['id'])); c.execute("UPDATE campaigns SET next_batch_at='' WHERE id=?", (camp,)); c.commit(); c.close()
+        drain_workflows(); run_workers()
+        assert ('+15552223333', 'later') in SENT and ('+15552223333', 'hello') in SENT, SENT
+    finally:
+        client.patch('/api/settings', json={'quiet_hours_enabled': 0, 'quiet_days': '0123456'})
+    # --- dashboard + campaign click stats ---
+    st = client.get('/api/stats').json
+    for k in ('sms_30d', 'email_30d', 'replied_contacts_30d', 'reply_rate_30d', 'clicks_30d'):
+        assert k in st, k
+    assert st['clicks_30d'] >= 2
+    assert 'clicked' in client.get('/api/campaigns').json['campaigns'][0]
+    # on/off switches really turn off (regression: 0 was treated as 'unset')
+    client.patch('/api/settings', json={'sendivo_reply_tags': 0})
+    acct_row = A.db().execute("SELECT * FROM accounts WHERE id=(SELECT account_id FROM users WHERE email='owner@example.com')").fetchone()
+    A.handle_inbound_sms(acct_row, '+15552223333', 'who is this', reply_class='question')
+    assert 'question' not in [t2['name'] if isinstance(t2, dict) else t2 for t2 in (client.get(f'/api/contacts/{cid}').json['contact'].get('tags') or [])], 'reply tags disabled'
+    client.patch('/api/settings', json={'sendivo_reply_tags': 1})
+    print('GROWTH FEATURE TESTS PASSED')
+
+
 if __name__ == '__main__':
     try:
         test_everything()
@@ -977,6 +1149,7 @@ if __name__ == '__main__':
         test_google_and_bulk()
         test_sendivo()
         test_email_connect()
+        test_growth_features()
         test_legacy_db_migration()
     finally:
         shutil.rmtree(TMP, ignore_errors=True)
