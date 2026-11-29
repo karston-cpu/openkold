@@ -54,6 +54,18 @@ def init_db():
     CREATE INDEX IF NOT EXISTS idx_tags_account ON tags(account_id);
     CREATE INDEX IF NOT EXISTS idx_workflows_account ON workflows(account_id);
     CREATE INDEX IF NOT EXISTS idx_enrollments_workflow ON workflow_enrollments(workflow_id, status);
+    CREATE TABLE IF NOT EXISTS smart_lists (id TEXT PRIMARY KEY, account_id INTEGER NOT NULL, name TEXT NOT NULL, filters TEXT DEFAULT '{}', contact_count INTEGER DEFAULT 0, created_at TEXT NOT NULL, FOREIGN KEY(account_id) REFERENCES accounts(id));
+    CREATE TABLE IF NOT EXISTS templates (id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL, name TEXT NOT NULL, body TEXT NOT NULL, created_at TEXT NOT NULL, FOREIGN KEY(account_id) REFERENCES accounts(id));
+    CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY AUTOINCREMENT, contact_id INTEGER NOT NULL, account_id INTEGER NOT NULL, body TEXT NOT NULL, created_at TEXT NOT NULL, FOREIGN KEY(contact_id) REFERENCES contacts(id), FOREIGN KEY(account_id) REFERENCES accounts(id));
+    CREATE TABLE IF NOT EXISTS tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, contact_id INTEGER NOT NULL, account_id INTEGER NOT NULL, title TEXT NOT NULL, due_at TEXT DEFAULT '', done INTEGER DEFAULT 0, created_at TEXT NOT NULL, FOREIGN KEY(contact_id) REFERENCES contacts(id), FOREIGN KEY(account_id) REFERENCES accounts(id));
+    CREATE TABLE IF NOT EXISTS activity_log (id INTEGER PRIMARY KEY AUTOINCREMENT, contact_id INTEGER NOT NULL, account_id INTEGER NOT NULL, type TEXT NOT NULL, detail TEXT DEFAULT '', created_at TEXT NOT NULL, FOREIGN KEY(contact_id) REFERENCES contacts(id), FOREIGN KEY(account_id) REFERENCES accounts(id));
+    CREATE TABLE IF NOT EXISTS blocked_numbers (id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL, phone TEXT NOT NULL, reason TEXT DEFAULT 'STOP', created_at TEXT NOT NULL, FOREIGN KEY(account_id) REFERENCES accounts(id));
+    CREATE INDEX IF NOT EXISTS idx_smart_lists ON smart_lists(account_id);
+    CREATE INDEX IF NOT EXISTS idx_templates ON templates(account_id);
+    CREATE INDEX IF NOT EXISTS idx_notes ON notes(contact_id);
+    CREATE INDEX IF NOT EXISTS idx_tasks ON tasks(contact_id, done);
+    CREATE INDEX IF NOT EXISTS idx_activity ON activity_log(contact_id, created_at);
+    CREATE INDEX IF NOT EXISTS idx_blocked ON blocked_numbers(account_id, phone);
     ''')
     c.commit()
     c.close()
@@ -242,6 +254,25 @@ def run_workflow_step(enrollment_id, step, contact, account):
                     status = 'skipped'; detail = 'No SMS provider'
             else:
                 status = 'skipped'; detail = 'AI not configured or error'
+        elif action == 'condition':
+            field = config.get('field', '')
+            operator = config.get('operator', 'equals')
+            value = config.get('value', '')
+            contact_val = str(contact.get(field, '') if hasattr(contact, 'get') else getattr(contact, field, ''))
+            result = False
+            if operator == 'equals': result = contact_val == value
+            elif operator == 'not_equals': result = contact_val != value
+            elif operator == 'contains': result = value.lower() in contact_val.lower()
+            elif operator == 'not_contains': result = value.lower() not in contact_val.lower()
+            elif operator == 'is_empty': result = not contact_val
+            elif operator == 'is_not_empty': result = bool(contact_val)
+            detail = f'Condition {field} {operator} {value}: {"true" if result else "false"}'
+            if not result:
+                status = 'skipped'
+                detail += ' — skipping remaining steps'
+                # Mark enrollment as completed if condition is false
+                c.execute('UPDATE workflow_enrollments SET status=?, completed_at=? WHERE id=?', ('completed', now_iso(), enrollment_id))
+                c.commit()
         elif action == 'webhook':
             url = config.get('url', '')
             if url:
@@ -837,6 +868,251 @@ def update_ai_settings():
     c.commit(); c.close()
     return jsonify({'ok': True})
 
+# --- Smart Lists ---
+
+@app.get('/api/smart-lists')
+@require_auth
+def list_smart_lists():
+    c = db()
+    rows = c.execute('SELECT * FROM smart_lists WHERE account_id=? ORDER BY created_at DESC', (g.account['id'],)).fetchall()
+    result = []
+    for r in rows:
+        filters = json.loads(r['filters'])
+        # Count matching contacts
+        sql = 'SELECT COUNT(*) FROM contacts WHERE account_id=?'
+        params = [g.account['id']]
+        if filters.get('q'):
+            sql += ' AND (name LIKE ? OR phone LIKE ? OR email LIKE ?)'
+            params.extend([f"%{filters['q']}%"]*3)
+        if filters.get('tag'):
+            sql += ' AND tags LIKE ?'
+            params.append(f"%{filters['tag']}%")
+        if filters.get('source'):
+            sql += ' AND source = ?'
+            params.append(filters['source'])
+        if filters.get('dnd') is not None:
+            sql += ' AND dnd = ?'
+            params.append(filters['dnd'])
+        count = c.execute(sql, params).fetchone()[0]
+        result.append({**dict(r), 'contact_count': count})
+    c.close()
+    return jsonify({'smart_lists': result})
+
+@app.post('/api/smart-lists')
+@require_auth
+def create_smart_list():
+    d = request.json or {}
+    name = d.get('name', '').strip()
+    filters = json.dumps(d.get('filters', {}))
+    if not name: return jsonify({'error': 'Name required'}), 400
+    sid = secrets.token_hex(8)
+    c = db()
+    c.execute('INSERT INTO smart_lists(id, account_id, name, filters, created_at) VALUES (?, ?, ?, ?, ?)', (sid, g.account['id'], name, filters, now_iso()))
+    c.commit(); c.close()
+    return jsonify({'id': sid}), 201
+
+@app.delete('/api/smart-lists/<list_id>')
+@require_auth
+def delete_smart_list(list_id):
+    c = db()
+    c.execute('DELETE FROM smart_lists WHERE id=? AND account_id=?', (list_id, g.account['id']))
+    c.commit(); c.close()
+    return jsonify({'ok': True})
+
+# --- Templates ---
+
+@app.get('/api/templates')
+@require_auth
+def list_templates():
+    c = db()
+    rows = c.execute('SELECT * FROM templates WHERE account_id=? ORDER BY created_at DESC', (g.account['id'],)).fetchall()
+    c.close()
+    return jsonify({'templates': [dict(r) for r in rows]})
+
+@app.post('/api/templates')
+@require_auth
+def create_template():
+    d = request.json or {}
+    name = d.get('name', '').strip()
+    body = d.get('body', '').strip()
+    if not name or not body: return jsonify({'error': 'Name and body required'}), 400
+    c = db()
+    c.execute('INSERT INTO templates(account_id, name, body, created_at) VALUES (?, ?, ?, ?)', (g.account['id'], name, body, now_iso()))
+    c.commit(); c.close()
+    return jsonify({'ok': True}), 201
+
+@app.delete('/api/templates/<int:template_id>')
+@require_auth
+def delete_template(template_id):
+    c = db()
+    c.execute('DELETE FROM templates WHERE id=? AND account_id=?', (template_id, g.account['id']))
+    c.commit(); c.close()
+    return jsonify({'ok': True})
+
+# --- Contact Detail ---
+
+@app.get('/api/contacts/<int:contact_id>')
+@require_auth
+def get_contact(contact_id):
+    c = db()
+    contact = c.execute('SELECT * FROM contacts WHERE id=? AND account_id=?', (contact_id, g.account['id'])).fetchone()
+    if not contact: c.close(); return jsonify({'error': 'Not found'}), 404
+    tags = c.execute('SELECT t.* FROM tags t JOIN contact_tags ct ON ct.tag_id=t.id WHERE ct.contact_id=?', (contact_id,)).fetchall()
+    notes = c.execute('SELECT * FROM notes WHERE contact_id=? ORDER BY created_at DESC', (contact_id,)).fetchall()
+    tasks = c.execute('SELECT * FROM tasks WHERE contact_id=? AND done=0 ORDER BY due_at', (contact_id,)).fetchall()
+    activity = c.execute('SELECT * FROM activity_log WHERE contact_id=? ORDER BY created_at DESC LIMIT 50', (contact_id,)).fetchall()
+    conv = c.execute('SELECT * FROM conversations WHERE contact_id=? AND account_id=?', (contact_id, g.account['id'])).fetchone()
+    messages = []
+    if conv:
+        messages = c.execute('SELECT * FROM messages WHERE conversation_id=? ORDER BY sent_at', (conv['id'],)).fetchall()
+    c.close()
+    return jsonify({
+        'contact': dict(contact),
+        'tags': [dict(t) for t in tags],
+        'notes': [dict(n) for n in notes],
+        'tasks': [dict(t) for t in tasks],
+        'activity': [dict(a) for a in activity],
+        'messages': [dict(m) for m in messages]
+    })
+
+@app.post('/api/contacts/<int:contact_id>/notes')
+@require_auth
+def add_note(contact_id):
+    body = (request.json or {}).get('body', '').strip()
+    if not body: return jsonify({'error': 'Body required'}), 400
+    c = db()
+    c.execute('INSERT INTO notes(contact_id, account_id, body, created_at) VALUES (?, ?, ?, ?)', (contact_id, g.account['id'], body, now_iso()))
+    log_activity(c, contact_id, g.account['id'], 'note', body[:100])
+    c.commit(); c.close()
+    return jsonify({'ok': True}), 201
+
+@app.post('/api/contacts/<int:contact_id>/tasks')
+@require_auth
+def add_task(contact_id):
+    d = request.json or {}
+    title = d.get('title', '').strip()
+    due_at = d.get('due_at', '')
+    if not title: return jsonify({'error': 'Title required'}), 400
+    c = db()
+    c.execute('INSERT INTO tasks(contact_id, account_id, title, due_at, created_at) VALUES (?, ?, ?, ?, ?)', (contact_id, g.account['id'], title, due_at, now_iso()))
+    log_activity(c, contact_id, g.account['id'], 'task', title[:100])
+    c.commit(); c.close()
+    return jsonify({'ok': True}), 201
+
+@app.post('/api/tasks/<int:task_id>/done')
+@require_auth
+def complete_task(task_id):
+    c = db()
+    c.execute('UPDATE tasks SET done=1 WHERE id=? AND account_id=?', (task_id, g.account['id']))
+    c.commit(); c.close()
+    return jsonify({'ok': True})
+
+# --- Activity Log ---
+
+def log_activity(c, contact_id, account_id, type_, detail=''):
+    c.execute('INSERT INTO activity_log(contact_id, account_id, type, detail, created_at) VALUES (?, ?, ?, ?, ?)', (contact_id, account_id, type_, detail, now_iso()))
+
+# --- CSV Import/Export ---
+
+@app.get('/api/contacts/export')
+@require_auth
+def export_contacts():
+    c = db()
+    rows = c.execute('SELECT * FROM contacts WHERE account_id=? ORDER BY created_at DESC', (g.account['id'],)).fetchall()
+    c.close()
+    import csv
+    import io
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow(['name', 'phone', 'email', 'source', 'tags', 'notes', 'created_at'])
+    for r in rows:
+        writer.writerow([r['name'], r['phone'], r['email'], r['source'], r['tags'], r['notes'], r['created_at']])
+    return output.getvalue(), 200, {'Content-Type': 'text/csv', 'Content-Disposition': 'attachment; filename=contacts.csv'}
+
+@app.post('/api/contacts/import')
+@require_auth
+def import_contacts():
+    import csv
+    import io
+    if 'file' not in request.files: return jsonify({'error': 'No file'}), 400
+    f = request.files['file']
+    if not f.filename.endswith('.csv'): return jsonify({'error': 'CSV only'}), 400
+    stream = io.StringIO(f.stream.read().decode('utf-8'))
+    reader = csv.DictReader(stream)
+    c = db()
+    imported = 0
+    for row in reader:
+        name = row.get('name', row.get('Name', '')).strip()
+        phone = normalize_phone(row.get('phone', row.get('Phone', '')))
+        email = row.get('email', row.get('Email', '')).strip()
+        source = row.get('source', row.get('Source', 'csv-import')).strip()
+        tags = row.get('tags', row.get('Tags', '')).strip()
+        notes = row.get('notes', row.get('Notes', '')).strip()
+        if phone or email:
+            c.execute('INSERT INTO contacts(account_id, name, phone, email, source, tags, notes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)', (g.account['id'], name, phone, email, source, tags, notes, now_iso()))
+            imported += 1
+    c.commit(); c.close()
+    return jsonify({'imported': imported}), 201
+
+# --- Scheduled Campaigns ---
+
+@app.post('/api/campaigns/<campaign_id>/schedule')
+@require_auth
+def schedule_campaign(campaign_id):
+    d = request.json or {}
+    scheduled_at = d.get('scheduled_at', '')
+    if not scheduled_at: return jsonify({'error': 'scheduled_at required'}), 400
+    c = db()
+    c.execute('UPDATE campaigns SET status=? WHERE id=? AND account_id=?', ('scheduled:' + scheduled_at, campaign_id, g.account['id']))
+    c.commit(); c.close()
+    return jsonify({'ok': True})
+
+# --- Campaign Analytics ---
+
+@app.get('/api/campaigns/<campaign_id>/analytics')
+@require_auth
+def campaign_analytics(campaign_id):
+    c = db()
+    total = c.execute('SELECT COUNT(*) FROM campaign_contacts WHERE campaign_id=?', (campaign_id,)).fetchone()[0]
+    sent = c.execute("SELECT COUNT(*) FROM campaign_contacts WHERE campaign_id=? AND status='sent'", (campaign_id,)).fetchone()[0]
+    failed = c.execute("SELECT COUNT(*) FROM campaign_contacts WHERE campaign_id=? AND status LIKE 'failed%'", (campaign_id,)).fetchone()[0]
+    pending = c.execute("SELECT COUNT(*) FROM campaign_contacts WHERE campaign_id=? AND status='pending'", (campaign_id,)).fetchone()[0]
+    # Count replies from contacts in this campaign
+    replied = c.execute('''SELECT COUNT(DISTINCT cc.contact_id) FROM campaign_contacts cc
+                           JOIN conversations cv ON cv.contact_id=cc.contact_id AND cv.account_id=?
+                           JOIN messages m ON m.conversation_id=cv.id AND m.direction='inbound'
+                           WHERE cc.campaign_id=? AND m.sent_at > cc.sent_at''', (g.account['id'], campaign_id)).fetchone()[0]
+    c.close()
+    return jsonify({'total': total, 'sent': sent, 'failed': failed, 'pending': pending, 'replied': replied, 'reply_rate': round(replied/sent*100, 1) if sent else 0})
+
+# --- Workflow Templates ---
+
+WORKFLOW_TEMPLATES = [
+    {'name': 'Welcome Sequence', 'trigger_type': 'contact_created', 'steps': [{'action': 'send_sms', 'config': {'message': 'Hi {first_name}! Thanks for reaching out. We\'ll be in touch soon.'}}, {'action': 'wait', 'config': {'minutes': 1440}}, {'action': 'send_sms', 'config': {'message': 'Hi {first_name}, just checking in. Do you have any questions?'}}]},
+    {'name': 'Form Follow-Up', 'trigger_type': 'form_submitted', 'steps': [{'action': 'send_sms', 'config': {'message': 'Thanks for your inquiry! We\'ll get back to you within 24 hours.'}}, {'action': 'wait', 'config': {'minutes': 60}}, {'action': 'send_sms', 'config': {'message': 'Hi {first_name}, following up on your form submission. Can we help?'}}]},
+    {'name': 'No-Reply Follow-Up', 'trigger_type': 'customer_replied', 'steps': [{'action': 'wait', 'config': {'minutes': 2880}}, {'action': 'send_sms', 'config': {'message': 'Hi {first_name}, just wanted to make sure you got our last message. Any questions?'}}]},
+    {'name': 'Appointment Reminder', 'trigger_type': 'tag_added', 'trigger_config': {'tag': 'appointment-booked'}, 'steps': [{'action': 'send_sms', 'config': {'message': 'Reminder: Your appointment is coming up. Reply CONFIRM to confirm.'}}, {'action': 'wait', 'config': {'minutes': 1440}}, {'action': 'send_sms', 'config': {'message': 'Your appointment is tomorrow. See you then!'}}]},
+]
+
+@app.get('/api/workflow-templates')
+@require_auth
+def list_workflow_templates():
+    return jsonify({'templates': WORKFLOW_TEMPLATES})
+
+# --- STOP Keyword Handling ---
+
+def check_stop_keywords(body, account_id, contact_id, phone):
+    """Auto-DNC contacts who reply with STOP keywords."""
+    stop_words = ['stop', 'unsubscribe', 'opt out', 'opt-out', 'optout', 'quit', 'cancel', 'end', 'remove me', 'do not contact']
+    if body.lower().strip() in stop_words:
+        c = db()
+        c.execute('UPDATE contacts SET dnd=1 WHERE id=?', (contact_id,))
+        c.execute('INSERT INTO blocked_numbers(account_id, phone, reason, created_at) VALUES (?, ?, ?, ?)', (account_id, phone, 'STOP keyword', now_iso()))
+        log_activity(c, contact_id, account_id, 'dnd', f'Auto-DNC: replied "{body}"')
+        c.commit(); c.close()
+        return True
+    return False
+
 # --- Twilio Webhook ---
 
 @app.post('/webhooks/sms/twilio')
@@ -864,6 +1140,8 @@ def twilio_webhook():
     c.execute('UPDATE conversations SET last_message=?, last_direction=?, last_at=?, unread=1 WHERE id=?', (body, 'inbound', now_iso(), conv['id']))
     c.execute('INSERT INTO messages(conversation_id, direction, body, sent_at) VALUES (?, ?, ?, ?)', (conv['id'], 'inbound', body, now_iso()))
     c.commit(); c.close()
+    # Auto-DNC on STOP keywords
+    check_stop_keywords(body, account_id, contact_id, phone)
     trigger_workflows('customer_replied', contact_id, account_id)
     # AI auto-reply if enabled
     if acct['ai_enabled'] and acct['ai_key']:
