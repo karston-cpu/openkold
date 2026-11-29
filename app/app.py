@@ -1019,7 +1019,7 @@ def require_auth(fn):
     def wrapper(*args, **kwargs):
         acct = get_account()
         if not acct:
-            if request.path.startswith('/api/'):
+            if request.path.startswith('/api/') and request.path != '/api/integrations/google/connect':
                 return jsonify({'error': 'Not signed in or invalid API key'}), 401
             return redirect('/login')
         g.account = acct
