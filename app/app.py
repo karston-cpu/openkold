@@ -9,6 +9,7 @@ import io
 import csv
 import json
 import hmac
+import hashlib
 import sqlite3
 import secrets
 import smtplib
@@ -196,6 +197,7 @@ MIGRATION_COLUMNS = {
         'business_website': "TEXT DEFAULT ''",
         'timezone': "TEXT DEFAULT 'America/New_York'",
         'sms_provider': "TEXT DEFAULT ''", 'sendivo_from': "TEXT DEFAULT ''",
+        'sendivo_webhook_secret': "TEXT DEFAULT ''", 'sendivo_reply_tags': 'INTEGER DEFAULT 1', 'sendivo_optout_sync': 'INTEGER DEFAULT 1',
     },
     'users': {'last_login_at': "TEXT DEFAULT ''"},
     'login_codes': {'attempts': 'INTEGER DEFAULT 0'},
@@ -213,7 +215,8 @@ MIGRATION_COLUMNS = {
     },
     'campaign_contacts': {'error': "TEXT DEFAULT ''", 'message_id': 'INTEGER DEFAULT NULL'},
     'workflow_enrollments': {'next_run_at': "TEXT DEFAULT ''"},
-    'messages': {'status': "TEXT DEFAULT ''", 'error': "TEXT DEFAULT ''", 'channel': "TEXT DEFAULT 'sms'", 'subject': "TEXT DEFAULT ''", 'opened_at': "TEXT DEFAULT ''"},
+    'messages': {'status': "TEXT DEFAULT ''", 'error': "TEXT DEFAULT ''", 'channel': "TEXT DEFAULT 'sms'", 'subject': "TEXT DEFAULT ''", 'opened_at': "TEXT DEFAULT ''",
+                 'provider_id': "TEXT DEFAULT ''", 'reply_class': "TEXT DEFAULT ''", 'media': "TEXT DEFAULT ''"},
     'templates': {'updated_at': "TEXT DEFAULT ''"},
     'calendars': {'google_connection_id': 'INTEGER DEFAULT NULL', 'google_calendar_id': "TEXT DEFAULT ''", 'google_check_busy': 'INTEGER DEFAULT 1'},
     'appointments': {'google_event_id': "TEXT DEFAULT ''", 'google_sync_error': "TEXT DEFAULT ''"},
@@ -1084,8 +1087,62 @@ class SendivoSMS:
         except Exception:
             j = {}
         if r.ok and not (isinstance(j, dict) and j.get('success') is False):
+            data = j.get('data') if isinstance(j, dict) else None
+            self.last_id = str((data or {}).get('message_id') or '') if isinstance(data, dict) else ''
             return True, ''
         return False, _resp_error(r)
+
+    def api(self, method, path, **kw):
+        """Authenticated call to any Sendivo endpoint. Returns (ok, data|error message)."""
+        r = _sendivo_http(method, f'{self.base_url}{path}', headers={'Authorization': f'Bearer {self.key}', 'Accept': 'application/json'}, **kw)
+        try:
+            j = r.json()
+        except Exception:
+            j = {}
+        if not r.ok or (isinstance(j, dict) and j.get('success') is False):
+            return False, _resp_error(r)
+        return True, (j.get('data') if isinstance(j, dict) and 'data' in j else j)
+
+
+SENDIVO_REPLY_CLASSES = {'positive': 'Positive reply', 'negative': 'Negative reply', 'optout': 'Opt-out reply', 'wrong_contact': 'Wrong contact',
+                         'question': 'Question', 'auto_reply': 'Auto-reply', 'unknown': 'Unclassified'}
+SENDIVO_CLASS_ALIASES = {'interested': 'positive', 'not_interested': 'negative', 'opt_out': 'optout', 'opted_out': 'optout', 'stop': 'optout',
+                         'wrong_number': 'wrong_contact', 'wrong_person': 'wrong_contact', 'autoreply': 'auto_reply', 'unclassified': 'unknown'}
+
+
+def norm_reply_class(v):
+    v = re.sub(r'[^a-z_]', '', str(v or '').strip().lower().replace('-', '_').replace(' ', '_'))
+    v = SENDIVO_CLASS_ALIASES.get(v, v)
+    return v if v in SENDIVO_REPLY_CLASSES else ''
+
+
+def sendivo_for(account):
+    if not _acct(account, 'sendivo_key'):
+        return None
+    return SendivoSMS(account['sendivo_key'], _acct(account, 'sendivo_base'), _acct(account, 'sendivo_from'))
+
+
+def sendivo_optout_async(account_id, phones):
+    """Mirror KoldEmail DND to Sendivo (POST /contacts/opt-out) so both systems block the number. Best-effort, background."""
+    phones = [p for p in dict.fromkeys(phones) if p]
+    if not phones:
+        return
+    c = db()
+    acct = c.execute('SELECT * FROM accounts WHERE id=?', (account_id,)).fetchone()
+    c.close()
+    if not acct or not acct['sendivo_key'] or not acct['sendivo_optout_sync']:
+        return
+    sv = sendivo_for(acct)
+
+    def run():
+        for p in phones[:5000]:
+            try:
+                ok, res = sv.api('POST', '/contacts/opt-out', json={'phone_number': p})
+                if not ok and 'not found' not in str(res).lower():
+                    print(f'[SENDIVO] opt-out sync failed for account {account_id}: {res}', flush=True)
+            except Exception as e:
+                print(f'[SENDIVO] opt-out sync error for account {account_id}: {e}', flush=True)
+    threading.Thread(target=run, daemon=True).start()
 
 
 def sendivo_numbers(key, base_url=''):
@@ -1196,8 +1253,8 @@ def deliver_sms(account, contact_id, body, source='manual', render=True, user=No
             ok, error = False, str(e)[:300]
         conv = get_or_create_conversation(c, account['id'], contact_id)
         now = now_iso()
-        c.execute('INSERT INTO messages(conversation_id, direction, body, sent_at, status, error) VALUES (?, ?, ?, ?, ?, ?)',
-                  (conv['id'], 'outbound', text, now, 'sent' if ok else 'failed', '' if ok else error))
+        c.execute('INSERT INTO messages(conversation_id, direction, body, sent_at, status, error, provider_id) VALUES (?, ?, ?, ?, ?, ?, ?)',
+                  (conv['id'], 'outbound', text, now, 'sent' if ok else 'failed', '' if ok else error, (getattr(sms, 'last_id', '') or '') if ok else ''))
         c.execute('UPDATE conversations SET last_message=?, last_direction=?, last_at=? WHERE id=?', (text, 'outbound', now, conv['id']))
         c.execute('UPDATE contacts SET last_activity_at=? WHERE id=?', (now, contact_id))
         prefix = f'[{source}] ' if source != 'manual' else ''
@@ -1440,6 +1497,8 @@ def run_workflow_step(enrollment_id, step_index, step, contact_id, account):
                     v = 1 if str(cfg.get('dnd', 1)).lower() in TRUE_WORDS else 0
                     c.execute('UPDATE contacts SET dnd=?, updated_at=? WHERE id=?', (v, now_iso(), contact_id))
                     log_activity(c, contact_id, account['id'], 'dnd', 'DND ' + ('enabled' if v else 'disabled') + ' by workflow')
+                    if v and contact['phone']:
+                        sendivo_optout_async(account['id'], [contact['phone']])
                     detail = 'DND ' + ('on' if v else 'off')
                 elif action == 'add_note':
                     body = render_merge(cfg.get('body', ''), ctx).strip()
@@ -1636,6 +1695,8 @@ def trigger_workflows(trigger_type, contact_id, account_id, trigger_data=None, k
                     continue
                 if trigger_type == 'appointment_status_changed' and cfg.get('status') and cfg['status'] != trigger_data.get('status'):
                     continue
+            if trigger_type == 'customer_replied' and cfg.get('reply_class') and cfg['reply_class'] != trigger_data.get('reply_class'):
+                continue
             if trigger_type == 'customer_replied' and str(cfg.get('keyword', '')).strip():
                 if str(cfg['keyword']).strip().lower() not in str(trigger_data.get('body', '')).lower():
                     continue
@@ -2320,6 +2381,7 @@ def get_settings():
         'twilio_sid': a['twilio_sid'], 'twilio_token_set': bool(a['twilio_token']), 'twilio_token_masked': mask(a['twilio_token']), 'twilio_phone': a['twilio_phone'],
         'sendivo_key_set': bool(a['sendivo_key']), 'sendivo_key_masked': mask(a['sendivo_key']), 'sendivo_base': a['sendivo_base'], 'sendivo_from': a['sendivo_from'],
         'sms_provider_choice': a['sms_provider'] or '', 'sendivo_inbound_webhook': base_url() + '/webhooks/sms/sendivo/' + a['api_key'],
+        'sendivo_secret_set': bool(a['sendivo_webhook_secret']), 'sendivo_reply_tags': a['sendivo_reply_tags'], 'sendivo_optout_sync': a['sendivo_optout_sync'],
         'sms_webhook_url': a['sms_webhook_url'],
         'auto_reply': a['auto_reply'], 'auto_reply_enabled': bool(a['auto_reply_enabled']),
         'ai_provider': a['ai_provider'] or 'openai', 'ai_key_set': bool(a['ai_key']), 'ai_key_masked': mask(a['ai_key']), 'ai_model': a['ai_model'],
@@ -2330,8 +2392,8 @@ def get_settings():
 
 
 SETTINGS_FIELDS = ['name', 'business_email', 'business_phone', 'business_address', 'business_website', 'timezone', 'twilio_sid', 'twilio_token', 'twilio_phone',
-                   'sendivo_key', 'sendivo_base', 'sendivo_from', 'sms_provider', 'sms_webhook_url', 'auto_reply', 'auto_reply_enabled', 'ai_provider', 'ai_key', 'ai_model', 'ai_prompt', 'ai_enabled']
-SECRET_FIELDS = {'twilio_token', 'sendivo_key', 'ai_key'}
+                   'sendivo_key', 'sendivo_base', 'sendivo_from', 'sms_provider', 'sendivo_webhook_secret', 'sendivo_reply_tags', 'sendivo_optout_sync', 'sms_webhook_url', 'auto_reply', 'auto_reply_enabled', 'ai_provider', 'ai_key', 'ai_model', 'ai_prompt', 'ai_enabled']
+SECRET_FIELDS = {'twilio_token', 'sendivo_key', 'ai_key', 'sendivo_webhook_secret'}
 
 
 def save_settings(d):
@@ -2346,7 +2408,7 @@ def save_settings(d):
                 continue  # blank = keep the stored secret
             if v == '__clear__':
                 v = ''
-        elif k in ('auto_reply_enabled', 'ai_enabled'):
+        elif k in ('auto_reply_enabled', 'ai_enabled', 'sendivo_reply_tags', 'sendivo_optout_sync'):
             v = 1 if v in (1, True, '1', 'true', 'on') else 0
         else:
             v = str(v).strip()
@@ -2720,6 +2782,8 @@ def update_contact(contact_id):
         log_activity(c, contact_id, aid, 'dnd', 'DND ' + ('enabled' if cols['dnd'] else 'disabled'))
         if not cols['dnd']:
             c.execute('DELETE FROM blocked_numbers WHERE account_id=? AND phone=?', (aid, contact['phone']))
+        elif contact['phone']:
+            sendivo_optout_async(aid, [contact['phone']])
     c.commit()
     c.close()
     for t in added:
@@ -2808,6 +2872,12 @@ def bulk_contacts():
             c.execute(f"UPDATE contacts SET dnd=?, updated_at=? WHERE account_id=? AND id IN ({','.join('?' * len(chunk))})", [v, now_iso(), aid] + chunk)
         for cid in ids:
             log_activity(c, cid, aid, 'dnd', 'DND ' + ('enabled' if v else 'disabled') + ' (bulk)')
+        if v:
+            phones = []
+            for i in range(0, len(ids), 500):
+                chunk = ids[i:i + 500]
+                phones += [r[0] for r in c.execute(f"SELECT phone FROM contacts WHERE account_id=? AND phone<>'' AND id IN ({','.join('?' * len(chunk))})", [aid] + chunk)]
+            sendivo_optout_async(aid, phones)
         result['updated'] = len(ids)
     elif action == 'update_field':
         field = str(d.get('field', ''))
@@ -3985,6 +4055,7 @@ def check_stop_keywords(body, account_id, contact_id, phone):
                 c.execute('INSERT INTO blocked_numbers(account_id, phone, reason, created_at) VALUES (?, ?, ?, ?)', (account_id, phone, 'STOP keyword', now_iso()))
             log_activity(c, contact_id, account_id, 'dnd', f'Auto-DNC: replied "{body.strip()[:50]}"')
             c.commit()
+            sendivo_optout_async(account_id, [phone])
             return 'stop'
         if word in START_WORDS:
             c.execute('UPDATE contacts SET dnd=0, updated_at=? WHERE id=?', (now_iso(), contact_id))
@@ -3997,8 +4068,13 @@ def check_stop_keywords(body, account_id, contact_id, phone):
         c.close()
 
 
-def handle_inbound_sms(acct, from_phone, body):
+def handle_inbound_sms(acct, from_phone, body, reply_class='', media=None):
     aid = acct['id']
+    reply_class = norm_reply_class(reply_class)
+    media = [m for m in (media or []) if isinstance(m, str) and m.startswith('http')][:10]
+    body = body or ''
+    if not body.strip() and media:
+        body = '📷 Photo' if len(media) == 1 else f'📷 {len(media)} photos'
     c = db()
     contact = c.execute('SELECT * FROM contacts WHERE account_id=? AND phone=? ORDER BY id LIMIT 1', (aid, from_phone)).fetchone()
     created = False
@@ -4010,19 +4086,32 @@ def handle_inbound_sms(acct, from_phone, body):
     cid = contact['id']
     conv = get_or_create_conversation(c, aid, cid)
     now = now_iso()
-    c.execute('INSERT INTO messages(conversation_id, direction, body, sent_at, status) VALUES (?, ?, ?, ?, ?)', (conv['id'], 'inbound', body, now, 'received'))
+    c.execute('INSERT INTO messages(conversation_id, direction, body, sent_at, status, reply_class, media) VALUES (?, ?, ?, ?, ?, ?, ?)',
+              (conv['id'], 'inbound', body, now, 'received', reply_class, json.dumps(media) if media else ''))
     c.execute('UPDATE conversations SET last_message=?, last_direction=?, last_at=?, unread=unread+1 WHERE id=?', (body, 'inbound', now, conv['id']))
     c.execute('UPDATE contacts SET last_activity_at=? WHERE id=?', (now, cid))
-    log_activity(c, cid, aid, 'sms_in', body[:300])
+    log_activity(c, cid, aid, 'sms_in', (f'[{SENDIVO_REPLY_CLASSES[reply_class]}] ' if reply_class else '') + body[:300])
+    added_tags = []
+    if reply_class and reply_class != 'unknown' and _acct(acct, 'sendivo_reply_tags') not in (0, '0'):
+        added_tags = add_tags(c, aid, cid, [SENDIVO_REPLY_CLASSES[reply_class].lower()])
+    if reply_class == 'optout':
+        c.execute('UPDATE contacts SET dnd=1, updated_at=? WHERE id=?', (now_iso(), cid))
+        if not is_blocked(c, aid, from_phone):
+            c.execute('INSERT INTO blocked_numbers(account_id, phone, reason, created_at) VALUES (?, ?, ?, ?)', (aid, from_phone, 'Opt-out reply', now_iso()))
+        log_activity(c, cid, aid, 'dnd', 'Auto-DNC: Sendivo classified the reply as an opt-out')
     c.commit()
     c.close()
     kw = check_stop_keywords(body, aid, cid, from_phone)
+    if reply_class == 'optout':
+        kw = 'stop'
     stop_on_reply(aid, cid)
     if created:
         trigger_workflows('contact_created', cid, aid)
+    for t in added_tags:
+        trigger_workflows('tag_added', cid, aid, {'tag': t})
     if kw != 'stop':
-        trigger_workflows('customer_replied', cid, aid, {'body': body})
-    if kw is None and acct['ai_enabled'] and acct['ai_key'] and not contact['dnd']:
+        trigger_workflows('customer_replied', cid, aid, {'body': body, 'reply_class': reply_class})
+    if kw is None and reply_class not in ('auto_reply', 'wrong_contact') and acct['ai_enabled'] and acct['ai_key'] and not contact['dnd']:
         threading.Thread(target=ai_reply_to_contact, args=(aid, cid), daemon=True).start()
     return cid
 
@@ -4124,24 +4213,94 @@ def generic_inbound(api_key):
     return jsonify({'ok': True, 'contact_id': handle_inbound_sms(acct, phone, body)})
 
 
+def sendivo_signature_ok(secret):
+    """Sendivo signs webhooks: X-Sendivo-Signature = 'sha256=' + HMAC-SHA256(X-Sendivo-Timestamp + '.' + raw body, signing secret)."""
+    sig = request.headers.get('X-Sendivo-Signature', '')
+    ts = request.headers.get('X-Sendivo-Timestamp', '')
+    if not sig or not ts:
+        return False
+    want = hmac.new(secret.encode(), (ts + '.').encode() + request.get_data(), hashlib.sha256).hexdigest()
+    return hmac.compare_digest(sig.split('=', 1)[-1].strip().lower(), want)
+
+
+SENDIVO_FAILED_GROUPS = {'UNDELIVERABLE', 'REJECTED', 'EXPIRED', 'FAILED', 'ERROR'}
+
+
 @app.post('/webhooks/sms/sendivo/<api_key>')
 def sendivo_inbound(api_key):
-    """Sendivo webhook: inbound replies create/advance the conversation; delivery-status events are acknowledged and ignored."""
+    """Sendivo webhooks: inbound_message (replies, with reply class + MMS media) and delivery_status (delivered/failed)."""
     d = request.get_json(silent=True) or request.form.to_dict()
     c = db()
     acct = c.execute('SELECT * FROM accounts WHERE api_key=? AND active=1', (api_key,)).fetchone()
     c.close()
     if not acct:
         return err('Unknown account', 404)
-    if inbound_is_status_event(d):
+    if acct['sendivo_webhook_secret'] and not sendivo_signature_ok(acct['sendivo_webhook_secret']):
+        print(f'[SENDIVO] Rejected webhook with a bad signature for account {acct["id"]}', flush=True)
+        return err('Invalid signature', 403)
+    event = str(request.headers.get('X-Sendivo-Event') or (d.get('event') if isinstance(d, dict) else '') or '').lower()
+    data = d.get('data') if isinstance(d, dict) and isinstance(d.get('data'), dict) else (d if isinstance(d, dict) else {})
+    if event == 'delivery_status':
+        mid = str(data.get('message_id') or '')
+        status = str(data.get('status') or '').lower()
+        group = str(data.get('status_group') or '').upper()
+        new = 'delivered' if (status == 'delivered' or group == 'DELIVERED') else ('failed' if (group in SENDIVO_FAILED_GROUPS or status in ('failed', 'undelivered', 'rejected', 'expired')) else '')
+        if not mid or not new:
+            return jsonify({'ok': True, 'ignored': 'no change'})
+        c = db()
+        m = c.execute("""SELECT m.id, m.status, cv.contact_id FROM messages m JOIN conversations cv ON cv.id=m.conversation_id
+                         WHERE m.provider_id=? AND cv.account_id=? LIMIT 1""", (mid, acct['id'])).fetchone()
+        if m and m['status'] != new:
+            c.execute('UPDATE messages SET status=?, error=? WHERE id=?', (new, '' if new == 'delivered' else str(data.get('status_description') or status or 'Undelivered')[:300], m['id']))
+            if new == 'failed':
+                log_activity(c, m['contact_id'], acct['id'], 'sms_failed', f"Not delivered: {data.get('status_description') or status}")
+            c.commit()
+        c.close()
+        return jsonify({'ok': True, 'updated': bool(m)})
+    if event in ('phone_number_ready', 'deal_status_updated'):
+        return jsonify({'ok': True, 'ignored': event})
+    if event != 'inbound_message' and inbound_is_status_event(d):
         return jsonify({'ok': True, 'ignored': 'status event'})
     phone, body = parse_inbound_payload(d)
+    media = [x.get('url') for x in (data.get('media') or []) if isinstance(x, dict)] if isinstance(data.get('media'), list) else []
+    if not body and not media and isinstance(data.get('message'), str):
+        body = data['message']
     if not phone:
-        print(f'[SENDIVO] Inbound webhook without a sender phone for account {acct["id"]}: {str(d)[:300]}')
+        print(f'[SENDIVO] Inbound webhook without a sender phone for account {acct["id"]}: {str(d)[:300]}', flush=True)
         return jsonify({'ok': True, 'ignored': 'no sender phone'})
     if acct['sendivo_from'] and phone == acct['sendivo_from']:
         return jsonify({'ok': True, 'ignored': 'own number'})
-    return jsonify({'ok': True, 'contact_id': handle_inbound_sms(acct, phone, body)})
+    cid = handle_inbound_sms(acct, phone, body, data.get('response_class') or data.get('reply_class') or '', media)
+    return jsonify({'ok': True, 'contact_id': cid})
+
+
+@app.get('/api/settings/sendivo/overview')
+@require_auth
+def sendivo_overview():
+    """Live Sendivo account snapshot: numbers, 10DLC campaigns, last-30-day delivery metrics."""
+    sv = sendivo_for(g.account)
+    if not sv:
+        return err('Sendivo is not connected', 400)
+    out = {}
+    end = datetime.now(timezone.utc).date()
+    calls = {'numbers': ('/phone-numbers', None), 'campaigns': ('/campaigns', None),
+             'metrics': ('/delivery-metrics', {'start_date': (end - timedelta(days=29)).isoformat(), 'end_date': end.isoformat()})}
+    for k, (path, params) in calls.items():
+        try:
+            ok, res = sv.api('GET', path, params=params, timeout=20)
+        except requests.RequestException as e:
+            ok, res = False, f'Could not reach Sendivo: {e}'
+        out[k] = res if ok else None
+        if not ok:
+            out.setdefault('errors', {})[k] = res
+    if isinstance(out.get('numbers'), list):
+        out['numbers'] = [{'id': n.get('id'), 'phone': normalize_phone(str(n.get('phone_number') or '')) or n.get('phone_number'), 'name': n.get('friendly_name') or '',
+                           'status': n.get('messaging_status') or n.get('number_status') or '', 'campaign': (n.get('campaign') or {}).get('name', '') if isinstance(n.get('campaign'), dict) else ''}
+                          for n in out['numbers'] if isinstance(n, dict)]
+    if isinstance(out.get('campaigns'), list):
+        out['campaigns'] = [{'id': x.get('id'), 'name': x.get('name') or '', 'status': x.get('status') or '', 'brand': (x.get('brand') or {}).get('name', '') if isinstance(x.get('brand'), dict) else '',
+                             'numbers': len(x.get('phone_numbers') or [])} for x in out['campaigns'] if isinstance(x, dict)]
+    return jsonify(out)
 
 
 @app.post('/api/settings/sendivo/test')

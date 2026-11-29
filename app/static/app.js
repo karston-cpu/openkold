@@ -708,10 +708,15 @@ function contactDetailHtml(d) {
     <div id="cd-tab-workflows" class="cd-tab">${d.workflows.map((w) => `<div class="timeline-item"><div class="grow"><b>${esc(w.workflow_name)}</b><div class="muted small">Enrolled ${fmtDate(w.enrolled_at)} · step ${w.current_step + 1}${w.next_run_at && w.status === 'active' ? ' · next step ' + fmtDate(w.next_run_at) : ''}</div></div>${pill(w.status)}</div>`).join('') || '<div class="empty">Not in any workflows</div>'}</div>
   </div></div>`;
 }
+const REPLY_CLASSES = { positive: ['Positive', 'ok'], negative: ['Negative', 'muted'], optout: ['Opt-out', 'danger'], wrong_contact: ['Wrong contact', 'warn'], question: ['Question', 'info'], auto_reply: ['Auto-reply', 'muted'], unknown: ['Unclassified', 'muted'] };
 function msgHtml(m) {
   const failed = m.status === 'failed';
   const email = m.channel === 'email';
-  return `<div class="msg ${m.direction === 'inbound' ? 'in' : 'out'} ${failed ? 'failed' : ''}">${email ? `<div style="font-weight:700;margin-bottom:4px">✉ ${esc(m.subject)}</div>` : ''}${esc(m.body)}<div class="msg-meta">${email ? 'Email · ' : ''}${fmtDate(m.sent_at)}${email && m.opened_at ? ' · opened' : ''}${failed ? ' · FAILED: ' + esc(m.error || '') : ''}</div></div>`;
+  let media = [];
+  try { media = m.media ? JSON.parse(m.media) : []; } catch (e) { media = []; }
+  const rc = REPLY_CLASSES[m.reply_class];
+  const imgs = media.map((u) => `<a href="${esc(u)}" target="_blank" rel="noopener"><img class="msg-img" src="${esc(u)}" alt="Photo" loading="lazy"></a>`).join('');
+  return `<div class="msg ${m.direction === 'inbound' ? 'in' : 'out'} ${failed ? 'failed' : ''}">${email ? `<div style="font-weight:700;margin-bottom:4px">✉ ${esc(m.subject)}</div>` : ''}${imgs}${esc(m.body)}<div class="msg-meta">${rc && m.direction === 'inbound' ? `<span class="rc rc-${rc[1]}">${rc[0]}</span> ` : ''}${email ? 'Email · ' : ''}${fmtDate(m.sent_at)}${email && m.opened_at ? ' · opened' : ''}${m.status === 'delivered' ? ' · ✓ delivered' : ''}${failed ? ' · FAILED: ' + esc(m.error || '') : ''}</div></div>`;
 }
 function cdChannel() { $('#cd-ch-sms').style.display = CD._ch === 'email' ? 'none' : ''; $('#cd-ch-email').style.display = CD._ch === 'email' ? '' : 'none'; }
 async function cdSendEmail(btn) {
@@ -962,7 +967,7 @@ async function pageWorkflows() {
   S.triggers = d.triggers; S.wfTemplates = t.templates;
   $('#page').innerHTML = `<div class="card"><div class="row" style="margin-bottom:12px"><span class="muted small">Start from a template:</span>${t.templates.map((x, i) => `<button class="btn-sec btn-sm" onclick="openWorkflow(null,${i})">${esc(x.name)}</button>`).join('')}</div>
   <div class="table-wrap"><table><thead><tr><th>Workflow</th><th>Trigger</th><th>Status</th><th>Active / total enrolled</th><th></th></tr></thead><tbody>
-  ${d.workflows.map((w) => { const tc = JSON.parse(w.trigger_config || '{}'); const steps = JSON.parse(w.steps || '[]'); return `<tr><td><span class="link" onclick="openWorkflow('${esc(w.id)}')">${esc(w.name)}</span><div class="muted small">${steps.length} step${steps.length === 1 ? '' : 's'}</div></td><td>${esc(d.triggers[w.trigger_type] || w.trigger_type)}${tc.tag ? `: <b>${esc(tc.tag)}</b>` : ''}${tc.keyword ? `: contains "<b>${esc(tc.keyword)}</b>"` : ''}</td><td>${pill(w.status)}</td><td>${w.active_count} / ${w.enrollment_count}</td>
+  ${d.workflows.map((w) => { const tc = JSON.parse(w.trigger_config || '{}'); const steps = JSON.parse(w.steps || '[]'); return `<tr><td><span class="link" onclick="openWorkflow('${esc(w.id)}')">${esc(w.name)}</span><div class="muted small">${steps.length} step${steps.length === 1 ? '' : 's'}</div></td><td>${esc(d.triggers[w.trigger_type] || w.trigger_type)}${tc.tag ? `: <b>${esc(tc.tag)}</b>` : ''}${tc.keyword ? `: contains "<b>${esc(tc.keyword)}</b>"` : ''}${tc.reply_class && REPLY_CLASSES[tc.reply_class] ? `: <b>${REPLY_CLASSES[tc.reply_class][0]}</b>` : ''}</td><td>${pill(w.status)}</td><td>${w.active_count} / ${w.enrollment_count}</td>
   <td><div class="row" style="gap:4px;flex-wrap:nowrap"><button class="btn-sec btn-sm" onclick="openWorkflow('${esc(w.id)}')">Edit</button><button class="btn-sm ${w.status === 'published' ? 'btn-sec' : 'btn-ok'}" onclick="wfToggle('${esc(w.id)}','${w.status === 'published' ? 'draft' : 'published'}')">${w.status === 'published' ? 'Unpublish' : 'Publish'}</button><button class="btn-sec btn-sm" onclick="wfLogs('${esc(w.id)}')">History</button><button class="icon-btn" onclick="wfDelete('${esc(w.id)}')">${ic('trash')}</button></div></td></tr>`; }).join('') || '<tr><td colspan="5" class="empty">No workflows yet</td></tr>'}
   </tbody></table></div></div>`;
 }
@@ -986,7 +991,8 @@ function wfRender() {
   let cfg = '';
   if (t === 'tag_added' || t === 'tag_removed') cfg = `<div class="fg"><label>Tag</label><input list="wf-tags" value="${esc(tc.tag || '')}" oninput="WF.trigger_config.tag=this.value" placeholder="Any tag (leave blank)"><datalist id="wf-tags">${S.tags.map((x) => `<option value="${esc(x.name)}">`).join('')}</datalist></div>`;
   if (t === 'form_submitted') cfg = `<div class="fg"><label>Form</label><select onchange="WF.trigger_config.form_key=this.value"><option value="">Any form</option>${WF.forms.map((f) => `<option value="${esc(f.form_key)}" ${tc.form_key === f.form_key ? 'selected' : ''}>${esc(f.name)}</option>`).join('')}</select></div>`;
-  if (t === 'customer_replied') cfg = `<div class="fg"><label>Only if the reply contains (optional)</label><input value="${esc(tc.keyword || '')}" oninput="WF.trigger_config.keyword=this.value" placeholder="e.g. yes"></div>`;
+  if (t === 'customer_replied') cfg = `<div class="fg"><label>Only if the reply contains (optional)</label><input value="${esc(tc.keyword || '')}" oninput="WF.trigger_config.keyword=this.value" placeholder="e.g. yes"></div>
+    <div class="fg"><label>Only if the reply type is (Sendivo AI classification)</label><select onchange="WF.trigger_config.reply_class=this.value"><option value="">Any reply</option>${Object.entries(REPLY_CLASSES).map(([k, v]) => `<option value="${k}" ${tc.reply_class === k ? 'selected' : ''}>${v[0]}</option>`).join('')}</select><div class="hint">Sendivo labels each reply automatically — e.g. start a workflow only when a lead replies Positive.</div></div>`;
   if (t === 'manual') cfg = `<div class="hint">Contacts enter this workflow only when you add them from the Contacts page (select → "Add to workflow").</div>`;
   if (['opportunity_created', 'opportunity_stage_changed', 'opportunity_status_changed'].includes(t)) {
     cfg = `<div class="grid2"><div class="fg"><label>Pipeline</label>${pipelineSelect(tc.pipeline_id, "WF.trigger_config.pipeline_id=this.value;WF.trigger_config.stage_id='';wfRender()")}</div>`;
@@ -1194,8 +1200,13 @@ function setPhone(s) {
     <div class="fg"><label>Send from number</label><div id="sp-sfrom-wrap"><input id="sp-sfrom" value="${esc(s.sendivo_from)}" placeholder="Leave blank to use your Sendivo default number"></div><div class="hint">Click <b>Test connection</b> to pick from the numbers on your Sendivo account.</div></div>
     <details style="margin-bottom:12px"><summary class="small muted" style="cursor:pointer">Advanced</summary><div class="fg" style="margin-top:8px"><label>API base URL</label><input id="sp-sbase" value="${esc(s.sendivo_base)}" placeholder="https://app.sendivo.io/api/v1"></div></details>
     <div class="row"><button onclick="savePhone('sendivo')">Save & use Sendivo</button>${s.sendivo_key_set ? `<button class="btn-sec" onclick="if(confirm('Remove the saved Sendivo key?'))saveSettings({sendivo_key:'__clear__',sms_provider:''},'Sendivo key removed').then(()=>setPhone(S.settings))">Remove key</button>` : ''}</div>
-    <div class="section-title">Receive replies</div><p class="small muted" style="margin-bottom:6px">In Sendivo, add a webhook for <b>incoming messages</b> pointing to this URL so replies, STOP opt-outs and AI auto-replies work:</p><div class="row" style="flex-wrap:nowrap"><div class="code-box grow">${esc(s.sendivo_inbound_webhook)}</div><button class="btn-sec btn-sm" onclick="navigator.clipboard.writeText(${esc(JSON.stringify(s.sendivo_inbound_webhook))}).then(()=>toast('Webhook URL copied'))">${ic('copy')}Copy</button></div>
-    <div class="hint">This link contains this sub-account's private key — only paste it into Sendivo.</div>`;
+    <div class="section-title">Connect replies & delivery reports</div><p class="small muted" style="margin-bottom:6px">In Sendivo → Settings → API → Webhooks, paste this URL into <b>Inbound Message Received</b> and <b>Outbound Delivery Status</b>, turn them on, and save:</p><div class="row" style="flex-wrap:nowrap"><div class="code-box grow">${esc(s.sendivo_inbound_webhook)}</div><button class="btn-sec btn-sm" onclick="navigator.clipboard.writeText(${esc(JSON.stringify(s.sendivo_inbound_webhook))}).then(()=>toast('Webhook URL copied'))">${ic('copy')}Copy</button></div>
+    <div class="hint">This link contains this sub-account's private key — only paste it into Sendivo.</div>
+    <div class="fg" style="margin-top:12px"><label>Webhook signing secret (optional, recommended)</label><input id="sp-ssec" type="password" autocomplete="off" placeholder="${s.sendivo_secret_set ? '•••••••• (saved — leave blank to keep)' : 'Paste the signing secret Sendivo shows for your webhook'}"><div class="hint">When set, KoldEmail rejects any webhook that isn't really from Sendivo.</div></div>
+    <label class="check" style="margin:6px 0"><input type="checkbox" id="sp-stags" ${s.sendivo_reply_tags !== 0 ? 'checked' : ''}> Tag contacts with Sendivo's reply type (e.g. <span class="mono">positive reply</span>, <span class="mono">question</span>) — use these tags to trigger workflows</label>
+    <label class="check" style="margin:6px 0 12px"><input type="checkbox" id="sp-sopt" ${s.sendivo_optout_sync !== 0 ? 'checked' : ''}> Sync opt-outs: when a contact is marked DND here, opt them out in Sendivo too</label>
+    <div class="row"><button class="btn-sec" onclick="savePhone('sendivo')">Save Sendivo settings</button></div>
+    ${s.sendivo_key_set ? '<div class="section-title">Your Sendivo account</div><div id="sp-sov" class="muted small">Loading…</div>' : ''}`;
   if (pick === 'webhook') body = `<p class="muted small" style="margin-bottom:10px">For any other SMS gateway (Zapier, Make, your own server). We POST <span class="mono">{"to","body"}</span> to your URL.</p>
     <div class="fg"><label>Outbound webhook URL</label><input id="sp-wh" value="${esc(s.sms_webhook_url)}" placeholder="https://…"></div>
     <div class="row"><button onclick="savePhone('webhook')">Save & use webhook</button></div>
@@ -1206,15 +1217,31 @@ function setPhone(s) {
     <div style="margin-top:16px">${body}</div>
     <div class="section-title">Send a test SMS</div><div class="row"><input id="sp-test" placeholder="Your cell, e.g. 555-123-4567" style="max-width:260px"><button class="btn-sec" onclick="testSms(this)">Send test</button>${active ? `<span class="small muted">sends with ${esc(SMS_PROVIDERS.find((p) => p[0] === active)?.[1] || active)}</span>` : ''}</div></div>
   <div class="card" style="max-width:820px"><h3>Default form auto-reply</h3><p class="muted small" style="margin-bottom:10px">Used for forms that don't have their own auto-reply.</p>${composer('sp-ar', s.auto_reply || '', { rows: 2 })}<label class="check" style="margin:10px 0"><input type="checkbox" id="sp-are" ${s.auto_reply_enabled ? 'checked' : ''}> Enabled</label><button onclick="saveSettings({auto_reply:$('#sp-ar').value,auto_reply_enabled:$('#sp-are').checked?1:0})">Save</button></div>`;
+  if (pick === 'sendivo' && s.sendivo_key_set) loadSendivoOverview();
 }
 const SP = { view: '' };
+async function loadSendivoOverview() {
+  const el = $('#sp-sov'); if (!el) return;
+  try {
+    const d = await api('/settings/sendivo/overview');
+    const m = d.metrics;
+    const stat = (l, v) => `<div class="stat-mini"><div class="small muted">${l}</div><b>${v}</b></div>`;
+    const good = (st) => /active|approved|verified|registered/i.test(st || '');
+    el.classList.remove('muted', 'small');
+    el.innerHTML = `${m ? `<div class="small muted" style="margin-bottom:6px">Last 30 days</div><div class="stat-minis">${stat('Texts sent', (m.sms_sent ?? 0).toLocaleString())}${stat('Delivery rate', m.delivery_rate != null ? m.delivery_rate + '%' : '—')}${stat('Reply rate', m.response_rate != null ? m.response_rate + '%' : '—')}${stat('Opt-out rate', m.opt_out_rate != null ? m.opt_out_rate + '%' : '—')}${stat('Replies received', (m.inbound_sms_received ?? 0).toLocaleString())}</div>` : ''}
+      <div class="grid2" style="margin-top:12px"><div><div class="small muted" style="margin-bottom:6px">Phone numbers</div>${(d.numbers || []).map((n) => `<div class="row" style="justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--border)"><span><b>${esc(fmtPhone(n.phone))}</b>${n.name ? ` <span class="small muted">${esc(n.name)}</span>` : ''}${n.campaign ? `<div class="small muted">${esc(n.campaign)}</div>` : ''}</span><span class="pill ${good(n.status) ? 'st-completed' : 'st-paused'}">${esc(n.status || 'unknown')}</span></div>`).join('') || '<div class="small muted">No numbers yet</div>'}</div>
+      <div><div class="small muted" style="margin-bottom:6px">10DLC campaigns</div>${(d.campaigns || []).map((x) => `<div class="row" style="justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--border)"><span><b>${esc(x.name)}</b><div class="small muted">${esc(x.brand)} · ${x.numbers} number${x.numbers === 1 ? '' : 's'}</div></span><span class="pill ${good(x.status) ? 'st-completed' : 'st-paused'}">${esc(x.status || 'unknown')}</span></div>`).join('') || '<div class="small muted">No campaigns yet</div>'}</div></div>
+      ${d.errors ? `<div class="hint" style="color:var(--danger)">${esc(Object.values(d.errors)[0])}</div>` : ''}`;
+  } catch (e) { el.innerHTML = `<span style="color:var(--danger)">${esc(e.message)}</span>`; }
+}
 async function savePhone(kind) {
   let body;
   if (kind === 'twilio') body = { twilio_sid: $('#sp-sid').value, twilio_token: $('#sp-token').value, twilio_phone: $('#sp-phone').value, sms_provider: 'twilio' };
   if (kind === 'sendivo') {
     const key = $('#sp-skey').value.trim();
     if (!key && !S.settings.sendivo_key_set) return toast('Paste your Sendivo API key', 'err');
-    body = { sendivo_key: key, sendivo_from: $('#sp-sfrom').value, sendivo_base: $('#sp-sbase').value, sms_provider: 'sendivo' };
+    body = { sendivo_key: key, sendivo_from: $('#sp-sfrom').value, sendivo_base: $('#sp-sbase').value, sms_provider: 'sendivo',
+      sendivo_webhook_secret: $('#sp-ssec').value.trim(), sendivo_reply_tags: $('#sp-stags').checked ? 1 : 0, sendivo_optout_sync: $('#sp-sopt').checked ? 1 : 0 };
   }
   if (kind === 'webhook') { if (!$('#sp-wh').value.trim()) return toast('Enter the webhook URL', 'err'); body = { sms_webhook_url: $('#sp-wh').value, sms_provider: 'webhook' }; }
   const r = await saveSettings(body, 'SMS provider saved');

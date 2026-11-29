@@ -5,6 +5,7 @@ import os
 import sys
 import io
 import json
+import time
 import tempfile
 import sqlite3
 import shutil
@@ -702,7 +703,14 @@ def test_sendivo():
         if url.endswith('/sms') and method == 'POST':
             if state['fail']:
                 return R(200, {'success': False, 'error': {'code': 'NO_CAMPAIGN', 'message': 'No approved campaign'}})
-            return R(200, {'success': True, 'data': {'id': 'msg_1'}})
+            return R(201, {'success': True, 'data': {'message_id': 'sv-msg-%d' % len(calls), 'bulk_id': None, 'status': 'pending', 'segments': 1}})
+        if url.endswith('/contacts/opt-out'):
+            return R(200, {'success': True, 'data': {'opted_out': True}})
+        if url.endswith('/campaigns'):
+            return R(200, {'success': True, 'data': [{'id': 1, 'name': 'Marketing Campaign', 'status': 'Carriers Approved', 'brand': {'id': 1, 'name': 'My Brand'}, 'phone_numbers': [{'id': 1}]}]})
+        if url.endswith('/delivery-metrics'):
+            assert kw['params']['start_date'] and kw['params']['end_date']
+            return R(200, {'success': True, 'data': {'sms_sent': 12500, 'delivery_rate': 97.85, 'opt_out_rate': 1.24, 'response_rate': 28.6, 'inbound_sms_received': 3400}})
         raise AssertionError(url)
     orig = A._sendivo_http
     A._sendivo_http = fake
@@ -763,6 +771,77 @@ def test_sendivo():
         # nested sender object
         assert A.parse_inbound_payload({'message': {'from': {'phone_number': '+15559990002'}, 'text': 'hi'}}) == ('+15559990002', 'hi')
         assert A.inbound_is_status_event({'event': 'sms.status', 'status': 'sent'}) and not A.inbound_is_status_event({'event': 'sms.inbound'})
+        # --- documented Sendivo formats ---
+        dnd_off = client.patch(f'/api/contacts/{cid}', json={'dnd': 0})
+        assert dnd_off.status_code == 200
+        calls.clear()
+        assert client.post(f'/api/contacts/{cid}/sms', json={'body': 'Track me'}).status_code == 200
+        mid = 'sv-msg-1'
+        c = A.db(); row = c.execute("SELECT * FROM messages WHERE provider_id=?", (mid,)).fetchone(); c.close()
+        assert row and row['status'] == 'sent', mid
+        r = pub.post(f'/webhooks/sms/sendivo/{key}', json={'event': 'delivery_status', 'timestamp': '2024-01-01T00:00:00Z', 'data': {'message_id': mid, 'to': '+15557771234', 'from': '+15551112222', 'status': 'delivered', 'status_group': 'DELIVERED', 'status_description': 'Message delivered to handset'}})
+        assert r.json.get('updated') is True, r.json
+        assert [m for m in client.get(f'/api/contacts/{cid}').json['messages'] if m['provider_id'] == mid][0]['status'] == 'delivered'
+        assert client.post(f'/api/contacts/{cid}/sms', json={'body': 'Fail me'}).status_code == 200
+        pub.post(f'/webhooks/sms/sendivo/{key}', json={'event': 'delivery_status', 'data': {'message_id': 'sv-msg-2', 'status': 'undelivered', 'status_group': 'UNDELIVERABLE', 'status_description': 'Carrier rejected'}})
+        m2 = [m for m in client.get(f'/api/contacts/{cid}').json['messages'] if m['provider_id'] == 'sv-msg-2'][0]
+        assert m2['status'] == 'failed' and m2['error'] == 'Carrier rejected', m2
+        # workflow that only fires on Positive replies
+        wf = client.post('/api/workflows', json={'name': 'Hot leads', 'trigger_type': 'customer_replied', 'trigger_config': {'reply_class': 'positive'}, 'steps': [{'type': 'action', 'action': 'add_tag', 'config': {'tag': 'hot-lead'}}]}).json
+        assert client.post(f"/api/workflows/{wf['id']}/publish").status_code == 200 or client.patch(f"/api/workflows/{wf['id']}", json={'status': 'published'}).status_code == 200
+        inbound = {'event': 'inbound_message', 'timestamp': '2024-01-01T00:00:00Z', 'data': {'message_id': 'inbound_1', 'from': '+15557771234', 'to': '+15551112222', 'message': 'Not really', 'response_class': 'negative', 'contact': {'id': 123, 'phone_number': '+15557771234'}, 'conversation_id': 456}}
+        assert pub.post(f'/webhooks/sms/sendivo/{key}', json=inbound).json['contact_id'] == cid
+        time.sleep(0.3); A.process_due_enrollments() if hasattr(A, 'process_due_enrollments') else None
+        tags = lambda: [x['name'] for x in client.get(f'/api/contacts/{cid}').json['contact'].get('tags', [])] if isinstance(client.get(f'/api/contacts/{cid}').json['contact'].get('tags'), list) else client.get(f'/api/contacts/{cid}').json['contact'].get('tags', '')
+        assert 'negative reply' in str(tags()) and 'hot-lead' not in str(tags()), tags()
+        inbound['data'].update(message='Yes call me', response_class='interested', message_id='inbound_2')
+        pub.post(f'/webhooks/sms/sendivo/{key}', json=inbound)
+        for _ in range(30):
+            if 'hot-lead' in str(tags()):
+                break
+            time.sleep(0.2)
+        assert 'positive reply' in str(tags()) and 'hot-lead' in str(tags()), tags()
+        last_in = [m for m in client.get(f'/api/contacts/{cid}').json['messages'] if m['direction'] == 'inbound'][-1]
+        assert last_in['reply_class'] == 'positive' and last_in['body'] == 'Yes call me'
+        # MMS with no caption
+        inbound['data'].update(message='', message_type='mms', response_class='unknown', media=[{'url': 'https://sendivo.example/p.jpg', 'content_type': 'image/jpeg'}])
+        pub.post(f'/webhooks/sms/sendivo/{key}', json=inbound)
+        last_in = [m for m in client.get(f'/api/contacts/{cid}').json['messages'] if m['direction'] == 'inbound'][-1]
+        assert last_in['body'] == '📷 Photo' and json.loads(last_in['media']) == ['https://sendivo.example/p.jpg'], last_in
+        # signature verification once a signing secret is saved
+        client.patch('/api/settings', json={'sendivo_webhook_secret': 'whsec_test'})
+        assert client.get('/api/settings').json['sendivo_secret_set'] and 'whsec_test' not in json.dumps(client.get('/api/settings').json)
+        raw = json.dumps({'event': 'inbound_message', 'data': {'from': '+15557771234', 'message': 'signed'}})
+        assert pub.post(f'/webhooks/sms/sendivo/{key}', data=raw, content_type='application/json').status_code == 403
+        import hmac as _h, hashlib as _hl
+        ts = '1700000000'
+        sig = _h.new(b'whsec_test', (ts + '.' + raw).encode(), _hl.sha256).hexdigest()
+        r = pub.post(f'/webhooks/sms/sendivo/{key}', data=raw, content_type='application/json', headers={'X-Sendivo-Timestamp': ts, 'X-Sendivo-Signature': 'sha256=' + sig, 'X-Sendivo-Event': 'inbound_message'})
+        assert r.status_code == 200 and r.json.get('contact_id') == cid, r.json
+        assert pub.post(f'/webhooks/sms/sendivo/{key}', data=raw, content_type='application/json', headers={'X-Sendivo-Timestamp': ts, 'X-Sendivo-Signature': 'sha256=' + '0' * 64}).status_code == 403
+        client.patch('/api/settings', json={'sendivo_webhook_secret': '__clear__'})
+        # opt-out reply class -> DND + synced to Sendivo
+        calls.clear()
+        inbound['data'].update(message='please remove me', response_class='optout', media=[])
+        pub.post(f'/webhooks/sms/sendivo/{key}', json=inbound)
+        assert client.get(f'/api/contacts/{cid}').json['contact']['dnd'] == 1
+        # manual DND sync
+        cid2 = client.post('/api/contacts', json={'first_name': 'Sync', 'phone': '5550001111'}).json['id']
+        client.patch(f'/api/contacts/{cid2}', json={'dnd': 1})
+        for _ in range(30):
+            if any(u.endswith('/contacts/opt-out') and k['json'] == {'phone_number': '+15550001111'} for _, u, k in calls):
+                break
+            time.sleep(0.1)
+        assert any(u.endswith('/contacts/opt-out') and k['json'] == {'phone_number': '+15550001111'} for _, u, k in calls), calls
+        client.patch('/api/settings', json={'sendivo_optout_sync': 0})
+        calls.clear()
+        cid3 = client.post('/api/contacts', json={'first_name': 'NoSync', 'phone': '5550002222'}).json['id']
+        client.patch(f'/api/contacts/{cid3}', json={'dnd': 1}); time.sleep(0.4)
+        assert not any(u.endswith('/contacts/opt-out') for _, u, k in calls)
+        client.patch('/api/settings', json={'sendivo_optout_sync': 1})
+        # account overview
+        ov = client.get('/api/settings/sendivo/overview').json
+        assert ov['metrics']['delivery_rate'] == 97.85 and ov['campaigns'][0]['status'] == 'Carriers Approved' and ov['numbers'][0]['phone'] == '+15551112222', ov
         # merge field location.phone uses the sendivo number when no business phone
         r = client.post('/api/merge-fields/preview', json={'text': '{{location.phone}}'}).json
         assert r['rendered'] in ('+15551112222', '(555) 111-2222'), r
