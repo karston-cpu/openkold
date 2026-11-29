@@ -179,6 +179,9 @@ CREATE TABLE IF NOT EXISTS pipeline_stages (id INTEGER PRIMARY KEY AUTOINCREMENT
 CREATE TABLE IF NOT EXISTS opportunities (id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL, pipeline_id INTEGER NOT NULL, stage_id INTEGER NOT NULL, contact_id INTEGER NOT NULL, name TEXT NOT NULL, value REAL DEFAULT 0, status TEXT DEFAULT 'open', source TEXT DEFAULT '', notes TEXT DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT DEFAULT '', stage_changed_at TEXT DEFAULT '', FOREIGN KEY(account_id) REFERENCES accounts(id), FOREIGN KEY(pipeline_id) REFERENCES pipelines(id), FOREIGN KEY(stage_id) REFERENCES pipeline_stages(id), FOREIGN KEY(contact_id) REFERENCES contacts(id));
 CREATE TABLE IF NOT EXISTS calendars (id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL, name TEXT NOT NULL, slug TEXT UNIQUE NOT NULL, description TEXT DEFAULT '', duration INTEGER DEFAULT 30, slot_interval INTEGER DEFAULT 30, buffer_minutes INTEGER DEFAULT 0, min_notice_minutes INTEGER DEFAULT 120, days_ahead INTEGER DEFAULT 30, timezone TEXT DEFAULT '', availability TEXT DEFAULT '{}', confirmation_sms TEXT DEFAULT '', notify_owner INTEGER DEFAULT 1, active INTEGER DEFAULT 1, created_at TEXT NOT NULL, FOREIGN KEY(account_id) REFERENCES accounts(id));
 CREATE TABLE IF NOT EXISTS appointments (id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL, calendar_id INTEGER NOT NULL, contact_id INTEGER NOT NULL, title TEXT DEFAULT '', start_at TEXT NOT NULL, end_at TEXT NOT NULL, status TEXT DEFAULT 'confirmed', notes TEXT DEFAULT '', source TEXT DEFAULT 'manual', cancel_token TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT DEFAULT '', FOREIGN KEY(account_id) REFERENCES accounts(id), FOREIGN KEY(calendar_id) REFERENCES calendars(id), FOREIGN KEY(contact_id) REFERENCES contacts(id));
+CREATE TABLE IF NOT EXISTS bulk_actions (id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL, user_email TEXT DEFAULT '', action TEXT NOT NULL, label TEXT DEFAULT '', detail TEXT DEFAULT '', total INTEGER DEFAULT 0, succeeded INTEGER DEFAULT 0, skipped INTEGER DEFAULT 0, status TEXT DEFAULT 'completed', created_at TEXT NOT NULL, FOREIGN KEY(account_id) REFERENCES accounts(id));
+CREATE TABLE IF NOT EXISTS google_connections (id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL, user_id INTEGER, google_email TEXT DEFAULT '', refresh_token TEXT DEFAULT '', access_token TEXT DEFAULT '', token_expires_at TEXT DEFAULT '', status TEXT DEFAULT 'active', error TEXT DEFAULT '', created_at TEXT NOT NULL, FOREIGN KEY(account_id) REFERENCES accounts(id));
+CREATE TABLE IF NOT EXISTS app_config (key TEXT PRIMARY KEY, value TEXT DEFAULT '');
 CREATE TABLE IF NOT EXISTS import_jobs (id TEXT PRIMARY KEY, account_id INTEGER NOT NULL, filename TEXT DEFAULT '', delimiter TEXT DEFAULT ',', headers TEXT DEFAULT '[]', total_rows INTEGER DEFAULT 0, status TEXT DEFAULT 'uploaded', options TEXT DEFAULT '{}', processed INTEGER DEFAULT 0, created INTEGER DEFAULT 0, updated INTEGER DEFAULT 0, skipped INTEGER DEFAULT 0, errors TEXT DEFAULT '[]', created_at TEXT NOT NULL, finished_at TEXT DEFAULT '', FOREIGN KEY(account_id) REFERENCES accounts(id));
 '''
 
@@ -211,6 +214,8 @@ MIGRATION_COLUMNS = {
     'workflow_enrollments': {'next_run_at': "TEXT DEFAULT ''"},
     'messages': {'status': "TEXT DEFAULT ''", 'error': "TEXT DEFAULT ''", 'channel': "TEXT DEFAULT 'sms'", 'subject': "TEXT DEFAULT ''", 'opened_at': "TEXT DEFAULT ''"},
     'templates': {'updated_at': "TEXT DEFAULT ''"},
+    'calendars': {'google_connection_id': 'INTEGER DEFAULT NULL', 'google_calendar_id': "TEXT DEFAULT ''", 'google_check_busy': 'INTEGER DEFAULT 1'},
+    'appointments': {'google_event_id': "TEXT DEFAULT ''", 'google_sync_error': "TEXT DEFAULT ''"},
 }
 
 INDEXES = '''
@@ -232,6 +237,8 @@ CREATE INDEX IF NOT EXISTS idx_workflows_account ON workflows(account_id);
 CREATE INDEX IF NOT EXISTS idx_enrollments_workflow ON workflow_enrollments(workflow_id, status);
 CREATE INDEX IF NOT EXISTS idx_enrollments_contact ON workflow_enrollments(contact_id);
 CREATE INDEX IF NOT EXISTS idx_campaign_contacts ON campaign_contacts(campaign_id, status);
+CREATE INDEX IF NOT EXISTS idx_bulk_actions_account ON bulk_actions(account_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_google_conn_account ON google_connections(account_id);
 CREATE INDEX IF NOT EXISTS idx_campaign_contacts_contact ON campaign_contacts(contact_id);
 CREATE INDEX IF NOT EXISTS idx_smart_lists ON smart_lists(account_id);
 CREATE INDEX IF NOT EXISTS idx_templates ON templates(account_id);
@@ -2225,7 +2232,7 @@ def me():
     a = g.account
     return jsonify({'id': a['id'], 'name': a['name'], 'twilio_phone': a['twilio_phone'], 'auto_reply_enabled': bool(a['auto_reply_enabled']),
                     'ai_enabled': bool(a['ai_enabled']), 'is_home': a['id'] == g.home_id, 'home_id': g.home_id, 'timezone': a['timezone'],
-                    'user': {'id': g.user['id'], 'email': g.user['email'], 'name': g.user['name']} if g.user else None})
+                    'user': {'id': g.user['id'], 'email': g.user['email'], 'name': g.user['name'], 'is_admin': bool(g.user['is_admin'])} if g.user else None})
 
 
 @app.get('/api/settings')
@@ -2750,14 +2757,101 @@ def bulk_contacts():
         enrolled = [e for e in (enroll_contact(c, wf, cid) for cid in ids) if e]
         result['enrolled'] = len(enrolled)
         result['already'] = len(ids) - len(enrolled)
+        result['_label'] = f"Added to workflow: {wf['name']}"
+    elif action == 'remove_from_workflow':
+        wf = c.execute('SELECT * FROM workflows WHERE id=? AND account_id=?', (d.get('workflow_id', ''), aid)).fetchone()
+        if not wf:
+            c.close()
+            return err('Workflow not found', 404)
+        n = 0
+        for i in range(0, len(ids), 500):
+            chunk = ids[i:i + 500]
+            n += c.execute(f"UPDATE workflow_enrollments SET status='stopped', completed_at=? WHERE workflow_id=? AND status='active' AND contact_id IN ({','.join('?' * len(chunk))})",
+                           [now_iso(), wf['id']] + chunk).rowcount
+        result['removed'] = n
+        result['_label'] = f"Removed from workflow: {wf['name']}"
+    elif action == 'add_to_pipeline':
+        try:
+            p = c.execute('SELECT * FROM pipelines WHERE id=? AND account_id=?', (d.get('pipeline_id', ''), aid)).fetchone()
+            if not p:
+                raise ValueError('Pipeline not found')
+            n = 0
+            for cid in ids:
+                r = upsert_opportunity_for_contact(c, aid, cid, p['id'], d.get('stage_id') or None, '', d.get('value'), d.get('status') or None, source='bulk action')
+                triggers += [(t, cid, data) for t, data in r['triggers']]
+                n += 1
+        except ValueError as e:
+            c.rollback()
+            c.close()
+            return err(str(e))
+        result['updated'] = n
+        result['_label'] = f"Added to pipeline: {p['name']}"
     else:
         c.close()
         return err('Unknown action')
+    label = result.pop('_label', None) or BULK_LABELS.get(action, action)
+    if action in ('add_tag', 'remove_tag'):
+        label += ': ' + ', '.join(split_tags(d.get('tags') or d.get('tag') or ''))
+    elif action == 'update_field':
+        label += f": {d.get('field')}"
+    elif action == 'dnd':
+        label = 'DND ' + ('on' if d.get('dnd', 1) in (1, True, '1', 'true') else 'off')
+    ok_n = next((result[k] for k in ('deleted', 'tagged', 'untagged', 'enrolled', 'removed', 'updated') if k in result), len(ids))
+    log_bulk(c, aid, action, label, len(ids), ok_n, len(ids) - ok_n)
     c.commit()
     c.close()
     for ttype, cid, data in triggers:
         trigger_workflows(ttype, cid, aid, data, kick=False)
     return jsonify(result)
+
+
+BULK_LABELS = {'delete': 'Deleted contacts', 'add_tag': 'Added tags', 'remove_tag': 'Removed tags', 'update_field': 'Edited field', 'dnd': 'DND'}
+
+
+def log_bulk(c, account_id, action, label, total, succeeded, skipped=0, detail=''):
+    email = ''
+    try:
+        email = g.user['email'] if getattr(g, 'user', None) else 'API'
+    except RuntimeError:
+        pass
+    c.execute('INSERT INTO bulk_actions(account_id, user_email, action, label, detail, total, succeeded, skipped, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+              (account_id, email, action, label[:300], detail[:1000], total, succeeded, max(0, skipped), 'completed', now_iso()))
+
+
+@app.get('/api/bulk-actions')
+@require_auth
+def list_bulk_actions():
+    """GHL-style Bulk Actions history: imports, campaigns and bulk edits, newest first."""
+    aid = g.account['id']
+    kind = request.args.get('kind', '')
+    c = db()
+    out = []
+    if kind in ('', 'import'):
+        for j in c.execute("SELECT * FROM import_jobs WHERE account_id=? AND status NOT IN ('uploaded') ORDER BY created_at DESC LIMIT 200", (aid,)):
+            errs = jloads(j['errors'], [])
+            out.append({'kind': 'import', 'id': j['id'], 'title': f"Imported {j['filename'] or 'CSV'}", 'status': {'done': 'completed'}.get(j['status'], j['status']),
+                        'total': j['total_rows'], 'succeeded': (j['created'] or 0) + (j['updated'] or 0), 'skipped': j['skipped'] or 0, 'failed': 0,
+                        'detail': f"{j['created'] or 0} created · {j['updated'] or 0} updated · {j['skipped'] or 0} skipped", 'processed': j['processed'] or 0,
+                        'errors': errs[:50], 'user': '', 'created_at': j['created_at'], 'completed_at': j['finished_at']})
+    if kind in ('', 'campaign'):
+        for cp in c.execute("SELECT cp.*, (SELECT COUNT(*) FROM campaign_contacts cc WHERE cc.campaign_id=cp.id AND cc.status='sent') AS sent_n, "
+                            "(SELECT COUNT(*) FROM campaign_contacts cc WHERE cc.campaign_id=cp.id AND cc.status='failed') AS failed_n, "
+                            "(SELECT COUNT(*) FROM campaign_contacts cc WHERE cc.campaign_id=cp.id AND cc.status='skipped') AS skipped_n, "
+                            "(SELECT COUNT(*) FROM campaign_contacts cc WHERE cc.campaign_id=cp.id) AS total_n "
+                            "FROM campaigns cp WHERE cp.account_id=? ORDER BY cp.created_at DESC LIMIT 200", (aid,)):
+            ch = 'Email' if cp['channel'] == 'email' else 'SMS'
+            out.append({'kind': 'campaign', 'id': cp['id'], 'title': f"{ch} campaign: {cp['name']}", 'status': cp['status'], 'total': cp['total_n'],
+                        'succeeded': cp['sent_n'], 'failed': cp['failed_n'], 'skipped': cp['skipped_n'], 'processed': cp['sent_n'] + cp['failed_n'] + cp['skipped_n'],
+                        'detail': cp['subject'] if cp['channel'] == 'email' else cp['message'][:140], 'user': '', 'created_at': cp['created_at'],
+                        'completed_at': cp['completed_at'], 'scheduled_at': cp['scheduled_at']})
+    if kind in ('', 'bulk'):
+        for b in c.execute('SELECT * FROM bulk_actions WHERE account_id=? ORDER BY created_at DESC LIMIT 300', (aid,)):
+            out.append({'kind': 'bulk', 'id': b['id'], 'action': b['action'], 'title': b['label'], 'status': b['status'], 'total': b['total'], 'succeeded': b['succeeded'],
+                        'skipped': b['skipped'], 'failed': 0, 'processed': b['total'], 'detail': b['detail'], 'user': b['user_email'], 'created_at': b['created_at'],
+                        'completed_at': b['created_at']})
+    c.close()
+    out.sort(key=lambda x: x['created_at'] or '', reverse=True)
+    return jsonify({'actions': out[:300]})
 
 # --- Notes / tasks ---
 
@@ -4289,6 +4383,7 @@ def compute_slots(c, cal, account, days=None):
     today = now_dt().astimezone(tz).date()
     end_all = datetime.combine(today + timedelta(days=days + 1), datetime.min.time(), tz)
     busy = busy_intervals(c, cal['id'], now_dt(), end_all.astimezone(timezone.utc), cal['buffer_minutes'])
+    busy += google_busy(cal, now_dt(), end_all.astimezone(timezone.utc))
     slots = []
     for i in range(days + 1):
         day = today + timedelta(days=i)
@@ -4308,6 +4403,7 @@ def calendar_dict(r):
     d['availability'] = clean_availability(jloads(r['availability'], {}))
     d['booking_url'] = f"{BASE_URL or request.host_url.rstrip('/')}/book/{r['slug']}"
     return d
+
 
 
 CAL_INT_FIELDS = {'duration': (5, 480), 'slot_interval': (5, 480), 'buffer_minutes': (0, 240), 'min_notice_minutes': (0, 43200), 'days_ahead': (1, 90)}
@@ -4346,6 +4442,21 @@ def calendar_values(d, existing=None):
     for k in ('notify_owner', 'active'):
         if k in d:
             v[k] = 1 if d[k] in (1, True, '1', 'true', 'on') else 0
+    if 'google_check_busy' in d:
+        v['google_check_busy'] = 1 if d['google_check_busy'] in (1, True, '1', 'true', 'on') else 0
+    if 'google_calendar_id' in d:
+        v['google_calendar_id'] = str(d['google_calendar_id'] or '')[:300]
+    if 'google_connection_id' in d:
+        gid = d['google_connection_id']
+        if gid in (None, '', 0, '0'):
+            v['google_connection_id'] = None
+        else:
+            c = db()
+            ok = c.execute('SELECT 1 FROM google_connections WHERE id=? AND account_id=?', (gid, g.account['id'])).fetchone()
+            c.close()
+            if not ok:
+                raise ValueError('Google account not found — connect it in Settings → Integrations')
+            v['google_connection_id'] = int(gid)
     if 'slug' in d:
         slug = re.sub(r'[^a-z0-9-]+', '-', str(d['slug']).lower()).strip('-')[:60]
         if not slug:
@@ -4418,6 +4529,7 @@ def update_calendar(cal_id):
     if v:
         c.execute(f"UPDATE calendars SET {','.join(k + '=?' for k in v)} WHERE id=?", list(v.values()) + [cal_id])
         c.commit()
+        google_cache_clear()
     row = calendar_dict(c.execute('SELECT * FROM calendars WHERE id=?', (cal_id,)).fetchone())
     c.close()
     return jsonify({'calendar': row})
@@ -4503,6 +4615,7 @@ def after_booking(account, cal, contact_id, appt_id):
             local = parse_iso(a['start_at']).astimezone(cal_tz(cal, account))
             send_email(owner['email'], f"New booking: {ct['name'] or ct['phone'] or ct['email']} — {local.strftime('%a %b %d %I:%M %p')}",
                        f"{cal['name']}\n{local.strftime('%A, %B %d %Y at %I:%M %p %Z')}\n\nName: {ct['name']}\nPhone: {ct['phone']}\nEmail: {ct['email']}\nNotes: {a['notes']}\n\n{BASE_URL}/dashboard#/contacts/{contact_id}")
+    google_sync_appointment(appt_id)
     trigger_workflows('appointment_booked', contact_id, account['id'], {'calendar_id': cal['id']})
 
 
@@ -4535,6 +4648,7 @@ def create_appointment():
     if d.get('send_confirmation', True):
         threading.Thread(target=after_booking, args=(g.account, cal, int(d['contact_id']), appt_id), daemon=True).start()
     else:
+        google_sync_async(appt_id)
         trigger_workflows('appointment_booked', int(d['contact_id']), aid, {'calendar_id': cal['id']})
     return jsonify({'id': appt_id}), 201
 
@@ -4581,6 +4695,8 @@ def update_appointment(appt_id):
     c.execute(f"UPDATE appointments SET {','.join(sets)} WHERE id=?", vals + [appt_id])
     c.commit()
     c.close()
+    if status_changed or d.get('start_at') or 'notes' in d or 'title' in d:
+        google_sync_async(appt_id)
     if status_changed:
         trigger_workflows('appointment_status_changed', a['contact_id'], aid, {'calendar_id': a['calendar_id'], 'status': status_changed})
     return jsonify({'ok': True})
@@ -4590,9 +4706,13 @@ def update_appointment(appt_id):
 @require_auth
 def delete_appointment(appt_id):
     c = db()
+    a = c.execute('SELECT a.google_event_id, cal.google_connection_id, cal.google_calendar_id FROM appointments a JOIN calendars cal ON cal.id=a.calendar_id WHERE a.id=? AND a.account_id=?',
+                  (appt_id, g.account['id'])).fetchone()
     n = c.execute('DELETE FROM appointments WHERE id=? AND account_id=?', (appt_id, g.account['id'])).rowcount
     c.commit()
     c.close()
+    if a and a['google_event_id'] and a['google_connection_id']:
+        google_sync_async(None, delete_event_id=a['google_event_id'], conn_id=a['google_connection_id'], gcal=a['google_calendar_id'])
     return jsonify({'ok': True}) if n else err('Not found', 404)
 
 
@@ -4746,6 +4866,7 @@ def manage_appointment(token):
         log_activity(c, a['contact_id'], a['account_id'], 'appointment', 'Appointment cancelled by contact')
         c.commit()
         status = 'cancelled'
+        google_sync_async(a['id'])
         trigger_workflows('appointment_status_changed', a['contact_id'], a['account_id'], {'calendar_id': a['calendar_id'], 'status': 'cancelled'})
     c.close()
     local = start.astimezone(cal_tz({'timezone': a['ctz']}, acct))
@@ -4917,6 +5038,355 @@ def merge_api():
         return err(str(e) or 'Bad request')
     c.close()
     return jsonify({'ok': True, 'merged': n})
+
+
+
+# =====================================================================
+# Google Calendar integration (OAuth 2.0, two-way: busy times block slots, bookings create events)
+# =====================================================================
+
+GOOGLE_AUTH_URL = 'https://accounts.google.com/o/oauth2/v2/auth'
+GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token'
+GOOGLE_REVOKE_URL = 'https://oauth2.googleapis.com/revoke'
+GOOGLE_USERINFO_URL = 'https://openidconnect.googleapis.com/v1/userinfo'
+GOOGLE_CAL_API = 'https://www.googleapis.com/calendar/v3'
+GOOGLE_SCOPES = 'openid email https://www.googleapis.com/auth/calendar.events https://www.googleapis.com/auth/calendar.readonly'
+
+
+class GoogleError(Exception):
+    pass
+
+
+def _g_http(method, url, **kw):
+    """Single HTTP entry point for Google calls (patched in tests)."""
+    kw.setdefault('timeout', 15)
+    return requests.request(method, url, **kw)
+
+
+def config_get(key, default=''):
+    c = db()
+    r = c.execute('SELECT value FROM app_config WHERE key=?', (key,)).fetchone()
+    c.close()
+    return r['value'] if r else default
+
+
+def config_set(c, key, value):
+    c.execute('INSERT INTO app_config(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', (key, value))
+
+
+def google_client():
+    cid = os.environ.get('GOOGLE_CLIENT_ID') or config_get('google_client_id')
+    sec = os.environ.get('GOOGLE_CLIENT_SECRET') or config_get('google_client_secret')
+    return (cid, sec) if cid and sec else (None, None)
+
+
+def google_redirect_uri():
+    return (BASE_URL or request.host_url.rstrip('/')) + '/oauth/google/callback'
+
+
+def is_agency_admin():
+    if not getattr(g, 'user', None) or not g.user['is_admin']:
+        return False
+    c = db()
+    home = c.execute('SELECT parent_account_id FROM accounts WHERE id=?', (g.home_id,)).fetchone()
+    c.close()
+    return bool(home) and not home['parent_account_id']
+
+
+def google_token(conn_id):
+    """Returns a valid access token for a connection, refreshing it when needed."""
+    c = db()
+    conn = c.execute('SELECT * FROM google_connections WHERE id=?', (conn_id,)).fetchone()
+    if not conn:
+        c.close()
+        raise GoogleError('Google connection not found')
+    exp = parse_iso(conn['token_expires_at'])
+    if conn['access_token'] and exp and exp > now_dt() + timedelta(seconds=90):
+        c.close()
+        return conn['access_token']
+    cid, sec = google_client()
+    if not cid:
+        c.close()
+        raise GoogleError('Google integration is not configured')
+    if not conn['refresh_token']:
+        c.close()
+        raise GoogleError('Reconnect Google Calendar (no refresh token)')
+    r = _g_http('POST', GOOGLE_TOKEN_URL, data={'client_id': cid, 'client_secret': sec, 'refresh_token': conn['refresh_token'], 'grant_type': 'refresh_token'})
+    d = r.json() if r.content else {}
+    if r.status_code != 200 or 'access_token' not in d:
+        msg = d.get('error_description') or d.get('error') or f'HTTP {r.status_code}'
+        if d.get('error') == 'invalid_grant':
+            c.execute("UPDATE google_connections SET status='error', error=? WHERE id=?", ('Access was revoked or expired — reconnect Google Calendar', conn_id))
+            c.commit()
+        c.close()
+        raise GoogleError(f'Google token refresh failed: {msg}')
+    exp = now_dt() + timedelta(seconds=int(d.get('expires_in', 3600)))
+    c.execute("UPDATE google_connections SET access_token=?, token_expires_at=?, status='active', error='' WHERE id=?", (d['access_token'], to_iso(exp), conn_id))
+    c.commit()
+    c.close()
+    return d['access_token']
+
+
+def google_api(conn_id, method, path, **kw):
+    tok = google_token(conn_id)
+    headers = kw.pop('headers', {})
+    headers['Authorization'] = f'Bearer {tok}'
+    r = _g_http(method, GOOGLE_CAL_API + path, headers=headers, **kw)
+    if r.status_code == 410 or (method == 'DELETE' and r.status_code == 404):
+        return {}
+    if r.status_code >= 400:
+        try:
+            msg = r.json().get('error', {}).get('message') or r.text[:200]
+        except Exception:
+            msg = r.text[:200]
+        raise GoogleError(f'Google Calendar error ({r.status_code}): {msg}')
+    return r.json() if r.content else {}
+
+
+_gbusy_cache = {}
+_gbusy_lock = threading.Lock()
+
+
+def google_busy(cal, start, end):
+    """Busy intervals from the linked Google Calendar. Fails open (returns []) so the booking page never breaks."""
+    try:
+        conn_id = cal['google_connection_id']
+        if not conn_id or not cal['google_check_busy']:
+            return []
+        gcal = cal['google_calendar_id'] or 'primary'
+    except (IndexError, KeyError):
+        return []
+    key = (conn_id, gcal, to_iso(start)[:13], to_iso(end)[:10])
+    with _gbusy_lock:
+        hit = _gbusy_cache.get(key)
+        if hit and hit[0] > time.time():
+            return hit[1]
+    try:
+        d = google_api(conn_id, 'POST', '/freeBusy', json={'timeMin': to_iso(start), 'timeMax': to_iso(end), 'items': [{'id': gcal}]})
+        cal_d = (d.get('calendars') or {}).get(gcal) or {}
+        if cal_d.get('errors'):
+            raise GoogleError(str(cal_d['errors'])[:200])
+        busy = [(parse_iso(b['start']), parse_iso(b['end'])) for b in cal_d.get('busy', []) if parse_iso(b.get('start')) and parse_iso(b.get('end'))]
+    except Exception as e:
+        print(f'[GOOGLE] freeBusy failed for calendar {cal["id"]}: {e}')
+        busy = []
+    with _gbusy_lock:
+        if len(_gbusy_cache) > 500:
+            _gbusy_cache.clear()
+        _gbusy_cache[key] = (time.time() + 60, busy)
+    return busy
+
+
+def google_cache_clear():
+    with _gbusy_lock:
+        _gbusy_cache.clear()
+
+
+def google_sync_appointment(appt_id, delete_event_id=None, conn_id=None, gcal=None):
+    """Create / update / delete the Google event for an appointment. Safe to call from a thread."""
+    try:
+        if delete_event_id:
+            if conn_id:
+                google_api(conn_id, 'DELETE', f"/calendars/{requests.utils.quote(gcal or 'primary', safe='')}/events/{delete_event_id}")
+            return
+        c = db()
+        a = c.execute('SELECT * FROM appointments WHERE id=?', (appt_id,)).fetchone()
+        cal = c.execute('SELECT * FROM calendars WHERE id=?', (a['calendar_id'],)).fetchone() if a else None
+        if not a or not cal or not cal['google_connection_id']:
+            c.close()
+            return
+        ct = c.execute('SELECT * FROM contacts WHERE id=?', (a['contact_id'],)).fetchone()
+        acct = c.execute('SELECT * FROM accounts WHERE id=?', (a['account_id'],)).fetchone()
+        c.close()
+        gcal_id = requests.utils.quote(cal['google_calendar_id'] or 'primary', safe='')
+        cid = cal['google_connection_id']
+        if a['status'] == 'cancelled':
+            if a['google_event_id']:
+                google_api(cid, 'DELETE', f"/calendars/{gcal_id}/events/{a['google_event_id']}")
+                c = db()
+                c.execute("UPDATE appointments SET google_event_id='', google_sync_error='' WHERE id=?", (appt_id,))
+                c.commit()
+                c.close()
+            return
+        tzname = getattr(cal_tz(cal, acct), 'key', 'UTC')
+        who = (ct['name'] or ct['phone'] or ct['email'] or 'Contact') if ct else 'Contact'
+        lines = [f'Booked via {acct["name"] if acct else "KoldEmail CRM"}', '']
+        if ct:
+            lines += [x for x in [f"Name: {ct['name']}" if ct['name'] else '', f"Phone: {ct['phone']}" if ct['phone'] else '', f"Email: {ct['email']}" if ct['email'] else ''] if x]
+        if a['notes']:
+            lines += ['', f"Notes: {a['notes']}"]
+        if BASE_URL:
+            lines += ['', f"{BASE_URL}/dashboard#/contacts/{a['contact_id']}"]
+        body = {'summary': f"{a['title'] or cal['name']} — {who}", 'description': '\n'.join(lines),
+                'start': {'dateTime': to_iso(parse_iso(a['start_at'])), 'timeZone': tzname},
+                'end': {'dateTime': to_iso(parse_iso(a['end_at'])), 'timeZone': tzname},
+                'extendedProperties': {'private': {'koldemail_appointment_id': str(appt_id)}}}
+        if a['google_event_id']:
+            ev = google_api(cid, 'PATCH', f"/calendars/{gcal_id}/events/{a['google_event_id']}", json=body)
+            if not ev:  # event was deleted in Google — recreate
+                ev = google_api(cid, 'POST', f'/calendars/{gcal_id}/events', json=body)
+        else:
+            ev = google_api(cid, 'POST', f'/calendars/{gcal_id}/events', json=body)
+        c = db()
+        c.execute("UPDATE appointments SET google_event_id=?, google_sync_error='' WHERE id=?", (ev.get('id', a['google_event_id']), appt_id))
+        c.commit()
+        c.close()
+        google_cache_clear()
+    except Exception as e:
+        print(f'[GOOGLE] sync failed for appointment {appt_id}: {e}')
+        if appt_id:
+            c = db()
+            c.execute('UPDATE appointments SET google_sync_error=? WHERE id=?', (str(e)[:300], appt_id))
+            c.commit()
+            c.close()
+
+
+def google_sync_async(appt_id, **kw):
+    threading.Thread(target=google_sync_appointment, args=(appt_id,), kwargs=kw, daemon=True).start()
+
+
+def google_conn_dict(r):
+    return {'id': r['id'], 'google_email': r['google_email'], 'status': r['status'], 'error': r['error'], 'created_at': r['created_at']}
+
+
+@app.get('/api/integrations')
+@require_auth
+def integrations():
+    cid, _ = google_client()
+    c = db()
+    conns = [google_conn_dict(r) for r in c.execute('SELECT * FROM google_connections WHERE account_id=? ORDER BY id', (g.account['id'],))]
+    c.close()
+    admin = is_agency_admin()
+    return jsonify({'google': {'configured': bool(cid), 'can_configure': admin, 'from_env': bool(os.environ.get('GOOGLE_CLIENT_ID')),
+                               'client_id': (cid or '') if admin else '', 'redirect_uri': google_redirect_uri(),
+                               'javascript_origin': BASE_URL or request.host_url.rstrip('/'), 'connections': conns,
+                               'can_connect': bool(getattr(g, 'user', None))}})
+
+
+@app.put('/api/integrations/google/config')
+@require_auth
+def google_config():
+    if not is_agency_admin():
+        return err('Only an admin of the main (agency) account can change this', 403)
+    d = req_json()
+    cid = str(d.get('client_id', '')).strip()
+    sec = str(d.get('client_secret', '')).strip()
+    if not cid.endswith('.apps.googleusercontent.com'):
+        return err('Client ID should end with .apps.googleusercontent.com')
+    c = db()
+    config_set(c, 'google_client_id', cid)
+    if sec:
+        config_set(c, 'google_client_secret', sec)
+    elif not config_get('google_client_secret'):
+        c.close()
+        return err('Paste the client secret too')
+    c.commit()
+    c.close()
+    return jsonify({'ok': True})
+
+
+@app.get('/api/integrations/google/connect')
+@require_auth
+def google_connect():
+    if not getattr(g, 'user', None):
+        return err('Sign in to connect Google Calendar', 403)
+    cid, _ = google_client()
+    if not cid:
+        return redirect('/dashboard?google_error=' + requests.utils.quote('Google Calendar is not set up yet') + '#/settings/integrations')
+    nonce = secrets.token_urlsafe(12)
+    session['google_oauth_nonce'] = nonce
+    state = f"{g.account['id']}.{g.user['id']}.{nonce}.{sign_token('gstate', g.account['id'], g.user['id'], nonce)}"
+    from urllib.parse import urlencode
+    q = urlencode({'client_id': cid, 'redirect_uri': google_redirect_uri(), 'response_type': 'code', 'scope': GOOGLE_SCOPES,
+                   'access_type': 'offline', 'prompt': 'consent', 'include_granted_scopes': 'true', 'state': state})
+    return redirect(f'{GOOGLE_AUTH_URL}?{q}')
+
+
+@app.get('/oauth/google/callback')
+def google_callback():
+    def back(msg=None, ok=False):
+        q = 'google=connected' if ok else 'google_error=' + requests.utils.quote(msg or 'Google sign-in failed')
+        return redirect(f'/dashboard?{q}#/settings/integrations')
+    if request.args.get('error'):
+        return back('Google access was not granted' if request.args['error'] == 'access_denied' else request.args['error'])
+    try:
+        aid, uid, nonce, sig = request.args.get('state', '').split('.', 3)
+        aid, uid = int(aid), int(uid)
+    except ValueError:
+        return back('Invalid sign-in state — try again')
+    if not hmac.compare_digest(sig, sign_token('gstate', aid, uid, nonce)) or session.get('google_oauth_nonce') != nonce or session.get('user_id') != uid:
+        return back('Sign-in session expired — try connecting again')
+    session.pop('google_oauth_nonce', None)
+    cid, sec = google_client()
+    if not cid:
+        return back('Google Calendar is not set up yet')
+    try:
+        r = _g_http('POST', GOOGLE_TOKEN_URL, data={'code': request.args.get('code', ''), 'client_id': cid, 'client_secret': sec,
+                                                     'redirect_uri': google_redirect_uri(), 'grant_type': 'authorization_code'})
+        tok = r.json() if r.content else {}
+        if r.status_code != 200 or 'access_token' not in tok:
+            return back(tok.get('error_description') or tok.get('error') or 'Token exchange failed')
+        scopes = tok.get('scope', '')
+        if 'calendar.events' not in scopes:
+            return back('Please tick the calendar permission boxes when connecting')
+        ui = _g_http('GET', GOOGLE_USERINFO_URL, headers={'Authorization': f"Bearer {tok['access_token']}"})
+        email = (ui.json() if ui.status_code == 200 else {}).get('email', '')
+    except requests.RequestException as e:
+        return back(f'Could not reach Google: {e}')
+    c = db()
+    user = c.execute('SELECT * FROM users WHERE id=? AND active=1', (uid,)).fetchone()
+    if not user or aid not in accessible_account_ids(c, user['account_id']):
+        c.close()
+        return back('Not allowed for this account')
+    exp = to_iso(now_dt() + timedelta(seconds=int(tok.get('expires_in', 3600))))
+    existing = c.execute('SELECT * FROM google_connections WHERE account_id=? AND google_email=?', (aid, email)).fetchone() if email else None
+    if existing:
+        c.execute("UPDATE google_connections SET access_token=?, refresh_token=?, token_expires_at=?, status='active', error='', user_id=? WHERE id=?",
+                  (tok['access_token'], tok.get('refresh_token') or existing['refresh_token'], exp, uid, existing['id']))
+    else:
+        c.execute('INSERT INTO google_connections(account_id, user_id, google_email, refresh_token, access_token, token_expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+                  (aid, uid, email, tok.get('refresh_token', ''), tok['access_token'], exp, now_iso()))
+    c.commit()
+    c.close()
+    return back(ok=True)
+
+
+@app.delete('/api/integrations/google/<int:conn_id>')
+@require_auth
+def google_disconnect(conn_id):
+    c = db()
+    conn = c.execute('SELECT * FROM google_connections WHERE id=? AND account_id=?', (conn_id, g.account['id'])).fetchone()
+    if not conn:
+        c.close()
+        return err('Not found', 404)
+    try:
+        if conn['refresh_token'] or conn['access_token']:
+            _g_http('POST', GOOGLE_REVOKE_URL, data={'token': conn['refresh_token'] or conn['access_token']}, timeout=8)
+    except Exception:
+        pass
+    c.execute('UPDATE calendars SET google_connection_id=NULL WHERE google_connection_id=?', (conn_id,))
+    c.execute('DELETE FROM google_connections WHERE id=?', (conn_id,))
+    c.commit()
+    c.close()
+    google_cache_clear()
+    return jsonify({'ok': True})
+
+
+@app.get('/api/integrations/google/<int:conn_id>/calendars')
+@require_auth
+def google_calendars(conn_id):
+    c = db()
+    ok = c.execute('SELECT 1 FROM google_connections WHERE id=? AND account_id=?', (conn_id, g.account['id'])).fetchone()
+    c.close()
+    if not ok:
+        return err('Not found', 404)
+    try:
+        d = google_api(conn_id, 'GET', '/users/me/calendarList', params={'minAccessRole': 'writer', 'maxResults': 250})
+    except (GoogleError, requests.RequestException) as e:
+        return err(str(e), 502)
+    cals = [{'id': x['id'], 'name': x.get('summaryOverride') or x.get('summary') or x['id'], 'primary': bool(x.get('primary'))} for x in d.get('items', [])]
+    cals.sort(key=lambda x: (not x['primary'], x['name'].lower()))
+    return jsonify({'calendars': cals})
 
 
 # --- Startup ---

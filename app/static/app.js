@@ -47,6 +47,33 @@ function money(v) { return '$' + Number(v || 0).toLocaleString(undefined, { maxi
 function displayName(c) { return (c.name || `${c.first_name || ''} ${c.last_name || ''}`.trim()) || fmtPhone(c.phone) || c.email || '(no name)'; }
 function tagHtml(t) { const col = /^#[0-9a-f]{6}$/i.test(t.color || '') ? t.color : '#8c72f5'; return `<span class="tag" style="background:${col}26;color:${col}">${esc(t.name)}</span>`; }
 function pill(status) { const s = String(status || '').split(':')[0]; return `<span class="pill st-${esc(s)}">${esc(status)}</span>`; }
+function ic(name, cls = '') { return `<svg class="i ${cls}"><use href="#i-${name}"/></svg>`; }
+function initials(s) { const p = String(s || '?').replace(/@.*/, '').split(/[\s._-]+/).filter(Boolean); return ((p[0] || '?')[0] + (p[1] ? p[1][0] : '')).toUpperCase(); }
+
+// ---------- theme ----------
+const THEME_MODES = [['graphite', 'Graphite', ['#0f1115', '#171a20', '#262a33']], ['midnight', 'Midnight', ['#0b1020', '#121a30', '#1f2a45']], ['light', 'Light', ['#f4f5f8', '#ffffff', '#e3e6ec']]];
+const ACCENTS = [['Blue', '#3b82f6'], ['Indigo', '#6366f1'], ['Violet', '#8b5cf6'], ['Pink', '#ec4899'], ['Rose', '#f43f5e'], ['Red', '#dc2626'], ['Orange', '#f97316'], ['Amber', '#f59e0b'], ['Lime', '#65a30d'], ['Emerald', '#10b981'], ['Teal', '#14b8a6'], ['Cyan', '#06b6d4'], ['Sky', '#0ea5e9'], ['Slate', '#64748b'], ['Stone', '#78716c'], ['Gold', '#ca8a04'], ['Forest', '#15803d'], ['Navy', '#1e40af']];
+function getTheme() { try { return Object.assign({ mode: 'graphite', accent: '#3b82f6' }, JSON.parse(localStorage.getItem('ok-theme') || '{}')); } catch (e) { return { mode: 'graphite', accent: '#3b82f6' }; } }
+function applyTheme(t) {
+  if (!/^#[0-9a-f]{6}$/i.test(t.accent || '')) t.accent = '#3b82f6';
+  if (!THEME_MODES.find((m) => m[0] === t.mode)) t.mode = 'graphite';
+  localStorage.setItem('ok-theme', JSON.stringify(t));
+  document.documentElement.dataset.theme = t.mode;
+  document.documentElement.style.setProperty('--accent', t.accent);
+  const n = parseInt(t.accent.slice(1), 16), lum = (0.299 * (n >> 16) + 0.587 * ((n >> 8) & 255) + 0.114 * (n & 255)) / 255;
+  document.documentElement.style.setProperty('--on-accent', lum > 0.68 ? '#111' : '#fff');
+}
+function themePickerHtml(t) {
+  return `<div class="section-title" style="margin-top:0">Theme</div><div class="theme-modes">${THEME_MODES.map(([k, l, c]) => `<button class="theme-mode ${t.mode === k ? 'on' : ''}" onclick="setThemeMode('${k}')"><div class="theme-swatch">${c.map((x) => `<span style="background:${x}"></span>`).join('')}<span style="background:${esc(t.accent)}"></span></div>${l}</button>`).join('')}</div>
+  <div class="section-title">Accent color</div><div class="swatches">${ACCENTS.map(([l, c]) => `<button class="swatch ${t.accent.toLowerCase() === c ? 'on' : ''}" title="${l}" style="background:${c}" onclick="setAccent('${c}')"></button>`).join('')}</div>
+  <div class="row" style="margin-top:12px"><label class="check" style="font-size:13px">Custom <input type="color" value="${esc(t.accent)}" oninput="setAccent(this.value,true)"></label><span class="grow"></span><button class="btn-sec btn-sm" onclick="applyTheme({mode:'graphite',accent:'#3b82f6'});refreshThemeUi()">Reset</button></div>`;
+}
+function refreshThemeUi() { const t = getTheme(); const p = $('.theme-pop'); if (p) p.innerHTML = themePickerHtml(t); const s = $('#appearance-body'); if (s) s.innerHTML = themePickerHtml(t); }
+function setThemeMode(m) { const t = getTheme(); t.mode = m; applyTheme(t); refreshThemeUi(); }
+function setAccent(c, live) { const t = getTheme(); t.accent = c; applyTheme(t); if (!live) refreshThemeUi(); }
+function openThemePicker(btn) { const el = openPopover(btn, `<div class="theme-pop">${themePickerHtml(getTheme())}</div>`); el.style.width = '300px'; }
+applyTheme(getTheme());
+
 function debounce(fn, ms = 300) { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; }
 function clearTimers() { S.timers.forEach(clearInterval); S.timers = []; }
 
@@ -66,7 +93,7 @@ function closeModal(el) {
   if (m) m.remove();
   closePopover();
 }
-function modalHead(title) { return `<div class="modal-head"><h3>${title}</h3><button class="icon-btn" onclick="closeModal(this)">✕</button></div>`; }
+function modalHead(title) { return `<div class="modal-head"><h3>${title}</h3><button class="icon-btn" onclick="closeModal(this)">${ic('x')}</button></div>`; }
 function closePopover() { $('#popover-root').innerHTML = ''; }
 document.addEventListener('mousedown', (e) => {
   if (!e.target.closest('.popover') && !e.target.closest('[data-pop]')) closePopover();
@@ -160,6 +187,7 @@ async function loadMeta() {
   S.me = me; S.fields = f.fields; S.cfDefs = f.custom_fields; S.operators = f.operators; S.cfTypes = f.cf_types;
   S.tags = t.tags; S.merge = m.groups; S.smartLists = sl.smart_lists;
   $('#user-email').textContent = me.user ? me.user.email : 'API key session';
+  $('#user-avatar').textContent = initials(me.user ? (me.user.name || me.user.email) : 'API');
 }
 async function refreshTags() { S.tags = (await api('/tags')).tags; }
 async function refreshFields() {
@@ -170,6 +198,7 @@ async function loadAccounts() {
   const d = await api('/accounts');
   S.accounts = d;
   $('#current-account-name').textContent = d.current.name;
+  $('#acct-avatar').textContent = initials(d.current.name);
   const all = [d.home, ...d.sub_accounts].filter(Boolean);
   let html = all.map((a) => `<a href="#" class="${a.id === d.current.id ? 'cur' : ''}" onclick="switchAccount(${a.id});return false">${a.id === d.current.id ? '✓ ' : ''}${esc(a.name)}${a.id === d.home?.id && d.sub_accounts.length ? ' <span class="muted small">(agency)</span>' : ''}</a>`).join('');
   if (d.home && !d.home.parent_account_id) html += `<a href="#" onclick="newSubAccount();return false" style="color:var(--accent)">+ New sub-account</a>`;
@@ -237,7 +266,7 @@ async function pageDashboard() {
     <div class="stat"><div class="stat-num">${money(st.won_30d)}</div><div class="stat-label">Won (30 days)</div></div>
     <div class="stat"><div class="stat-num">${st.appointments_upcoming}</div><div class="stat-label">Upcoming appointments</div></div>
   </div>
-  ${st.upcoming.length ? `<div class="card"><h3>Upcoming appointments</h3>${st.upcoming.map((a) => `<div class="timeline-item"><div class="tl-ico">📅</div><div class="grow"><b>${fmtDate(a.start_at)}</b> · <a href="#/contacts/${a.contact_id}">${esc(a.contact_name || fmtPhone(a.contact_phone))}</a><div class="muted small">${esc(a.calendar_name)}</div></div></div>`).join('')}</div>` : ''}
+  ${st.upcoming.length ? `<div class="card"><h3>Upcoming appointments</h3>${st.upcoming.map((a) => `<div class="timeline-item"><div class="tl-ico">${ic('calendar')}</div><div class="grow"><b>${fmtDate(a.start_at)}</b> · <a href="#/contacts/${a.contact_id}">${esc(a.contact_name || fmtPhone(a.contact_phone))}</a><div class="muted small">${esc(a.calendar_name)}</div></div></div>`).join('')}</div>` : ''}
   <div class="grid2">
     <div class="card"><h3>Recent activity</h3>${st.recent.length ? st.recent.map((a) => `<div class="timeline-item"><div class="tl-ico">${ico[a.type] || '•'}</div><div class="grow"><div><a href="#/contacts/${a.contact_id}">${esc(a.contact_name || fmtPhone(a.contact_phone) || 'Contact')}</a> <span class="muted small">${esc(a.type.replace('_', ' '))}</span></div><div class="small" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(a.detail)}</div><div class="muted small">${fmtDate(a.created_at)}</div></div></div>`).join('') : '<div class="empty">No activity yet</div>'}</div>
     <div class="card"><h3>Open tasks (${st.tasks_open})</h3>${st.tasks.length ? st.tasks.map((t) => `<div class="timeline-item"><input type="checkbox" onchange="completeTask(${t.id},this)"><div class="grow"><div>${esc(t.title)}</div><div class="muted small"><a href="#/contacts/${t.contact_id}">${esc(t.contact_name || fmtPhone(t.contact_phone) || 'Contact')}</a>${t.due_at ? ' · due ' + fmtDate(t.due_at) : ''}</div></div></div>`).join('') : '<div class="empty">No open tasks</div>'}</div>
@@ -285,16 +314,20 @@ function condText(c) {
   return `${f ? f.label : c.field} ${opLabel(c.operator, type).toLowerCase()}${NO_VALUE_OPS.includes(c.operator) ? '' : ' "' + v + '"'}`;
 }
 
+function contactsSubTabs(active) {
+  return `<div class="tabs"><a class="tab ${active === 'list' ? 'active' : ''}" href="#/contacts">${ic('users')}Contacts</a><a class="tab ${active === 'bulk' ? 'active' : ''}" href="#/contacts/bulk">${ic('layers')}Bulk Actions</a></div>`;
+}
 async function pageContacts(args) {
+  if (args[0] === 'bulk') return pageBulkActions();
   if (args[0] && /^\d+$/.test(args[0])) setTimeout(() => openContact(Number(args[0])), 0);
-  $('#topbar-right').innerHTML = `<button class="btn-sec" onclick="openImport()">⬆ Import CSV</button><button class="btn-sec" onclick="exportContacts()">⬇ Export</button><button onclick="openContactForm()">+ Add Contact</button>`;
-  $('#page').innerHTML = `<div class="card">
+  $('#topbar-right').innerHTML = `<button class="btn-sec" onclick="openImport()">${ic('upload')}Import</button><button class="btn-sec" onclick="exportContacts()">${ic('download')}Export</button><button onclick="openContactForm()">${ic('plus')}Add Contact</button>`;
+  $('#page').innerHTML = `${contactsSubTabs('list')}<div class="card">
     <div class="list-tabs" id="list-tabs"></div>
     <div class="toolbar">
-      <input type="search" id="c-q" placeholder="Search name, phone, email, company…" value="${esc(CS.q)}">
-      <button class="btn-sec" id="c-filter-btn" onclick="toggleFilters()">⚲ Filters</button>
-      <button class="btn-sec" onclick="openColumns()">☷ Columns</button>
-      <button class="btn-sec" onclick="openDuplicates()">⧉ Duplicates</button>
+      <div class="search-wrap">${ic('search')}<input type="search" id="c-q" placeholder="Search name, phone, email, company…" value="${esc(CS.q)}"></div>
+      <button class="btn-sec" id="c-filter-btn" onclick="toggleFilters()">${ic('filter')}<span>Filters</span></button>
+      <button class="btn-sec" onclick="openColumns()">${ic('columns')}Columns</button>
+      <button class="btn-sec" onclick="openDuplicates()">${ic('copy')}Duplicates</button>
       <span class="grow"></span>
       <span id="c-savebtn"></span>
     </div>
@@ -312,7 +345,7 @@ function renderListTabs() {
   const el = $('#list-tabs'); if (!el) return;
   el.innerHTML = `<span class="list-tab ${!CS.listId ? 'active' : ''}" onclick="selectList('')">All contacts</span>` +
     S.smartLists.map((l) => `<span class="list-tab ${CS.listId === l.id ? 'active' : ''}" onclick="selectList('${esc(l.id)}')">${esc(l.name)}<span class="cnt">${l.contact_count.toLocaleString()}</span></span>`).join('') +
-    (CS.listId ? `<button class="icon-btn" title="Rename" onclick="renameList()">✎</button><button class="icon-btn" title="Delete list" onclick="deleteList()">🗑</button>` : '');
+    (CS.listId ? `<button class="icon-btn" title="Rename" onclick="renameList()">${ic('edit')}</button><button class="icon-btn" title="Delete list" onclick="deleteList()">${ic('trash')}</button>` : '');
 }
 function selectList(id) {
   CS.listId = id; CS.page = 1; clearSelection();
@@ -350,7 +383,7 @@ function valueInput(cond, i, prefix = 'draft') {
 function renderFilterPanel() {
   const panel = $('#c-filter-panel'); if (!panel) return;
   const btn = $('#c-filter-btn');
-  if (btn) btn.textContent = `⚲ Filters${CS.conditions.length ? ' (' + CS.conditions.length + ')' : ''}`;
+  if (btn) btn.innerHTML = `${ic('filter')}<span>Filters${CS.conditions.length ? ' (' + CS.conditions.length + ')' : ''}</span>`;
   if (!CS.showFilters) { panel.innerHTML = ''; } else {
     panel.innerHTML = `<div class="filter-panel">
       <div class="row" style="margin-bottom:10px"><span class="muted small">Show contacts that match</span><select style="width:auto" onchange="CS.match=this.value">${['all', 'any'].map((m) => `<option value="${m}" ${CS.match === m ? 'selected' : ''}>${m === 'all' ? 'ALL' : 'ANY'}</option>`).join('')}</select><span class="muted small">of these filters:</span></div>
@@ -369,7 +402,7 @@ function renderFilterPanel() {
     const active = CS.conditions.length || CS.q;
     const cur = S.smartLists.find((l) => l.id === CS.listId);
     const dirty = cur && (JSON.stringify(cur.filters.conditions) !== JSON.stringify(CS.conditions) || cur.filters.match !== CS.match || (cur.filters.q || '') !== CS.q);
-    sb.innerHTML = (cur && dirty ? `<button class="btn-sm" onclick="updateList()">Save changes to "${esc(cur.name)}"</button> ` : '') + (active ? `<button class="btn-sec btn-sm" onclick="saveList()">★ Save as Smart List</button>` : '');
+    sb.innerHTML = (cur && dirty ? `<button class="btn-sm" onclick="updateList()">Save changes to "${esc(cur.name)}"</button> ` : '') + (active ? `<button class="btn-sec btn-sm" onclick="saveList()">${ic('star')}Save as Smart List</button>` : '');
   }
 }
 function draftSetField(i, key) { const type = fieldDef(key)?.type || 'text'; CS.draft[i] = { field: key, operator: opsFor(type)[0], value: '' }; renderFilterPanel(); }
@@ -430,14 +463,79 @@ function renderBulk() {
   const all = $('#c-all'); if (all) all.checked = CS.rows.length > 0 && CS.rows.every((r) => CS.selectAll || CS.selected.has(r.id));
   if (!n) { el.innerHTML = ''; return; }
   const pageAll = CS.rows.length && CS.rows.every((r) => CS.selected.has(r.id));
-  el.innerHTML = `<div class="bulkbar"><b>${n.toLocaleString()} selected</b>
-    ${!CS.selectAll && pageAll && CS.total > CS.rows.length ? `<button class="btn-link small" onclick="CS.selectAll=true;renderBulk()">Select all ${CS.total.toLocaleString()} matching</button>` : ''}
-    <button class="btn-link small" onclick="clearSelection();loadContacts()">Clear</button><span class="grow"></span>
-    <button class="btn-sec btn-sm" onclick="bulkTag('add_tag')">🏷 Add tag</button><button class="btn-sec btn-sm" onclick="bulkTag('remove_tag')">Remove tag</button>
-    <button class="btn-sec btn-sm" onclick="bulkSms()">➚ Send SMS</button><button class="btn-sec btn-sm" onclick="bulkWorkflow()">⚙ Add to workflow</button>
-    <button class="btn-sec btn-sm" onclick="bulkUpdateField()">✎ Edit field</button><button class="btn-sec btn-sm" onclick="bulkDnd(1)">DND on</button><button class="btn-sec btn-sm" onclick="bulkDnd(0)">DND off</button>
-    ${!CS.selectAll && n >= 2 && n <= 20 ? '<button class="btn-sec btn-sm" onclick="mergeSelected()">⧉ Merge</button>' : ''}
-    <button class="btn-sec btn-sm" onclick="exportContacts(true)">⬇ Export</button><button class="btn-danger btn-sm" onclick="bulkDelete()">Delete</button></div>`;
+  el.innerHTML = `<div class="bulkbar"><span class="count">${ic('check')}${n.toLocaleString()} selected</span>
+    ${!CS.selectAll && pageAll && CS.total > CS.rows.length ? `<button class="btn-link small" onclick="CS.selectAll=true;renderBulk()">Select all ${CS.total.toLocaleString()}</button>` : ''}
+    <button class="btn-link small" onclick="clearSelection();loadContacts()">Clear</button><span class="sep"></span>
+    <button class="btn-sm" onclick="bulkSms()">${ic('sms')}Send SMS</button>
+    <button class="btn-sec btn-sm" onclick="bulkEmail()">${ic('mail')}Send Email</button>
+    <button class="btn-sec btn-sm" onclick="bulkWorkflow()">${ic('workflow')}Add to Workflow</button>
+    <button class="btn-sec btn-sm" onclick="bulkTag('add_tag')">${ic('tag')}Add Tag</button>
+    <button class="btn-sec btn-sm" onclick="bulkPipeline()">${ic('kanban')}Add to Pipeline</button>
+    <button class="btn-sec btn-sm" data-pop onclick="bulkMore(this)">${ic('more')}More</button></div>`;
+}
+function bulkMore(btn) {
+  const n = selCount();
+  const item = (icon, label, fn, cls = '') => `<div class="menu-item ${cls}" onclick="closePopover();${fn}">${ic(icon)}${label}</div>`;
+  const el = openPopover(btn, `<div class="menu">
+    ${item('tag', 'Remove tag', "bulkTag('remove_tag')")}
+    ${item('workflow', 'Remove from workflow', 'bulkRemoveWorkflow()')}
+    ${item('edit', 'Edit a field', 'bulkUpdateField()')}
+    <div class="menu-sep"></div>
+    ${item('belloff', 'Turn DND on', 'bulkDnd(1)')}${item('check', 'Turn DND off', 'bulkDnd(0)')}
+    ${!CS.selectAll && n >= 2 && n <= 20 ? item('merge', 'Merge contacts', 'mergeSelected()') : ''}
+    ${item('download', 'Export selected', 'exportContacts(true)')}
+    <div class="menu-sep"></div>
+    ${item('trash', 'Delete contacts', 'bulkDelete()', 'danger')}</div>`);
+  el.style.width = '230px';
+}
+function bulkEmail() { openCampaignModal({ channel: 'email', audience: { type: 'selection', payload: selPayload(), count: selCount() } }); }
+async function bulkRemoveWorkflow() {
+  const d = await act(() => api('/workflows')); if (!d) return;
+  openModal(`${modalHead(`Remove ${selCount().toLocaleString()} contacts from a workflow`)}
+  ${d.workflows.length ? `<div class="fg"><label>Workflow</label><select id="brw-wf">${d.workflows.map((w) => `<option value="${esc(w.id)}">${esc(w.name)}</option>`).join('')}</select></div><div class="hint">Stops any remaining steps for these contacts. History is kept.</div>` : '<div class="empty">No workflows yet.</div>'}
+  <div class="modal-foot"><button class="btn-sec" onclick="closeModal(this)">Cancel</button>${d.workflows.length ? '<button id="brw-go">Remove</button>' : ''}</div>`);
+  if (d.workflows.length) $('#brw-go').onclick = async (e) => { if (await bulkRun({ action: 'remove_from_workflow', workflow_id: $('#brw-wf').value }, (r) => `Removed ${r.removed.toLocaleString()} active contacts from the workflow`)) closeModal(e.target); };
+}
+async function bulkPipeline() {
+  await refreshPipelines();
+  if (!S.pipelines.length) return toast('Create a pipeline first', 'err');
+  openModal(`${modalHead(`Add ${selCount().toLocaleString()} contacts to a pipeline`)}
+  <div class="grid2"><div class="fg"><label>Pipeline</label><select id="bp-pipe" onchange="bpStages()">${S.pipelines.map((p) => `<option value="${p.id}">${esc(p.name)}</option>`).join('')}</select></div>
+  <div class="fg"><label>Stage</label><select id="bp-stage"></select></div></div>
+  <div class="grid2"><div class="fg"><label>Deal value (optional)</label><input id="bp-value" type="number" step="any" placeholder="0"></div><div class="fg"><label>Status</label><select id="bp-status"><option value="">Open / keep current</option>${['open', 'won', 'lost', 'abandoned'].map((s) => `<option>${s}</option>`).join('')}</select></div></div>
+  <div class="hint">Creates an opportunity for each contact. Contacts already in this pipeline are moved to the chosen stage instead of duplicated.</div>
+  <div class="modal-foot"><button class="btn-sec" onclick="closeModal(this)">Cancel</button><button id="bp-go">Add to pipeline</button></div>`);
+  bpStages();
+  $('#bp-go').onclick = async (e) => { if (await bulkRun({ action: 'add_to_pipeline', pipeline_id: +$('#bp-pipe').value, stage_id: +$('#bp-stage').value, value: $('#bp-value').value, status: $('#bp-status').value }, (r) => `Added ${r.updated.toLocaleString()} contacts to the pipeline`)) { closeModal(e.target); refreshPipelines(); } };
+}
+function bpStages() { const p = S.pipelines.find((x) => String(x.id) === $('#bp-pipe').value); $('#bp-stage').innerHTML = (p ? p.stages : []).map((s) => `<option value="${s.id}">${esc(s.name)}</option>`).join(''); }
+
+// ---------- Contacts → Bulk Actions (history) ----------
+const BA = { kind: '' };
+async function pageBulkActions() {
+  $('#topbar-right').innerHTML = `<button class="btn-sec" onclick="openImport()">${ic('upload')}Import</button><button onclick="location.hash='#/contacts'">${ic('users')}Select contacts</button>`;
+  $('#page').innerHTML = `${contactsSubTabs('bulk')}<div class="card"><div class="card-head"><div class="list-tabs" style="margin:0">${[['', 'All'], ['import', 'Imports'], ['campaign', 'Campaigns'], ['bulk', 'Bulk edits']].map(([k, l]) => `<span class="list-tab ${BA.kind === k ? 'active' : ''}" onclick="BA.kind='${k}';pageBulkActions()">${l}</span>`).join('')}</div>
+    <button class="btn-sec btn-sm" onclick="loadBulkActions()">${ic('refresh')}Refresh</button></div><div id="ba-list"><div class="empty">Loading…</div></div></div>`;
+  await loadBulkActions();
+  S.timers.push(setInterval(() => { if (BA.running && location.hash.startsWith('#/contacts/bulk')) loadBulkActions(); }, 4000));
+}
+async function loadBulkActions() {
+  const d = await act(() => api('/bulk-actions?' + qs({ kind: BA.kind }))); if (!d || !$('#ba-list')) return;
+  BA.rows = d.actions;
+  BA.running = d.actions.some((a) => ['running', 'sending', 'processing', 'queued'].includes(a.status));
+  const icon = { import: 'upload', campaign: 'send', bulk: 'layers' };
+  $('#ba-list').innerHTML = d.actions.length ? `<div class="table-wrap" style="max-height:none;min-height:0"><table><thead><tr><th>Action</th><th>Status</th><th style="width:200px">Progress</th><th>Results</th><th>By</th><th>When</th><th></th></tr></thead><tbody>${d.actions.map((a, i) => {
+    const pct = a.total ? Math.round(100 * (a.processed || 0) / a.total) : 100;
+    const res = a.kind === 'import' ? esc(a.detail) : a.kind === 'campaign' ? `${a.succeeded.toLocaleString()} sent${a.failed ? ` · ${a.failed} failed` : ''}${a.skipped ? ` · ${a.skipped} skipped` : ''}` : `${a.succeeded.toLocaleString()} of ${a.total.toLocaleString()}${a.skipped ? ` · ${a.skipped} unchanged` : ''}`;
+    const open = a.kind === 'campaign' ? `<button class="btn-sec btn-sm" onclick="campStats('${esc(a.id)}')">Stats</button>` : a.kind === 'import' && a.errors && a.errors.length ? `<button class="btn-sec btn-sm" onclick="baErrors(${i})">Skipped rows</button>` : '';
+    return `<tr><td><div class="row" style="flex-wrap:nowrap;gap:10px"><span class="ba-ico ba-${a.kind}">${ic(icon[a.kind])}</span><div class="grow"><b>${esc(a.title)}</b>${a.kind === 'campaign' && a.detail ? `<div class="muted small trunc" style="max-width:340px">${esc(a.detail)}</div>` : ''}</div></div></td>
+      <td>${pill(a.status)}</td><td><div class="row" style="flex-wrap:nowrap;gap:8px"><div class="progress grow"><div style="width:${pct}%"></div></div><span class="small muted">${pct}%</span></div></td>
+      <td class="small">${res}</td><td class="small muted">${esc(a.user || '')}</td><td class="small">${fmtDate(a.created_at)}</td><td>${open}</td></tr>`; }).join('')}</tbody></table></div>`
+    : `<div class="empty">No bulk actions yet.<div class="small" style="margin-top:6px">Select contacts on the Contacts tab, then send an SMS/email, add them to a workflow, tag them, or add them to a pipeline. Imports and campaigns show up here too.</div></div>`;
+}
+function baErrors(i) {
+  const a = BA.rows[i];
+  openModal(`${modalHead('Skipped rows')}<div class="table-wrap" style="max-height:60vh"><table><thead><tr><th>Row</th><th>Reason</th></tr></thead><tbody>${a.errors.map((e) => `<tr><td>${esc(e.row ?? '')}</td><td>${esc(e.error || e.reason || JSON.stringify(e))}</td></tr>`).join('')}</tbody></table></div>`);
 }
 async function bulkRun(body, msg) {
   const r = await act(() => post('/contacts/bulk', { ...selPayload(), ...body }));
@@ -598,14 +696,14 @@ function contactDetailHtml(d) {
       <div id="cd-ch-sms">${c.phone ? composer('cd-sms', '', { rows: 3, contactId: c.id, placeholder: 'Type a message… variables like {{contact.first_name}} work here too' }) + `<div class="row" style="margin-top:8px;justify-content:flex-end"><button onclick="cdSendSms(this)">Send SMS</button></div>` : '<div class="muted">Add a phone number to text this contact.</div>'}</div>
       <div id="cd-ch-email" style="display:none">${c.email ? `<div class="fg"><input id="cd-esub" placeholder="Subject"></div>` + composer('cd-email', '', { rows: 5, contactId: c.id, sms: false, noTemplates: true, placeholder: 'Write your email… an unsubscribe link is added automatically' }) + `<div class="row" style="margin-top:8px;justify-content:flex-end"><button onclick="cdSendEmail(this)">Send email</button></div>` : '<div class="muted">Add an email address to email this contact.</div>'}</div>
     </div>
-    <div id="cd-tab-opps" class="cd-tab"><div class="row" style="margin-bottom:10px;justify-content:flex-end"><button class="btn-sm" onclick="openOppModal(null,{contact_id:${c.id},contact_name:${esc(JSON.stringify(displayName(c)))}})">+ Opportunity</button></div>
-      ${d.opportunities.map((o) => `<div class="timeline-item"><div class="tl-ico">$</div><div class="grow"><span class="link" onclick="openOppModal(${o.id})">${esc(o.name)}</span> ${pill(o.status)}<div class="muted small">${esc(o.pipeline_name)} → ${esc(o.stage_name)} · ${money(o.value)}</div></div></div>`).join('') || '<div class="empty">No opportunities</div>'}</div>
-    <div id="cd-tab-appts" class="cd-tab"><div class="row" style="margin-bottom:10px;justify-content:flex-end"><button class="btn-sm" onclick="openApptModal(null,{contact_id:${c.id},contact_name:${esc(JSON.stringify(displayName(c)))}})">+ Appointment</button></div>
-      ${d.appointments.map((a) => `<div class="timeline-item"><div class="tl-ico">📅</div><div class="grow"><b>${fmtDate(a.start_at)}</b> ${pill(a.status)}<div class="muted small">${esc(a.calendar_name)}${a.notes ? ' · ' + esc(a.notes) : ''}</div></div><button class="btn-sec btn-sm" onclick="openApptModal(${a.id})">Edit</button></div>`).join('') || '<div class="empty">No appointments</div>'}</div>
+    <div id="cd-tab-opps" class="cd-tab"><div class="row" style="margin-bottom:10px;justify-content:flex-end"><button class="btn-sm" onclick="openOppModal(null,{contact_id:${c.id},contact_name:${esc(JSON.stringify(displayName(c)))}})">${ic('plus')}Opportunity</button></div>
+      ${d.opportunities.map((o) => `<div class="timeline-item"><div class="tl-ico">${ic('dollar')}</div><div class="grow"><span class="link" onclick="openOppModal(${o.id})">${esc(o.name)}</span> ${pill(o.status)}<div class="muted small">${esc(o.pipeline_name)} → ${esc(o.stage_name)} · ${money(o.value)}</div></div></div>`).join('') || '<div class="empty">No opportunities</div>'}</div>
+    <div id="cd-tab-appts" class="cd-tab"><div class="row" style="margin-bottom:10px;justify-content:flex-end"><button class="btn-sm" onclick="openApptModal(null,{contact_id:${c.id},contact_name:${esc(JSON.stringify(displayName(c)))}})">${ic('plus')}Appointment</button></div>
+      ${d.appointments.map((a) => `<div class="timeline-item"><div class="tl-ico">${ic('calendar')}</div><div class="grow"><b>${fmtDate(a.start_at)}</b> ${pill(a.status)}<div class="muted small">${esc(a.calendar_name)}${a.notes ? ' · ' + esc(a.notes) : ''}</div></div><button class="btn-sec btn-sm" onclick="openApptModal(${a.id})">Edit</button></div>`).join('') || '<div class="empty">No appointments</div>'}</div>
     <div id="cd-tab-notes" class="cd-tab"><textarea id="cd-note" rows="3" placeholder="Write a note…"></textarea><div class="row" style="margin:8px 0 14px;justify-content:flex-end"><button class="btn-sm" onclick="cdAddNote()">Add note</button></div>
       ${d.notes.map((n) => `<div class="note">${esc(n.body)}<div class="row muted small" style="margin-top:6px">${fmtDate(n.created_at)}<span class="grow"></span><button class="btn-link small" onclick="cdDeleteNote(${n.id})">delete</button></div></div>`).join('') || '<div class="empty">No notes</div>'}</div>
     <div id="cd-tab-tasks" class="cd-tab"><div class="row" style="margin-bottom:12px"><input id="cd-task" class="grow" placeholder="New task…"><input id="cd-task-due" type="datetime-local" style="width:auto"><button class="btn-sm" onclick="cdAddTask()">Add</button></div>
-      ${d.tasks.map((t) => `<div class="timeline-item"><input type="checkbox" ${t.done ? 'checked' : ''} onchange="cdTaskDone(${t.id},this.checked)"><div class="grow" style="${t.done ? 'text-decoration:line-through;opacity:.6' : ''}">${esc(t.title)}<div class="muted small">${t.due_at ? 'Due ' + fmtDate(t.due_at) : 'No due date'}</div></div><button class="icon-btn" onclick="cdDeleteTask(${t.id})">🗑</button></div>`).join('') || '<div class="empty">No tasks</div>'}</div>
+      ${d.tasks.map((t) => `<div class="timeline-item"><input type="checkbox" ${t.done ? 'checked' : ''} onchange="cdTaskDone(${t.id},this.checked)"><div class="grow" style="${t.done ? 'text-decoration:line-through;opacity:.6' : ''}">${esc(t.title)}<div class="muted small">${t.due_at ? 'Due ' + fmtDate(t.due_at) : 'No due date'}</div></div><button class="icon-btn" onclick="cdDeleteTask(${t.id})">${ic('trash')}</button></div>`).join('') || '<div class="empty">No tasks</div>'}</div>
     <div id="cd-tab-activity" class="cd-tab">${d.activity.map((a) => `<div class="timeline-item"><div class="tl-ico">${{ note: '📝', task: '✓', dnd: '🚫', sms_out: '➚', sms_in: '✉', sms_failed: '⚠', tag: '🏷', created: '＋', form: '☰', email_out: '@' }[a.type] || '•'}</div><div class="grow"><div style="white-space:pre-wrap">${esc(a.detail)}</div><div class="muted small">${esc(a.type.replace('_', ' '))} · ${fmtDate(a.created_at)}</div></div></div>`).join('') || '<div class="empty">No activity</div>'}</div>
     <div id="cd-tab-workflows" class="cd-tab">${d.workflows.map((w) => `<div class="timeline-item"><div class="grow"><b>${esc(w.workflow_name)}</b><div class="muted small">Enrolled ${fmtDate(w.enrolled_at)} · step ${w.current_step + 1}${w.next_run_at && w.status === 'active' ? ' · next step ' + fmtDate(w.next_run_at) : ''}</div></div>${pill(w.status)}</div>`).join('') || '<div class="empty">Not in any workflows</div>'}</div>
   </div></div>`;
@@ -654,7 +752,7 @@ let IMP = null;
 function openImport() {
   IMP = null;
   const m = openModal(`${modalHead('Import contacts from CSV')}<div id="imp-body">
-  <div class="dropzone" id="imp-drop"><div style="font-size:30px">⬆</div><b>Drop a CSV file here or click to choose</b><div class="small" style="margin-top:6px">Excel / Google Sheets: File → Download / Save As → CSV. Each row needs a phone number or email. Max 50 MB.</div></div>
+  <div class="dropzone" id="imp-drop"><div style="margin-bottom:8px">${ic('upload','lg')}</div><b>Drop a CSV file here or click to choose</b><div class="small" style="margin-top:6px">Excel / Google Sheets: File → Download / Save As → CSV. Each row needs a phone number or email. Max 50 MB.</div></div>
   <input type="file" id="imp-file" accept=".csv,.txt,.tsv,text/csv" hidden>
   <div class="hint" style="margin-top:12px">Next you'll match your columns to contact fields (first name, phone, address, custom fields…). Existing contacts are matched by phone, then email.</div></div>`, 'wide');
   const drop = $('#imp-drop', m), file = $('#imp-file', m);
@@ -774,7 +872,7 @@ async function sendConv(btn) {
 // CAMPAIGNS
 // =====================================================================
 async function pageCampaigns() {
-  $('#topbar-right').innerHTML = `<button onclick="openCampaignModal()">+ New Campaign</button>`;
+  $('#topbar-right').innerHTML = `<button onclick="openCampaignModal()">${ic('plus')}New Campaign</button>`;
   $('#page').innerHTML = `<div class="card"><div class="table-wrap"><table><thead><tr><th>Campaign</th><th>Status</th><th>Recipients</th><th>Sent</th><th>Failed / skipped</th><th>Replies / opens</th><th>When</th><th></th></tr></thead><tbody id="camp-body"><tr><td class="empty" colspan="8">Loading…</td></tr></tbody></table></div></div>`;
   await loadCampaigns();
   S.timers.push(setInterval(() => { if ($('#camp-body') && !$('.modal-bg')) loadCampaigns(); }, 8000));
@@ -790,7 +888,7 @@ async function loadCampaigns() {
     if (['draft', 'paused'].includes(c.status)) acts.push(`<button class="btn-sec btn-sm" onclick="campSchedule('${esc(c.id)}')">Schedule</button>`);
     if (['sending', 'scheduled'].includes(c.status)) acts.push(`<button class="btn-sec btn-sm" onclick="campPause('${esc(c.id)}')">Pause</button>`);
     acts.push(`<button class="btn-sec btn-sm" onclick="campStats('${esc(c.id)}')">Stats</button>`);
-    if (c.status !== 'sending') acts.push(`<button class="icon-btn" title="Delete" onclick="campDelete('${esc(c.id)}')">🗑</button>`);
+    if (c.status !== 'sending') acts.push(`<button class="icon-btn" title="Delete" onclick="campDelete('${esc(c.id)}')">${ic('trash')}</button>`);
     const isEmail = c.channel === 'email';
     return `<tr><td><b>${isEmail ? '✉ ' : '💬 '}${esc(c.name)}</b><div class="muted small trunc" style="max-width:280px">${isEmail ? esc(c.subject) : esc(c.message)}</div>${drip}</td><td>${pill(c.status)}</td><td>${c.total.toLocaleString()}</td><td>${c.sent.toLocaleString()}${c.status === 'sending' ? ` <span class="muted small">(${c.pending.toLocaleString()} left)</span>` : ''}</td><td>${c.failed} / ${c.skipped}</td><td>${isEmail ? `${c.opened} opened <span class="muted small">(${c.open_rate}%)</span>` : `${c.replied} <span class="muted small">(${c.reply_rate}%)</span>`}</td><td class="small">${when}</td><td><div class="row" style="gap:4px;flex-wrap:nowrap">${acts.join('')}</div></td></tr>`;
   }).join('') || '<tr><td colspan="8" class="empty">No campaigns yet. Create one, or select contacts on the Contacts page and click "Send SMS".</td></tr>';
@@ -810,7 +908,8 @@ async function campStats(id) {
 }
 async function openCampaignModal(opts = {}) {
   const sel = opts.audience?.type === 'selection' ? opts.audience : null;
-  openModal(`${modalHead(sel ? `Send SMS to ${sel.count.toLocaleString()} selected contacts` : 'New SMS campaign')}
+  const chLabel = opts.channel === 'email' ? 'email' : 'SMS';
+  openModal(`${modalHead(sel ? `Send ${chLabel} to ${sel.count.toLocaleString()} selected contacts` : 'New campaign')}
   <div class="grid2"><div class="fg"><label>Campaign name</label><input id="cm-name" placeholder="November promo"></div><div class="fg"><label>Channel</label><select id="cm-ch" onchange="$('#cm-subj-wrap').style.display=this.value==='email'?'':'none';$('#cm-hint').textContent=this.value==='email'?'An unsubscribe link and your business address are added to every email automatically. Unsubscribed and DND contacts are skipped.':'Use variables like {{contact.first_name|there}} — the text after | is used when the field is empty. Include opt-out wording (e.g. Reply STOP to opt out) on cold outreach.'"><option value="sms">SMS</option><option value="email">Email</option></select></div></div>
   <div class="fg" id="cm-subj-wrap" style="display:none"><label>Email subject</label><div class="row"><input id="cm-subj" class="grow" placeholder="Quick question, {{contact.first_name|there}}"><button class="btn-sec btn-sm" data-pop onclick="openVarPicker(this,'cm-subj')">{ }</button></div></div>
   <div class="fg"><label>Message</label>${composer('cm-msg', '', { rows: 5 })}<div class="hint" id="cm-hint">Use variables like {{contact.first_name|there}} — the text after | is used when the field is empty. Include opt-out wording (e.g. Reply STOP to opt out) on cold outreach.</div></div>
@@ -821,6 +920,9 @@ async function openCampaignModal(opts = {}) {
   <div class="hint">Drip spreads sending out to protect your number's reputation. Leave both blank to send as fast as your provider allows. DND/opted-out contacts are always skipped.</div>
   <div class="fg" style="margin-top:12px"><label>When</label><div class="row"><label class="check"><input type="radio" name="cm-when" value="draft" checked> Save as draft</label><label class="check"><input type="radio" name="cm-when" value="now"> Send now</label><label class="check"><input type="radio" name="cm-when" value="later"> Schedule</label><input type="datetime-local" id="cm-at" style="width:auto"></div></div>
   <div class="modal-foot"><button class="btn-sec" onclick="closeModal(this)">Cancel</button><button id="cm-go">Create campaign</button></div>`, 'wide');
+  if (opts.channel === 'email') { const s = $('#cm-ch'); s.value = 'email'; s.dispatchEvent(new Event('change')); }
+  if (sel) { const nowR = $('input[name=cm-when][value=now]'); if (nowR) nowR.checked = true; }
+  if (sel) $('#cm-name').value = `${chLabel === 'email' ? 'Email' : 'SMS'} to ${sel.count.toLocaleString()} contacts — ${new Date().toLocaleDateString([], { month: 'short', day: 'numeric' })}`;
   $('#cm-go').onclick = async (e) => {
     const body = { name: $('#cm-name').value.trim(), message: $('#cm-msg').value.trim(), drip_size: +$('#cm-ds').value || 0, drip_interval: +$('#cm-di').value || 0, channel: $('#cm-ch').value, subject: $('#cm-subj').value.trim() };
     if (!body.name || !body.message) return toast('Enter a name and message', 'err');
@@ -837,8 +939,9 @@ async function openCampaignModal(opts = {}) {
     else if (when === 'later') await act(() => post(`/campaigns/${r.id}/schedule`, { scheduled_at: new Date($('#cm-at').value).toISOString() }), 'Campaign scheduled');
     else toast(`Draft saved with ${r.recipients.toLocaleString()} recipients`);
     closeModal(e.target);
-    if (sel) { clearSelection(); loadContacts(); }
-    location.hash = '#/campaigns'; if (location.hash === '#/campaigns') loadCampaigns();
+    const target = sel ? '#/contacts/bulk' : '#/campaigns';
+    if (sel) clearSelection();
+    if (location.hash === target) route(); else location.hash = target;
   };
 }
 function campAudChange() { const v = $('#cm-aud').value; $('#cm-aud-tag').style.display = v === 'tag' ? '' : 'none'; $('#cm-aud-sl').style.display = v === 'smart_list' ? '' : 'none'; }
@@ -854,13 +957,13 @@ function pipelineSelect(cur, on) { return `<select onchange="${on}"><option valu
 function stageSelect(pid, cur, on, anyLabel = 'Any stage') { const p = S.pipelines.find((x) => String(x.id) === String(pid)); return `<select onchange="${on}"><option value="">${anyLabel}</option>${(p ? p.stages : []).map((s) => `<option value="${s.id}" ${String(s.id) === String(cur) ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}</select>`; }
 let WF = null;
 async function pageWorkflows() {
-  $('#topbar-right').innerHTML = `<button onclick="openWorkflow()">+ New Workflow</button>`;
+  $('#topbar-right').innerHTML = `<button onclick="openWorkflow()">${ic('plus')}New Workflow</button>`;
   const [d, t] = await Promise.all([api('/workflows'), api('/workflow-templates')]);
   S.triggers = d.triggers; S.wfTemplates = t.templates;
   $('#page').innerHTML = `<div class="card"><div class="row" style="margin-bottom:12px"><span class="muted small">Start from a template:</span>${t.templates.map((x, i) => `<button class="btn-sec btn-sm" onclick="openWorkflow(null,${i})">${esc(x.name)}</button>`).join('')}</div>
   <div class="table-wrap"><table><thead><tr><th>Workflow</th><th>Trigger</th><th>Status</th><th>Active / total enrolled</th><th></th></tr></thead><tbody>
   ${d.workflows.map((w) => { const tc = JSON.parse(w.trigger_config || '{}'); const steps = JSON.parse(w.steps || '[]'); return `<tr><td><span class="link" onclick="openWorkflow('${esc(w.id)}')">${esc(w.name)}</span><div class="muted small">${steps.length} step${steps.length === 1 ? '' : 's'}</div></td><td>${esc(d.triggers[w.trigger_type] || w.trigger_type)}${tc.tag ? `: <b>${esc(tc.tag)}</b>` : ''}${tc.keyword ? `: contains "<b>${esc(tc.keyword)}</b>"` : ''}</td><td>${pill(w.status)}</td><td>${w.active_count} / ${w.enrollment_count}</td>
-  <td><div class="row" style="gap:4px;flex-wrap:nowrap"><button class="btn-sec btn-sm" onclick="openWorkflow('${esc(w.id)}')">Edit</button><button class="btn-sm ${w.status === 'published' ? 'btn-sec' : 'btn-ok'}" onclick="wfToggle('${esc(w.id)}','${w.status === 'published' ? 'draft' : 'published'}')">${w.status === 'published' ? 'Unpublish' : 'Publish'}</button><button class="btn-sec btn-sm" onclick="wfLogs('${esc(w.id)}')">History</button><button class="icon-btn" onclick="wfDelete('${esc(w.id)}')">🗑</button></div></td></tr>`; }).join('') || '<tr><td colspan="5" class="empty">No workflows yet</td></tr>'}
+  <td><div class="row" style="gap:4px;flex-wrap:nowrap"><button class="btn-sec btn-sm" onclick="openWorkflow('${esc(w.id)}')">Edit</button><button class="btn-sm ${w.status === 'published' ? 'btn-sec' : 'btn-ok'}" onclick="wfToggle('${esc(w.id)}','${w.status === 'published' ? 'draft' : 'published'}')">${w.status === 'published' ? 'Unpublish' : 'Publish'}</button><button class="btn-sec btn-sm" onclick="wfLogs('${esc(w.id)}')">History</button><button class="icon-btn" onclick="wfDelete('${esc(w.id)}')">${ic('trash')}</button></div></td></tr>`; }).join('') || '<tr><td colspan="5" class="empty">No workflows yet</td></tr>'}
   </tbody></table></div></div>`;
 }
 async function wfToggle(id, status) { if (await act(() => patch(`/workflows/${id}`, { status }), status === 'published' ? 'Published — it will now run on new triggers' : 'Unpublished — active contacts are paused')) pageWorkflows(); }
@@ -981,10 +1084,10 @@ async function wfStopEnr(wid, eid, btn) { if (await act(() => post(`/workflows/$
 // TEMPLATES
 // =====================================================================
 async function pageTemplates() {
-  $('#topbar-right').innerHTML = `<button onclick="openTemplate()">+ New Template</button>`;
+  $('#topbar-right').innerHTML = `<button onclick="openTemplate()">${ic('plus')}New Template</button>`;
   const d = await api('/templates');
   S.templates = d.templates;
-  $('#page').innerHTML = `<div class="card">${d.templates.length ? `<div class="table-wrap"><table><thead><tr><th>Name</th><th>Message</th><th></th></tr></thead><tbody>${d.templates.map((t) => `<tr><td><span class="link" onclick="openTemplate(${t.id})">${esc(t.name)}</span></td><td class="small" style="white-space:pre-wrap">${esc(t.body)}</td><td><div class="row" style="gap:4px;flex-wrap:nowrap"><button class="btn-sec btn-sm" onclick="openTemplate(${t.id})">Edit</button><button class="icon-btn" onclick="delTemplate(${t.id})">🗑</button></div></td></tr>`).join('')}</tbody></table></div>` : '<div class="empty">No templates yet. Templates can be inserted into any message box with the ❐ Templates button.</div>'}</div>`;
+  $('#page').innerHTML = `<div class="card">${d.templates.length ? `<div class="table-wrap"><table><thead><tr><th>Name</th><th>Message</th><th></th></tr></thead><tbody>${d.templates.map((t) => `<tr><td><span class="link" onclick="openTemplate(${t.id})">${esc(t.name)}</span></td><td class="small" style="white-space:pre-wrap">${esc(t.body)}</td><td><div class="row" style="gap:4px;flex-wrap:nowrap"><button class="btn-sec btn-sm" onclick="openTemplate(${t.id})">Edit</button><button class="icon-btn" onclick="delTemplate(${t.id})">${ic('trash')}</button></div></td></tr>`).join('')}</tbody></table></div>` : '<div class="empty">No templates yet. Templates can be inserted into any message box with the ❐ Templates button.</div>'}</div>`;
 }
 function openTemplate(id) {
   const t = id ? S.templates.find((x) => x.id === id) : { name: '', body: '' };
@@ -998,11 +1101,11 @@ async function delTemplate(id) { if (confirm('Delete this template?') && await a
 // FORMS
 // =====================================================================
 async function pageForms() {
-  $('#topbar-right').innerHTML = `<button onclick="openForm()">+ New Form</button>`;
+  $('#topbar-right').innerHTML = `<button onclick="openForm()">${ic('plus')}New Form</button>`;
   const d = await api('/forms');
   S.forms = d.forms;
   $('#page').innerHTML = `<div class="card"><p class="muted" style="margin-bottom:12px">Point any website form, Zapier, Facebook lead tool, etc. at a form's webhook URL. Known fields (first_name, last_name, name, phone, email, company, address, city, state, zip, custom field keys) are saved to the contact; anything else is saved as a note. Contacts are de-duplicated by phone/email.</p>
-  ${d.forms.map((f) => `<div class="card" style="background:var(--card2)"><div class="card-head"><h3>${esc(f.name)}</h3><div class="row"><span class="muted small">${f.submissions} submission${f.submissions === 1 ? '' : 's'}</span><button class="btn-sec btn-sm" onclick="openForm('${esc(f.form_key)}')">Edit</button><button class="btn-sec btn-sm" onclick="formEmbed('${esc(f.form_key)}')">Embed code</button><button class="icon-btn" onclick="delForm('${esc(f.form_key)}')">🗑</button></div></div>
+  ${d.forms.map((f) => `<div class="card" style="background:var(--card2)"><div class="card-head"><h3>${esc(f.name)}</h3><div class="row"><span class="muted small">${f.submissions} submission${f.submissions === 1 ? '' : 's'}</span><button class="btn-sec btn-sm" onclick="openForm('${esc(f.form_key)}')">Edit</button><button class="btn-sec btn-sm" onclick="formEmbed('${esc(f.form_key)}')">Embed code</button><button class="icon-btn" onclick="delForm('${esc(f.form_key)}')">${ic('trash')}</button></div></div>
   <div class="code-box">${esc(f.url)}</div>${f.auto_reply ? `<div class="small muted" style="margin-top:8px">Auto-reply SMS: ${esc(f.auto_reply)}</div>` : ''}</div>`).join('') || '<div class="empty">No forms yet</div>'}</div>`;
 }
 function openForm(key) {
@@ -1023,15 +1126,49 @@ function formEmbed(key) {
 // SETTINGS
 // =====================================================================
 const TZS = ['America/New_York', 'America/Chicago', 'America/Denver', 'America/Phoenix', 'America/Los_Angeles', 'America/Anchorage', 'Pacific/Honolulu', 'America/Puerto_Rico', 'America/Toronto', 'America/Vancouver', 'Europe/London', 'Europe/Berlin', 'Australia/Sydney', 'UTC'];
-const SET_TABS = [['business', 'Business Profile'], ['phone', 'Phone & SMS'], ['ai', 'AI Assistant'], ['fields', 'Custom Fields'], ['tags', 'Tags'], ['team', 'Team'], ['accounts', 'Sub-Accounts'], ['api', 'API & Webhooks']];
+const SET_TABS = [['business', 'Business Profile'], ['phone', 'Phone & SMS'], ['integrations', 'Integrations'], ['ai', 'AI Assistant'], ['fields', 'Custom Fields'], ['tags', 'Tags'], ['team', 'Team'], ['accounts', 'Sub-Accounts'], ['appearance', 'Appearance'], ['api', 'API & Webhooks']];
 async function pageSettings(args) {
   const tab = SET_TABS.find((t) => t[0] === args[0]) ? args[0] : 'business';
   const s = await api('/settings');
   S.settings = s;
   $('#page').innerHTML = `<div class="tabs">${SET_TABS.map(([k, l]) => `<a class="tab ${k === tab ? 'active' : ''}" href="#/settings/${k}" style="text-decoration:none">${l}</a>`).join('')}</div><div id="set-body"></div>`;
-  await ({ business: setBusiness, phone: setPhone, ai: setAI, fields: setFields, tags: setTags, team: setTeam, accounts: setAccounts, api: setApi })[tab](s);
+  await ({ business: setBusiness, phone: setPhone, integrations: setIntegrations, ai: setAI, fields: setFields, tags: setTags, team: setTeam, accounts: setAccounts, appearance: setAppearance, api: setApi })[tab](s);
 }
 async function saveSettings(body, msg = 'Saved') { const r = await act(() => patch('/settings', body), msg); if (r) { S.settings = await api('/settings'); loadAccounts(); } return r; }
+function setAppearance() {
+  $('#set-body').innerHTML = `<div class="card" style="max-width:560px"><h3>Appearance</h3><p class="muted small" style="margin-bottom:14px">Pick a theme and accent color. Saved on this device — you can also change it any time from the palette button at the bottom of the sidebar.</p><div id="appearance-body">${themePickerHtml(getTheme())}</div></div>`;
+}
+async function setIntegrations() {
+  const d = await api('/integrations'); const gg = d.google;
+  const conns = gg.connections.map((c) => `<div class="timeline-item"><div class="tl-ico">${ic('google')}</div><div class="grow"><b>${esc(c.google_email || 'Google account')}</b> ${c.status === 'active' ? pill('active') : pill('error')}${c.error ? `<div class="small" style="color:var(--danger)">${esc(c.error)}</div>` : ''}<div class="muted small">Connected ${fmtDate(c.created_at)}</div></div>
+    ${c.status !== 'active' ? `<a class="btn btn-sm" href="/api/integrations/google/connect">Reconnect</a>` : ''}<button class="btn-sec btn-sm" onclick="googleDisconnect(${c.id})">Disconnect</button></div>`).join('');
+  let setup = '';
+  if (!gg.configured) {
+    setup = gg.can_configure ? `<div class="card" style="background:var(--card2);margin-top:14px"><h3>One-time setup (admin)</h3>
+      <p class="muted small" style="margin-bottom:8px">Google needs an OAuth app for your install. Create it once in Google Cloud and every sub-account can connect its own calendar.</p>
+      <ol class="steps-list"><li>Go to <a href="https://console.cloud.google.com/apis/library/calendar-json.googleapis.com" target="_blank">Google Cloud → Google Calendar API</a> and click <b>Enable</b>.</li>
+      <li>Open <a href="https://console.cloud.google.com/auth/overview" target="_blank">Google Auth Platform</a>, set the app name, choose <b>External</b>, and on <b>Audience</b> click <b>Publish app</b>.</li>
+      <li>Under <b>Clients</b> create an <b>OAuth client ID</b> → type <b>Web application</b>, and add this <b>Authorized redirect URI</b>:</li></ol>
+      <div class="code-box" style="margin:8px 0">${esc(gg.redirect_uri)}</div>
+      <div class="grid2"><div class="fg"><label>Client ID</label><input id="gc-id" placeholder="1234-abc.apps.googleusercontent.com" value="${esc(gg.client_id)}"></div><div class="fg"><label>Client secret</label><input id="gc-sec" type="password" placeholder="GOCSPX-…"></div></div>
+      <button onclick="saveGoogleConfig(this)">Save Google credentials</button></div>`
+      : '<p class="muted small" style="margin-top:12px">Google Calendar hasn\'t been set up on this install yet. Ask your agency admin to add the Google credentials in Settings → Integrations.</p>';
+  }
+  $('#set-body').innerHTML = `<div class="card" style="max-width:820px"><div class="int-card"><div class="int-logo">${ic('google')}</div><div class="grow">
+    <div class="card-head" style="margin-bottom:4px"><h3>Google Calendar</h3>${gg.connections.length ? pill('active') : gg.configured ? '<span class="pill st-draft">Not connected</span>' : '<span class="pill st-paused">Setup needed</span>'}</div>
+    <p class="muted small">Two-way sync: busy times on your Google Calendar block those slots on your booking pages, and every booking, reschedule and cancellation is written to Google automatically.</p>
+    ${gg.configured ? `<div style="margin-top:12px">${conns || ''}<div class="row" style="margin-top:10px"><a class="btn ${gg.connections.length ? 'btn-sec' : ''}" href="/api/integrations/google/connect">${ic('google')}${gg.connections.length ? 'Connect another Google account' : 'Connect Google Calendar'}</a></div>
+      ${gg.connections.length ? `<p class="hint" style="margin-top:10px">Next: open <a href="#/calendars">Calendars</a> → Edit a calendar → <b>Google Calendar sync</b> and pick which Google calendar to use.</p>` : ''}
+      ${gg.can_configure && !gg.from_env ? `<details style="margin-top:12px"><summary class="small muted" style="cursor:pointer">Admin: Google OAuth credentials</summary><div class="grid2" style="margin-top:8px"><div class="fg"><label>Client ID</label><input id="gc-id" value="${esc(gg.client_id)}"></div><div class="fg"><label>Client secret</label><input id="gc-sec" type="password" placeholder="(saved — leave blank to keep)"></div></div><div class="hint">Redirect URI: <span class="mono">${esc(gg.redirect_uri)}</span></div><button class="btn-sec btn-sm" style="margin-top:8px" onclick="saveGoogleConfig(this)">Update</button></details>` : ''}</div>` : setup}
+  </div></div></div>`;
+}
+async function saveGoogleConfig(btn) {
+  btn.disabled = true;
+  const r = await act(() => api('/integrations/google/config', { method: 'PUT', body: { client_id: $('#gc-id').value.trim(), client_secret: $('#gc-sec').value.trim() } }), 'Google credentials saved');
+  btn.disabled = false;
+  if (r) setIntegrations();
+}
+async function googleDisconnect(id) { if (confirm('Disconnect this Google account? Calendars using it will stop syncing.') && await act(() => del(`/integrations/google/${id}`), 'Disconnected')) setIntegrations(); }
 function setBusiness(s) {
   $('#set-body').innerHTML = `<div class="card" style="max-width:760px"><h3>Business profile</h3><p class="muted small" style="margin-bottom:12px">Used in variables like {{location.name}} and as the reply-to address for emails.</p>
   <div class="grid2"><div class="fg"><label>Business name</label><input id="sb-name" value="${esc(s.name)}"></div><div class="fg"><label>Business email</label><input id="sb-email" type="email" value="${esc(s.business_email)}"></div></div>
@@ -1066,7 +1203,7 @@ function setAI(s) {
 async function setFields() {
   await refreshFields();
   $('#set-body').innerHTML = `<div class="card"><div class="card-head"><h3>Custom fields</h3><button onclick="cfModal()">+ Add field</button></div><p class="muted small" style="margin-bottom:12px">Custom fields show on every contact, can be filtered on, imported from CSV, and used in messages as variables.</p>
-  <div class="table-wrap"><table><thead><tr><th>Label</th><th>Type</th><th>Variable</th><th>Options</th><th></th></tr></thead><tbody>${S.cfDefs.map((d) => `<tr><td><b>${esc(d.label)}</b></td><td>${esc(d.field_type)}</td><td class="mono small">{{contact.${esc(d.field_key)}}}</td><td class="small">${esc((d.options || []).join(', '))}</td><td><div class="row" style="gap:4px;flex-wrap:nowrap"><button class="btn-sec btn-sm" onclick="cfModal(${d.id})">Edit</button><button class="icon-btn" onclick="cfDelete(${d.id})">🗑</button></div></td></tr>`).join('') || '<tr><td colspan="5" class="empty">No custom fields yet</td></tr>'}</tbody></table></div></div>
+  <div class="table-wrap"><table><thead><tr><th>Label</th><th>Type</th><th>Variable</th><th>Options</th><th></th></tr></thead><tbody>${S.cfDefs.map((d) => `<tr><td><b>${esc(d.label)}</b></td><td>${esc(d.field_type)}</td><td class="mono small">{{contact.${esc(d.field_key)}}}</td><td class="small">${esc((d.options || []).join(', '))}</td><td><div class="row" style="gap:4px;flex-wrap:nowrap"><button class="btn-sec btn-sm" onclick="cfModal(${d.id})">Edit</button><button class="icon-btn" onclick="cfDelete(${d.id})">${ic('trash')}</button></div></td></tr>`).join('') || '<tr><td colspan="5" class="empty">No custom fields yet</td></tr>'}</tbody></table></div></div>
   <div class="card"><h3>Standard fields</h3><p class="muted small">${S.fields.filter((f) => f.group === 'Contact' && f.key !== 'tags' && f.key !== 'dnd').map((f) => `<span class="mono">{{contact.${esc(f.key === 'name' ? 'full_name' : f.key)}}}</span>`).join(' · ')}</p></div>`;
 }
 function cfModal(id) {
@@ -1086,7 +1223,7 @@ async function setTags() {
   await refreshTags();
   $('#set-body').innerHTML = `<div class="card" style="max-width:760px"><div class="card-head"><h3>Tags</h3></div>
   <div class="row" style="margin-bottom:12px"><input id="tg-new" placeholder="New tag name" class="grow"><input type="color" id="tg-color" value="#8c72f5"><button onclick="tagCreate()">Add tag</button></div>
-  <div class="table-wrap"><table><thead><tr><th>Tag</th><th>Contacts</th><th>Color</th><th></th></tr></thead><tbody>${S.tags.map((t) => `<tr><td>${tagHtml(t)}</td><td>${t.contact_count.toLocaleString()}</td><td><input type="color" value="${esc(t.color)}" onchange="tagColor(${t.id},this.value)"></td><td><div class="row" style="gap:4px;flex-wrap:nowrap"><button class="btn-sec btn-sm" onclick="tagRename(${t.id})">Rename</button><button class="icon-btn" onclick="tagDelete(${t.id})">🗑</button></div></td></tr>`).join('') || '<tr><td colspan="4" class="empty">No tags</td></tr>'}</tbody></table></div></div>`;
+  <div class="table-wrap"><table><thead><tr><th>Tag</th><th>Contacts</th><th>Color</th><th></th></tr></thead><tbody>${S.tags.map((t) => `<tr><td>${tagHtml(t)}</td><td>${t.contact_count.toLocaleString()}</td><td><input type="color" value="${esc(t.color)}" onchange="tagColor(${t.id},this.value)"></td><td><div class="row" style="gap:4px;flex-wrap:nowrap"><button class="btn-sec btn-sm" onclick="tagRename(${t.id})">Rename</button><button class="icon-btn" onclick="tagDelete(${t.id})">${ic('trash')}</button></div></td></tr>`).join('') || '<tr><td colspan="4" class="empty">No tags</td></tr>'}</tbody></table></div></div>`;
 }
 async function tagCreate() { const name = $('#tg-new').value.trim(); if (!name) return; if (await act(() => post('/tags', { name, color: $('#tg-color').value }), 'Tag created')) setTags(); }
 async function tagColor(id, color) { await act(() => patch(`/tags/${id}`, { color })); await refreshTags(); }
@@ -1149,7 +1286,7 @@ async function refreshPipelines() { S.pipelines = (await api('/pipelines')).pipe
 async function pageOpportunities() {
   await refreshPipelines();
   if (!S.pipelines.find((p) => p.id === OP.pipelineId)) OP.pipelineId = S.pipelines[0]?.id;
-  $('#topbar-right').innerHTML = `<button class="btn-sec" onclick="openPipelineEditor()">⚙ Pipelines</button><button onclick="openOppModal()">+ Opportunity</button>`;
+  $('#topbar-right').innerHTML = `<button class="btn-sec" onclick="openPipelineEditor()">${ic('settings')}Pipelines</button><button onclick="openOppModal()">${ic('plus')}Opportunity</button>`;
   $('#page').innerHTML = `<div class="toolbar">
     <select id="op-pipe" style="width:auto" onchange="OP.pipelineId=+this.value;loadOpps()">${S.pipelines.map((p) => `<option value="${p.id}" ${p.id === OP.pipelineId ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select>
     <select style="width:auto" onchange="OP.status=this.value;loadOpps()">${['open', 'won', 'lost', 'abandoned', 'all'].map((s) => `<option value="${s}" ${OP.status === s ? 'selected' : ''}>${s === 'all' ? 'All statuses' : s[0].toUpperCase() + s.slice(1)}</option>`).join('')}</select>
@@ -1227,7 +1364,7 @@ function opStages(pid) { const p = S.pipelines.find((x) => String(x.id) === Stri
 function afterOppChange() { refreshPipelines(); if (location.hash.startsWith('#/opportunities')) loadOpps(); if ($('#cd-modal') && CD) { CD._tab = 'opps'; cdReload(); } }
 function openPipelineEditor() {
   const render = () => `${modalHead('Pipelines')}<p class="muted small" style="margin-bottom:12px">Rename stages, drag order with ↑↓, add or remove stages. Deals in a removed stage move to the first stage.</p>
-  ${S.pipelines.map((p, pi) => `<div class="card" style="background:var(--card2)"><div class="row" style="margin-bottom:10px"><input value="${esc(p.name)}" class="grow" oninput="S.pipelines[${pi}].name=this.value"><button class="btn-sm" onclick="savePipeline(${pi})">Save</button><button class="icon-btn" title="Delete pipeline" onclick="deletePipeline(${pi})">🗑</button></div>
+  ${S.pipelines.map((p, pi) => `<div class="card" style="background:var(--card2)"><div class="row" style="margin-bottom:10px"><input value="${esc(p.name)}" class="grow" oninput="S.pipelines[${pi}].name=this.value"><button class="btn-sm" onclick="savePipeline(${pi})">Save</button><button class="icon-btn" title="Delete pipeline" onclick="deletePipeline(${pi})">${ic('trash')}</button></div>
     ${p.stages.map((s, si) => `<div class="row" style="margin-bottom:6px"><span class="muted small" style="width:18px">${si + 1}</span><input value="${esc(s.name)}" class="grow" oninput="S.pipelines[${pi}].stages[${si}].name=this.value"><span class="muted small" style="width:70px">${s.open_count || 0} deals</span><button class="icon-btn" onclick="stageMove(${pi},${si},-1)">↑</button><button class="icon-btn" onclick="stageMove(${pi},${si},1)">↓</button><button class="icon-btn" onclick="stageDel(${pi},${si})">✕</button></div>`).join('')}
     <button class="btn-sec btn-sm" onclick="S.pipelines[${pi}].stages.push({name:'New stage'});rerenderPipes()">+ Add stage</button></div>`).join('')}
   <div class="row"><input id="np-name" placeholder="New pipeline name (e.g. Roofing Jobs)" class="grow"><button onclick="newPipeline()">+ Create pipeline</button></div>`;
@@ -1251,9 +1388,9 @@ const CAL = { view: 'upcoming', calId: '' };
 async function refreshCalendars() { S.calendars = (await api('/calendars')).calendars; }
 async function pageCalendars() {
   await refreshCalendars();
-  $('#topbar-right').innerHTML = `<button class="btn-sec" onclick="openCalendarEditor()">+ New Calendar</button><button onclick="openApptModal()">+ Appointment</button>`;
+  $('#topbar-right').innerHTML = `<button class="btn-sec" onclick="openCalendarEditor()">${ic('plus')}New Calendar</button><button onclick="openApptModal()">${ic('plus')}Appointment</button>`;
   $('#page').innerHTML = `<div class="card"><div class="card-head"><h3>Booking calendars</h3></div>
-    ${S.calendars.length ? `<div class="table-wrap" style="max-height:none;min-height:0"><table><thead><tr><th>Calendar</th><th>Length</th><th>Public booking link</th><th>Status</th><th></th></tr></thead><tbody>${S.calendars.map((c) => `<tr><td><b>${esc(c.name)}</b></td><td>${c.duration} min</td><td><a href="${esc(c.booking_url)}" target="_blank">${esc(c.booking_url)}</a> <button class="btn-sec btn-sm" onclick="navigator.clipboard.writeText(${esc(JSON.stringify(c.booking_url))}).then(()=>toast('Link copied'))">Copy</button></td><td>${c.active ? pill('active') : pill('paused')}</td><td><div class="row" style="gap:4px;flex-wrap:nowrap"><button class="btn-sec btn-sm" onclick="openCalendarEditor(${c.id})">Edit</button><button class="icon-btn" onclick="deleteCalendar(${c.id})">🗑</button></div></td></tr>`).join('')}</tbody></table></div>
+    ${S.calendars.length ? `<div class="table-wrap" style="max-height:none;min-height:0"><table><thead><tr><th>Calendar</th><th>Length</th><th>Public booking link</th><th>Status</th><th></th></tr></thead><tbody>${S.calendars.map((c) => `<tr><td><b>${esc(c.name)}</b></td><td>${c.duration} min</td><td><a href="${esc(c.booking_url)}" target="_blank">${esc(c.booking_url)}</a> <button class="btn-sec btn-sm" onclick="navigator.clipboard.writeText(${esc(JSON.stringify(c.booking_url))}).then(()=>toast('Link copied'))">Copy</button></td><td>${c.active ? pill('active') : pill('paused')}${c.google_connection_id ? ` <span class="pill st-completed" title="Synced with Google Calendar">Google</span>` : ''}</td><td><div class="row" style="gap:4px;flex-wrap:nowrap"><button class="btn-sec btn-sm" onclick="openCalendarEditor(${c.id})">Edit</button><button class="icon-btn" onclick="deleteCalendar(${c.id})">${ic('trash')}</button></div></td></tr>`).join('')}</tbody></table></div>
     <div class="hint" style="margin-top:8px">Put the booking link in texts with the variable <span class="mono">{{calendar.your_slug}}</span> (Variables → Business), on your website, or in your email signature.</div>` : '<div class="empty">Create a calendar to get a public booking page like Calendly / HighLevel.</div>'}</div>
   <div class="card"><div class="card-head"><h3>Appointments</h3><div class="row"><select style="width:auto" onchange="CAL.calId=this.value;loadAppts()"><option value="">All calendars</option>${S.calendars.map((c) => `<option value="${c.id}" ${String(c.id) === String(CAL.calId) ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}</select>
     <select style="width:auto" onchange="CAL.view=this.value;loadAppts()">${[['upcoming', 'Upcoming'], ['past', 'Past'], ['cancelled', 'Cancelled']].map(([k, l]) => `<option value="${k}" ${CAL.view === k ? 'selected' : ''}>${l}</option>`).join('')}</select></div></div><div id="appt-list"></div></div>`;
@@ -1270,7 +1407,7 @@ async function loadAppts() {
   if (CAL.view === 'upcoming') rows = rows.filter((a) => a.status !== 'cancelled');
   const groups = {};
   rows.forEach((a) => { const k = new Date(a.start_at).toLocaleDateString([], { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' }); (groups[k] = groups[k] || []).push(a); });
-  $('#appt-list').innerHTML = Object.entries(groups).map(([day, items]) => `<div class="section-title">${esc(day)}</div>${items.map((a) => `<div class="timeline-item"><div class="tl-ico">📅</div><div class="grow"><b>${new Date(a.start_at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })} – ${new Date(a.end_at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}</b> · <span class="link" onclick="openContact(${a.contact_id})">${esc(a.contact_name || fmtPhone(a.contact_phone) || a.contact_email)}</span> ${pill(a.status)}<div class="muted small">${esc(a.calendar_name)}${a.contact_phone ? ' · ' + esc(fmtPhone(a.contact_phone)) : ''}${a.notes ? ' · ' + esc(a.notes) : ''}</div></div>
+  $('#appt-list').innerHTML = Object.entries(groups).map(([day, items]) => `<div class="section-title">${esc(day)}</div>${items.map((a) => `<div class="timeline-item"><div class="tl-ico">${ic('calendar')}</div><div class="grow"><b>${new Date(a.start_at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })} – ${new Date(a.end_at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}</b> · <span class="link" onclick="openContact(${a.contact_id})">${esc(a.contact_name || fmtPhone(a.contact_phone) || a.contact_email)}</span> ${pill(a.status)}<div class="muted small">${esc(a.calendar_name)}${a.contact_phone ? ' · ' + esc(fmtPhone(a.contact_phone)) : ''}${a.notes ? ' · ' + esc(a.notes) : ''}</div></div>
     <select style="width:auto" onchange="setApptStatus(${a.id},this.value)">${['confirmed', 'showed', 'noshow', 'cancelled'].map((s) => `<option value="${s}" ${a.status === s ? 'selected' : ''}>${{ confirmed: 'Confirmed', showed: 'Showed', noshow: 'No-show', cancelled: 'Cancelled' }[s]}</option>`).join('')}</select><button class="btn-sec btn-sm" onclick="openApptModal(${a.id})">Edit</button></div>`).join('')}`).join('') || '<div class="empty">No appointments</div>';
 }
 async function setApptStatus(id, status) { if (await act(() => patch(`/appointments/${id}`, { status }), 'Updated')) loadAppts(); }
@@ -1289,7 +1426,9 @@ function openCalendarEditor(id) {
   <div class="section-title">Confirmation text (sent right after booking; leave blank for none)</div>${composer('ce-sms', c.confirmation_sms || '', { rows: 3 })}
   <div class="row" style="margin-top:10px"><label class="check"><input type="checkbox" id="ce-notify" ${c.notify_owner ? 'checked' : ''}> Email me when someone books</label><label class="check"><input type="checkbox" id="ce-active" ${c.active ? 'checked' : ''}> Booking page active</label></div>
   <div class="hint">For reminders, use the "Appointment Reminders" workflow template.</div>
+  <div class="section-title">${ic('google', 'sm')} Google Calendar sync</div><div id="ce-google"><span class="muted small">Loading…</span></div>
   <div class="modal-foot"><button class="btn-sec" onclick="closeModal(this)">Cancel</button><button id="ce-go">Save calendar</button></div>`, 'wide');
+  ceGoogle(c);
   $('#ce-go').onclick = async (e) => {
     const availability = {};
     Object.keys(DAY_LABELS).forEach((d) => { availability[d] = $(`#ce-on-${d}`).checked ? [[$(`#ce-a-${d}`).value, $(`#ce-b-${d}`).value]] : []; });
@@ -1297,8 +1436,29 @@ function openCalendarEditor(id) {
       min_notice_minutes: Math.round((+$('#ce-notice').value || 0) * 60), days_ahead: +$('#ce-ahead').value, timezone: $('#ce-tz').value, availability, confirmation_sms: $('#ce-sms').value,
       notify_owner: $('#ce-notify').checked ? 1 : 0, active: $('#ce-active').checked ? 1 : 0 };
     if ($('#ce-slug').value.trim()) body.slug = $('#ce-slug').value.trim();
+    if ($('#ce-gconn')) { body.google_connection_id = $('#ce-gconn').value || null; body.google_calendar_id = $('#ce-gcal')?.value || ''; body.google_check_busy = $('#ce-gbusy')?.checked ? 1 : 0; }
     if (await act(() => (id ? patch(`/calendars/${id}`, body) : post('/calendars', body)), 'Calendar saved')) { closeModal(e.target); await refreshFields(); pageCalendars(); }
   };
+}
+async function ceGoogle(c) {
+  const box = $('#ce-google'); if (!box) return;
+  const d = await api('/integrations').catch(() => null); if (!d || !$('#ce-google')) return;
+  const gg = d.google;
+  if (!gg.configured || !gg.connections.length) { box.innerHTML = `<p class="muted small">Connect Google Calendar in <a href="#/settings/integrations" onclick="closeModal(this)">Settings → Integrations</a> to block busy times and add bookings to Google.</p>`; return; }
+  box.innerHTML = `<div class="grid2"><div class="fg"><label>Google account</label><select id="ce-gconn" onchange="ceGoogleCals()"><option value="">Don't sync</option>${gg.connections.map((x) => `<option value="${x.id}" ${x.id === c.google_connection_id ? 'selected' : ''}>${esc(x.google_email)}</option>`).join('')}</select></div>
+    <div class="fg"><label>Google calendar</label><select id="ce-gcal" data-cur="${esc(c.google_calendar_id || '')}"></select></div></div>
+    <label class="check"><input type="checkbox" id="ce-gbusy" ${c.google_check_busy !== 0 ? 'checked' : ''}> Block booking times that are busy on this Google calendar</label>
+    <div class="hint">New bookings, reschedules and cancellations are written to the chosen Google calendar.</div>`;
+  ceGoogleCals();
+}
+async function ceGoogleCals() {
+  const sel = $('#ce-gcal'), conn = $('#ce-gconn').value;
+  if (!conn) { sel.innerHTML = '<option value="">—</option>'; sel.disabled = true; return; }
+  sel.disabled = false; sel.innerHTML = '<option>Loading…</option>';
+  const d = await act(() => api(`/integrations/google/${conn}/calendars`));
+  if (!d) { sel.innerHTML = '<option value="primary">Primary calendar</option>'; return; }
+  const cur = sel.dataset.cur;
+  sel.innerHTML = d.calendars.map((x) => `<option value="${esc(x.id)}" ${x.id === cur || (!cur && x.primary) ? 'selected' : ''}>${esc(x.name)}${x.primary ? ' (primary)' : ''}</option>`).join('');
 }
 async function openApptModal(id, preset = {}) {
   await refreshCalendars();
@@ -1380,5 +1540,9 @@ async function mergeSelected() {
   try { await Promise.all([loadMeta(), loadAccounts()]); } catch (e) { if (e.message !== 'Signed out') $('#page').innerHTML = `<div class="card empty">Couldn't load: ${esc(e.message)}</div>`; return; }
   refreshUnread();
   setInterval(refreshUnread, 30000);
+  const qp = new URLSearchParams(location.search);
+  if (qp.get('google') === 'connected') toast('Google Calendar connected');
+  if (qp.get('google_error')) toast('Google Calendar: ' + qp.get('google_error'), 'err');
+  if (qp.has('google') || qp.has('google_error')) history.replaceState(null, '', '/dashboard' + location.hash);
   route();
 })();

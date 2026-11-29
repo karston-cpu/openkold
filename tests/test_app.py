@@ -523,10 +523,164 @@ def test_v2_features():
     print('V2 TESTS PASSED')
 
 
+def test_google_and_bulk():
+    import time as _t
+    from datetime import timedelta
+    from urllib.parse import urlparse, parse_qs
+    client = A.app.test_client()
+    login(client, 'owner@example.com')
+    client.post('/api/accounts/switch-back')
+
+    # ---------- bulk actions history + new bulk actions
+    ids = [client.post('/api/contacts', json={'first_name': f'Bulk{i}', 'phone': f'55544400{i:02d}'}).json['id'] for i in range(3)]
+    r = client.post('/api/contacts/bulk', json={'action': 'add_tag', 'tags': 'bulk-a', 'contact_ids': ids})
+    assert r.status_code == 200 and r.json['tagged'] == 3
+    pl = client.get('/api/pipelines').json['pipelines'][0]
+    r = client.post('/api/contacts/bulk', json={'action': 'add_to_pipeline', 'pipeline_id': pl['id'], 'stage_id': pl['stages'][1]['id'], 'value': '500', 'contact_ids': ids})
+    assert r.status_code == 200 and r.json['updated'] == 3, r.json
+    assert len([o for o in client.get(f"/api/opportunities?pipeline_id={pl['id']}").json['opportunities'] if o['contact_id'] in ids]) == 3
+    wf = client.post('/api/workflows', json={'name': 'bulk wf', 'trigger_type': 'manual', 'status': 'published',
+                                             'steps': [{'action': 'wait', 'config': {'minutes': 600}}, {'action': 'add_tag', 'config': {'tag': 'x'}}]}).json['id']
+    assert client.post('/api/contacts/bulk', json={'action': 'add_to_workflow', 'workflow_id': wf, 'contact_ids': ids}).json['enrolled'] == 3
+    drain_workflows()
+    assert client.post('/api/contacts/bulk', json={'action': 'remove_from_workflow', 'workflow_id': wf, 'contact_ids': ids[:2]}).json['removed'] == 2
+    client.post('/api/campaigns', json={'name': 'Bulk camp', 'message': 'hi', 'contact_ids': ids})
+    acts = client.get('/api/bulk-actions').json['actions']
+    titles = [a['title'] for a in acts]
+    assert 'Added tags: bulk-a' in titles and any(x.startswith('Added to pipeline') for x in titles) and any(x.startswith('Removed from workflow') for x in titles), titles
+    assert any(a['kind'] == 'campaign' and a['title'] == 'SMS campaign: Bulk camp' and a['total'] == 3 for a in acts)
+    assert any(a['kind'] == 'import' for a in acts)  # from the CSV import test
+    assert all(a['kind'] == 'bulk' for a in client.get('/api/bulk-actions?kind=bulk').json['actions'])
+
+    # ---------- google calendar
+    calls = []
+    state = {'events': {}, 'busy': [], 'n': 0}
+    class R:
+        def __init__(self, code, data):
+            self.status_code, self._d = code, data
+            self.content = b'x' if data is not None else b''
+            self.text = json.dumps(data)
+        def json(self):
+            return self._d
+    def fake(method, url, **kw):
+        calls.append((method, url, kw))
+        if url == A.GOOGLE_TOKEN_URL:
+            data = kw['data']
+            if data['grant_type'] == 'authorization_code':
+                assert data['code'] == 'good-code'
+                return R(200, {'access_token': 'at1', 'refresh_token': 'rt1', 'expires_in': 3600, 'scope': A.GOOGLE_SCOPES})
+            return R(200, {'access_token': 'at2', 'expires_in': 3600})
+        if url == A.GOOGLE_USERINFO_URL:
+            return R(200, {'email': 'karston@gmail.com'})
+        if url == A.GOOGLE_REVOKE_URL:
+            return R(200, {})
+        assert kw['headers']['Authorization'].startswith('Bearer at'), kw
+        path = url[len(A.GOOGLE_CAL_API):]
+        if path == '/users/me/calendarList':
+            return R(200, {'items': [{'id': 'team@group.calendar.google.com', 'summary': 'Team'}, {'id': 'karston@gmail.com', 'summary': 'Karston', 'primary': True}]})
+        if path == '/freeBusy':
+            gid = kw['json']['items'][0]['id']
+            return R(200, {'calendars': {gid: {'busy': state['busy']}}})
+        if path.endswith('/events') and method == 'POST':
+            state['n'] += 1
+            eid = f"ev{state['n']}"
+            state['events'][eid] = kw['json']
+            return R(200, {'id': eid})
+        if '/events/' in path:
+            eid = path.rsplit('/', 1)[1]
+            if method == 'PATCH':
+                state['events'][eid].update(kw['json'])
+                return R(200, {'id': eid})
+            if method == 'DELETE':
+                state['events'].pop(eid, None)
+                return R(204, None)
+        raise AssertionError((method, url))
+    orig = A._g_http
+    A._g_http = fake
+    try:
+        g = client.get('/api/integrations').json['google']
+        assert g['configured'] is False and g['can_configure'] is True and g['redirect_uri'].endswith('/oauth/google/callback')
+        assert client.put('/api/integrations/google/config', json={'client_id': 'bad', 'client_secret': 's'}).status_code == 400
+        assert client.put('/api/integrations/google/config', json={'client_id': '123-abc.apps.googleusercontent.com', 'client_secret': 'sec'}).status_code == 200
+        assert client.get('/api/integrations').json['google']['configured'] is True
+        r = client.get('/api/integrations/google/connect')
+        assert r.status_code == 302 and r.headers['Location'].startswith(A.GOOGLE_AUTH_URL)
+        q = parse_qs(urlparse(r.headers['Location']).query)
+        assert q['access_type'] == ['offline'] and 'calendar.events' in q['scope'][0] and q['client_id'] == ['123-abc.apps.googleusercontent.com']
+        st = q['state'][0]
+        bad = client.get('/oauth/google/callback?code=good-code&state=' + st[:-3] + 'xyz')
+        assert 'google_error' in bad.headers['Location']
+        r = client.get('/api/integrations/google/connect')  # fresh nonce (the bad attempt doesn't consume it, but keep realistic)
+        st = parse_qs(urlparse(r.headers['Location']).query)['state'][0]
+        ok = client.get('/oauth/google/callback?code=good-code&state=' + st)
+        assert 'google=connected' in ok.headers['Location'], ok.headers['Location']
+        conns = client.get('/api/integrations').json['google']['connections']
+        assert len(conns) == 1 and conns[0]['google_email'] == 'karston@gmail.com'
+        conn_id = conns[0]['id']
+        gc = client.get(f'/api/integrations/google/{conn_id}/calendars').json['calendars']
+        assert gc[0]['primary'] and gc[0]['id'] == 'karston@gmail.com'
+        # calendar linked to google
+        cal = client.post('/api/calendars', json={'name': 'Google Synced', 'duration': 60, 'slot_interval': 60, 'min_notice_minutes': 0, 'days_ahead': 5, 'timezone': 'UTC',
+                                                  'availability': {d: [['00:00', '23:59']] for d in A.WEEKDAYS}}).json['calendar']
+        assert client.patch(f"/api/calendars/{cal['id']}", json={'google_connection_id': 99999}).status_code == 400
+        r = client.patch(f"/api/calendars/{cal['id']}", json={'google_connection_id': conn_id, 'google_calendar_id': 'karston@gmail.com', 'google_check_busy': True})
+        assert r.status_code == 200 and r.json['calendar']['google_connection_id'] == conn_id
+        pub = A.app.test_client()
+        slots = pub.get(f"/api/public/calendars/{cal['slug']}").json['slots']
+        blocked = slots[2]
+        A.google_cache_clear()
+        bs = A.parse_iso(blocked)
+        state['busy'] = [{'start': A.to_iso(bs + timedelta(minutes=15)), 'end': A.to_iso(bs + timedelta(minutes=45))}]
+        slots2 = pub.get(f"/api/public/calendars/{cal['slug']}").json['slots']
+        assert blocked not in slots2 and slots[1] in slots2 and slots[3] in slots2, 'google busy time must block the overlapping slot'
+        assert pub.post(f"/api/public/calendars/{cal['slug']}/book", json={'start_at': blocked, 'first_name': 'G', 'phone': '5553331111'}).status_code == 409
+        r = pub.post(f"/api/public/calendars/{cal['slug']}/book", json={'start_at': slots[3], 'first_name': 'Gina', 'last_name': 'Sync', 'phone': '5553332222', 'notes': 'gate code 12'})
+        assert r.status_code == 200
+        _t.sleep(0.8)
+        appt = client.get(f"/api/appointments?calendar_id={cal['id']}").json['appointments'][0]
+        assert appt['google_event_id'] == 'ev1', appt
+        ev = state['events']['ev1']
+        assert ev['summary'] == 'Google Synced — Gina Sync' and 'gate code 12' in ev['description'] and A.parse_iso(ev['start']['dateTime']) == A.parse_iso(slots[3])
+        # reschedule -> patch
+        new_start = A.parse_iso(slots[4])
+        assert client.patch(f"/api/appointments/{appt['id']}", json={'start_at': A.to_iso(new_start)}).status_code == 200
+        _t.sleep(0.6)
+        assert A.parse_iso(state['events']['ev1']['start']['dateTime']) == new_start
+        # cancel -> delete
+        assert client.patch(f"/api/appointments/{appt['id']}", json={'status': 'cancelled'}).status_code == 200
+        _t.sleep(0.6)
+        assert 'ev1' not in state['events']
+        assert client.get(f"/api/appointments?calendar_id={cal['id']}").json['appointments'][0]['google_event_id'] == ''
+        # manual appointment, then delete -> event deleted
+        r = client.post('/api/appointments', json={'calendar_id': cal['id'], 'contact_id': appt['contact_id'], 'start_at': slots[5], 'send_confirmation': False})
+        _t.sleep(0.6)
+        assert len(state['events']) == 1
+        client.delete(f"/api/appointments/{r.json['id']}")
+        _t.sleep(0.6)
+        assert len(state['events']) == 0
+        # expired token -> refresh used
+        c = A.db(); c.execute("UPDATE google_connections SET token_expires_at='2000-01-01T00:00:00Z'"); c.commit(); c.close()
+        client.get(f'/api/integrations/google/{conn_id}/calendars')
+        assert any(u == A.GOOGLE_TOKEN_URL and kw['data']['grant_type'] == 'refresh_token' for m, u, kw in calls)
+        # google outage -> booking page still works (fail open)
+        A.google_cache_clear()
+        A._g_http = lambda *a, **k: (_ for _ in ()).throw(A.requests.ConnectionError('down'))
+        assert len(pub.get(f"/api/public/calendars/{cal['slug']}").json['slots']) > 10
+        A._g_http = fake
+        # disconnect
+        assert client.delete(f'/api/integrations/google/{conn_id}').status_code == 200
+        assert client.get('/api/integrations').json['google']['connections'] == []
+        assert client.get('/api/calendars').json['calendars'][-1]['google_connection_id'] is None
+    finally:
+        A._g_http = orig
+    print('GOOGLE + BULK TESTS PASSED')
+
+
 if __name__ == '__main__':
     try:
         test_everything()
         test_v2_features()
+        test_google_and_bulk()
         test_legacy_db_migration()
     finally:
         shutil.rmtree(TMP, ignore_errors=True)
