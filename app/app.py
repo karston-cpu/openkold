@@ -28,7 +28,7 @@ def db():
 def init_db():
     c = db()
     c.executescript('''
-    CREATE TABLE IF NOT EXISTS accounts (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, api_key TEXT UNIQUE NOT NULL, twilio_sid TEXT DEFAULT '', twilio_token TEXT DEFAULT '', twilio_phone TEXT DEFAULT '', sendivo_key TEXT DEFAULT '', sendivo_base TEXT DEFAULT '', sms_webhook_url TEXT DEFAULT '', auto_reply TEXT DEFAULT '', auto_reply_enabled INTEGER DEFAULT 0, ai_provider TEXT DEFAULT '', ai_key TEXT DEFAULT '', ai_model TEXT DEFAULT '', ai_prompt TEXT DEFAULT '', ai_enabled INTEGER DEFAULT 0, active INTEGER DEFAULT 1, created_at TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS accounts (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, api_key TEXT UNIQUE NOT NULL, parent_account_id INTEGER DEFAULT NULL, twilio_sid TEXT DEFAULT '', twilio_token TEXT DEFAULT '', twilio_phone TEXT DEFAULT '', sendivo_key TEXT DEFAULT '', sendivo_base TEXT DEFAULT '', sms_webhook_url TEXT DEFAULT '', auto_reply TEXT DEFAULT '', auto_reply_enabled INTEGER DEFAULT 0, ai_provider TEXT DEFAULT '', ai_key TEXT DEFAULT '', ai_model TEXT DEFAULT '', ai_prompt TEXT DEFAULT '', ai_enabled INTEGER DEFAULT 0, active INTEGER DEFAULT 1, created_at TEXT NOT NULL, FOREIGN KEY(parent_account_id) REFERENCES accounts(id));
     CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL, email TEXT UNIQUE NOT NULL, name TEXT DEFAULT '', is_admin INTEGER DEFAULT 0, active INTEGER DEFAULT 1, created_at TEXT NOT NULL, FOREIGN KEY(account_id) REFERENCES accounts(id));
     CREATE TABLE IF NOT EXISTS login_codes (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL, code TEXT NOT NULL, expires_at TEXT NOT NULL, used INTEGER DEFAULT 0, created_at TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS contacts (id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL, name TEXT DEFAULT '', phone TEXT DEFAULT '', email TEXT DEFAULT '', source TEXT DEFAULT '', tags TEXT DEFAULT '', notes TEXT DEFAULT '', custom_fields TEXT DEFAULT '{}', dnd INTEGER DEFAULT 0, created_at TEXT NOT NULL, FOREIGN KEY(account_id) REFERENCES accounts(id));
@@ -490,13 +490,140 @@ def auth_verify():
 @app.get('/dashboard')
 @require_auth
 def dashboard():
-    return render_template_string(DASHBOARD_HTML)
+    import pathlib
+    template_path = pathlib.Path(__file__).parent / 'templates' / 'dashboard.html'
+    return render_template_string(template_path.read_text(encoding='utf-8'))
 
 @app.get('/')
 def index():
     if needs_setup(): return redirect('/setup')
     if not get_account(): return redirect('/login')
     return redirect('/dashboard')
+
+# --- Sub-Accounts ---
+
+@app.get('/api/accounts')
+@require_auth
+def list_accounts():
+    """List all accounts the current user has access to (own + sub-accounts)."""
+    c = db()
+    # Get current account
+    acct = g.account
+    # Get sub-accounts
+    subs = c.execute('SELECT id, name, twilio_phone, active, created_at FROM accounts WHERE parent_account_id=? AND active=1 ORDER BY name', (acct['id'],)).fetchall()
+    c.close()
+    return jsonify({'current': {'id': acct['id'], 'name': acct['name'], 'twilio_phone': acct['twilio_phone']}, 'sub_accounts': [dict(s) for s in subs]})
+
+@app.post('/api/accounts')
+@require_auth
+def create_sub_account():
+    """Create a sub-account under the current account."""
+    d = request.json or {}
+    name = d.get('name', '').strip()
+    if not name: return jsonify({'error': 'Name required'}), 400
+    api_key = 'ok_' + secrets.token_urlsafe(24)
+    c = db()
+    c.execute('INSERT INTO accounts(name, api_key, parent_account_id, twilio_sid, twilio_token, twilio_phone, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+              (name, api_key, g.account['id'], d.get('twilio_sid',''), d.get('twilio_token',''), d.get('twilio_phone',''), now_iso()))
+    c.commit()
+    acct = c.execute('SELECT * FROM accounts WHERE api_key=?', (api_key,)).fetchone()
+    c.close()
+    return jsonify({'account': dict(acct)}), 201
+
+@app.patch('/api/accounts/<int:account_id>')
+@require_auth
+def update_sub_account(account_id):
+    """Update a sub-account's settings."""
+    d = request.json or {}
+    c = db()
+    # Verify this is a sub-account of the current account
+    sub = c.execute('SELECT * FROM accounts WHERE id=? AND parent_account_id=?', (account_id, g.account['id'])).fetchone()
+    if not sub: c.close(); return jsonify({'error': 'Not found'}), 404
+    allowed = ['name', 'twilio_sid', 'twilio_token', 'twilio_phone', 'sendivo_key', 'sendivo_base', 'sms_webhook_url', 'auto_reply', 'auto_reply_enabled', 'active']
+    updates = []
+    vals = []
+    for k in allowed:
+        if k in d:
+            updates.append(f'{k}=?')
+            vals.append(d[k])
+    if not updates: return jsonify({'error': 'No valid fields'}), 400
+    vals.append(account_id)
+    c.execute(f'UPDATE accounts SET {",".join(updates)} WHERE id=?', vals)
+    c.commit()
+    acct = c.execute('SELECT * FROM accounts WHERE id=?', (account_id,)).fetchone()
+    c.close()
+    return jsonify({'account': dict(acct)})
+
+@app.post('/api/accounts/<int:account_id>/switch')
+@require_auth
+def switch_account(account_id):
+    """Switch to a sub-account."""
+    c = db()
+    sub = c.execute('SELECT * FROM accounts WHERE id=? AND parent_account_id=? AND active=1', (account_id, g.account['id'])).fetchone()
+    if not sub: c.close(); return jsonify({'error': 'Not found'}), 404
+    c.close()
+    session['api_key'] = sub['api_key']
+    return jsonify({'ok': True, 'account': {'id': sub['id'], 'name': sub['name']}})
+
+@app.post('/api/accounts/switch-back')
+@require_auth
+def switch_back():
+    """Switch back to the parent account."""
+    c = db()
+    # Find the parent account
+    parent = c.execute('SELECT * FROM accounts WHERE id=(SELECT parent_account_id FROM accounts WHERE api_key=?)', (session.get('api_key'),)).fetchone()
+    if not parent:
+        # Already on parent
+        c.close()
+        return jsonify({'ok': True, 'account': {'id': g.account['id'], 'name': g.account['name']}})
+    c.close()
+    session['api_key'] = parent['api_key']
+    return jsonify({'ok': True, 'account': {'id': parent['id'], 'name': parent['name']}})
+
+# --- User Management ---
+
+@app.get('/api/users')
+@require_auth
+def list_users():
+    c = db()
+    rows = c.execute('SELECT u.*, a.name as account_name FROM users u JOIN accounts a ON a.id=u.account_id WHERE u.account_id=? OR u.account_id IN (SELECT id FROM accounts WHERE parent_account_id=?) ORDER BY u.created_at', (g.account['id'], g.account['id'])).fetchall()
+    c.close()
+    return jsonify({'users': [dict(r) for r in rows]})
+
+@app.post('/api/users')
+@require_auth
+def invite_user():
+    d = request.json or {}
+    email = d.get('email', '').strip().lower()
+    name = d.get('name', '').strip()
+    account_id = d.get('account_id', g.account['id'])
+    if not email or '@' not in email: return jsonify({'error': 'Valid email required'}), 400
+    c = db()
+    # Check if user already exists
+    existing = c.execute('SELECT * FROM users WHERE email=?', (email,)).fetchone()
+    if existing: c.close(); return jsonify({'error': 'User already exists'}), 409
+    # Verify the account belongs to this user
+    acct = c.execute('SELECT * FROM accounts WHERE id=? AND (id=? OR parent_account_id=?)', (account_id, g.account['id'], g.account['id'])).fetchone()
+    if not acct: c.close(); return jsonify({'error': 'Account not found'}), 404
+    c.execute('INSERT INTO users(account_id, email, name, is_admin, created_at) VALUES (?, ?, ?, ?, ?)', (account_id, email, name, d.get('is_admin', 0), now_iso()))
+    c.commit()
+    # Send login code
+    code = generate_code()
+    expires = (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat()
+    c.execute('INSERT INTO login_codes(email, code, expires_at, created_at) VALUES (?, ?, ?, ?)', (email, code, expires, now_iso()))
+    c.commit(); c.close()
+    send_email(email, 'You\'ve been invited to KoldEmail CRM', f'You\'ve been invited to join KoldEmail CRM.\n\nYour login code is: {code}\n\nExpires in 10 minutes.\n\nGo to {os.environ.get("BASE_URL", "https://app.koldemail.com")} to sign in.')
+    return jsonify({'ok': True, 'message': 'User invited'}), 201
+
+@app.delete('/api/users/<int:user_id>')
+@require_auth
+def remove_user(user_id):
+    c = db()
+    user = c.execute('SELECT * FROM users WHERE id=? AND account_id=?', (user_id, g.account['id'])).fetchone()
+    if not user: c.close(); return jsonify({'error': 'Not found'}), 404
+    c.execute('UPDATE users SET active=0 WHERE id=?', (user_id,))
+    c.commit(); c.close()
+    return jsonify({'ok': True})
 
 # --- Account Info ---
 
@@ -1168,60 +1295,6 @@ def health():
 
 # --- Dashboard HTML (loaded from separate file to keep app.py manageable) ---
 
-DASHBOARD_HTML = '''<!DOCTYPE html>
-<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>KoldEmail CRM</title>
-<style>*{box-sizing:border-box;margin:0;padding:0}:root{--bg:#0a0c12;--card:#121622;--accent:#8c72f5;--accent-hover:#7a62e5;--text:#e4e7ef;--muted:#a5aec0;--border:#ffffff17;--sidebar:230px}body{font-family:system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--text)}.layout{display:flex;min-height:100vh}.sidebar{width:var(--sidebar);background:var(--card);border-right:1px solid var(--border);padding:20px 0;position:fixed;top:0;left:0;bottom:0;overflow-y:auto}.sidebar-logo{padding:0 20px 20px;border-bottom:1px solid var(--border)}.sidebar-logo h1{color:var(--accent);font-size:20px}.sidebar-nav{padding:10px 0}.sidebar-nav a{display:flex;align-items:center;gap:10px;padding:10px 20px;color:var(--muted);text-decoration:none;font-size:14px;transition:all 0.2s}.sidebar-nav a:hover,.sidebar-nav a.active{background:var(--accent);color:white}.sidebar-nav a svg{width:18px;height:18px;flex-shrink:0}.main{flex:1;margin-left:var(--sidebar);padding:20px}.topbar{display:flex;justify-content:space-between;align-items:center;margin-bottom:20px;padding-bottom:15px;border-bottom:1px solid var(--border)}.topbar h2{font-size:20px}.card{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:20px;margin-bottom:20px}.card h3{margin-bottom:15px;font-size:16px;color:var(--accent)}table{width:100%;border-collapse:collapse}th,td{padding:10px;text-align:left;border-bottom:1px solid #ffffff10}th{color:var(--accent);font-weight:600;font-size:13px}td{font-size:14px}input,textarea,select{width:100%;padding:10px;margin:5px 0;background:#0b0e17;border:1px solid #ffffff20;border-radius:8px;color:var(--text);font-size:14px}input:focus,textarea:focus,select:focus{outline:none;border-color:var(--accent)}button{padding:10px 20px;background:var(--accent);color:white;border:0;border-radius:8px;cursor:pointer;font-weight:600;font-size:14px}button:hover{background:var(--accent-hover)}.btn-sm{padding:6px 12px;font-size:13px}.btn-danger{background:#ef4444}.btn-danger:hover{background:#dc2626}.btn-secondary{background:transparent;border:1px solid var(--accent);color:var(--accent)}.btn-secondary:hover{background:var(--accent);color:white}.form-group{margin-bottom:12px}label{display:block;margin-bottom:5px;color:var(--muted);font-size:13px}.tabs{display:flex;gap:8px;margin-bottom:20px}.tab{padding:8px 16px;background:var(--card);border:1px solid var(--border);border-radius:8px;cursor:pointer;color:var(--muted);font-size:13px}.tab.active{background:var(--accent);color:white}.filters{display:flex;gap:8px;margin-bottom:15px;flex-wrap:wrap}.filters input,.filters select{width:auto;min-width:150px}.tag{display:inline-block;padding:2px 8px;border-radius:10px;font-size:11px;margin:1px}.msg{padding:8px 12px;border-radius:8px;margin:5px 0;max-width:70%}.msg.in{background:#1a1a2e}.msg.out{background:var(--accent);margin-left:auto}.msg-list{max-height:400px;overflow-y:auto}.webhook-url{background:#0b0e17;padding:12px;border-radius:8px;font-family:monospace;word-break:break-all;font-size:12px;color:#39ff14}.checkbox{width:auto;margin-right:8px}.empty{color:var(--muted);text-align:center;padding:40px;font-size:14px}.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:15px;margin-bottom:20px}.stat{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:20px;text-align:center}.stat-num{font-size:32px;font-weight:700;color:var(--accent)}.stat-label{color:var(--muted);font-size:13px;margin-top:5px}</style></head><body>
-<div class="layout">
-<div class="sidebar">
-<div class="sidebar-logo"><h1>KoldEmail CRM</h1></div>
-<nav class="sidebar-nav">
-<a href="#" class="active" onclick="showPage('dashboard')"><svg fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 12l2-3m0 0l7-4 7 4M5 9v10a1 1 0 001 1h12a1 1 0 001-1V9m-9 4h4"/></svg>Dashboard</a>
-<a href="#" onclick="showPage('contacts')"><svg fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M17 20h5v-2a3 3 0 00-5.356-1.857M17 20H7m10 0v-2c0-.656-.126-1.283-.356-1.857M7 20H2v-2a3 3 0 015.356-1.857M7 20v-2c0-.656.126-1.283.356-1.857m0 0a5.002 5.002 0 019.288 0M15 7a3 3 0 11-6 0 3 3 0 016 0z"/></svg>Contacts</a>
-<a href="#" onclick="showPage('conversations')"><svg fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 12h.01M12 12h.01M16 12h.01M21 12c0 4.418-4.03 8-9 8a9.863 9.863 0 01-4.255-.949L3 20l1.395-3.72C3.512 15.042 3 13.574 3 12c0-4.418 4.03-8 9-8s9 3.582 9 8z"/></svg>Conversations</a>
-<a href="#" onclick="showPage('campaigns')"><svg fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M11 5.882V19.24a1.76 1.76 0 01-3.417.592l-2.147-6.15M18 13a3 3 0 100-6M5.436 13.683A4.001 4.001 0 017 6h1.832c4.1 0 7.625-1.234 9.168-3v14c-1.543-1.766-5.067-3-9.168-3H7a3.988 3.988 0 01-1.564-.317z"/></svg>Campaigns</a>
-<a href="#" onclick="showPage('workflows')"><svg fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 5a1 1 0 011-1h14a1 1 0 011 1v2a1 1 0 01-1 1H5a1 1 0 01-1-1V5zM4 13a1 1 0 011-1h6a1 1 0 011 1v6a1 1 0 01-1 1H5a1 1 0 01-1-1v-6zM16 13a1 1 0 011-1h2a1 1 0 011 1v6a1 1 0 01-1 1h-2a1 1 0 01-1-1v-6z"/></svg>Workflows</a>
-<a href="#" onclick="showPage('forms')"><svg fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"/></svg>Forms</a>
-<a href="#" onclick="showPage('settings')"><svg fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z"/><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"/></svg>Settings</a>
-</nav>
-</div>
-<div class="main" id="main">
-<div class="topbar"><h2 id="page-title">Dashboard</h2><div id="account-name" style="color:var(--muted);font-size:14px"></div></div>
-<div id="page-content"></div>
-</div>
-</div>
-<script>
-const apiKey=sessionStorage.getItem('koldemail_api_key')||'';
-if(!apiKey)location.href='/login';
-async function api(path,opts={}){const r=await fetch('/api'+path,{headers:{'Content-Type':'application/json','X-API-Key':apiKey},...opts});return r.json()}
-function showPage(page){document.querySelectorAll('.sidebar-nav a').forEach(el=>el.classList.remove('active'));event.target.closest('a').classList.add('active');document.getElementById('page-title').textContent=page.charAt(0).toUpperCase()+page.slice(1);const content=document.getElementById('page-content');content.innerHTML='<div class="empty">Loading...</div>';loadPage(page)}
-async function loadPage(page){
-if(page==='dashboard'){const[c,w,f]=await Promise.all([api('/contacts'),api('/conversations'),api('/forms')]);document.getElementById('page-content').innerHTML=`<div class="stats"><div class="stat"><div class="stat-num">${(c.contacts||[]).length}</div><div class="stat-label">Contacts</div></div><div class="stat"><div class="stat-num">${(w.conversations||[]).length}</div><div class="stat-label">Conversations</div></div><div class="stat"><div class="stat-num">${(f.forms||[]).length}</div><div class="stat-label">Forms</div></div></div>`}
-if(page==='contacts'){const d=await api('/contacts');document.getElementById('page-content').innerHTML=`<div class="card"><div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:15px"><h3>Contacts</h3><button class="btn-sm" onclick="showAddContact()">+ Add Contact</button></div><div class="filters"><input placeholder="Search..." id="filter-q" oninput="loadContacts()"><select id="filter-tag" onchange="loadContacts()"><option value="">All tags</option></select><select id="filter-dnd" onchange="loadContacts()"><option value="">All</option><option value="0">Not DND</option><option value="1">DND</option></select><button class="btn-sm btn-secondary" onclick="loadContacts()">Filter</button></div><div id="contacts-table"><table><thead><tr><th><input type="checkbox" class="checkbox" id="select-all" onchange="toggleAll()"></th><th>Name</th><th>Phone</th><th>Email</th><th>Tags</th><th>Source</th><th>Actions</th></tr></thead><tbody id="contacts-list"></tbody></table></div></div>`;loadContacts()}
-if(page==='conversations'){const d=await api('/conversations');document.getElementById('page-content').innerHTML=`<div class="card"><h3>Conversations</h3><div id="conv-list">${(d.conversations||[]).map(c=>`<div style="padding:10px;border-bottom:1px solid #ffffff10;cursor:pointer" onclick="openConv(${c.id})"><strong>${c.name||c.phone}</strong><br><span style="color:var(--muted);font-size:13px">${c.last_message}</span></div>`).join('')||'<div class="empty">No conversations yet</div>'}</div></div><div class="card" id="conv-detail" style="display:none"><h3 id="conv-name"></h3><div class="msg-list" id="conv-msgs"></div><div style="display:flex;gap:8px;margin-top:15px"><input id="conv-reply" placeholder="Type a reply..." style="flex:1"><button onclick="sendReply()">Send</button></div></div>`}
-if(page==='campaigns'){const d=await api('/campaigns');document.getElementById('page-content').innerHTML=`<div class="card"><div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:15px"><h3>Campaigns</h3><button class="btn-sm" onclick="showNewCampaign()">+ New Campaign</button></div><div id="campaigns-table"><table><thead><tr><th>Name</th><th>Status</th><th>Sent</th><th>Created</th><th>Actions</th></tr></thead><tbody id="campaigns-list"></tbody></table></div></div>`;loadCampaigns()}
-if(page==='workflows'){const d=await api('/workflows');document.getElementById('page-content').innerHTML=`<div class="card"><div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:15px"><h3>Workflows</h3><button class="btn-sm" onclick="showNewWorkflow()">+ New Workflow</button></div><div id="workflows-table"><table><thead><tr><th>Name</th><th>Trigger</th><th>Status</th><th>Enrolled</th><th>Actions</th></tr></thead><tbody id="workflows-list"></tbody></table></div></div>`;loadWorkflows()}
-if(page==='forms'){const d=await api('/forms');document.getElementById('page-content').innerHTML=`<div class="card"><div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:15px"><h3>Forms</h3><button class="btn-sm" onclick="showNewForm()">+ New Form</button></div><div id="forms-list">${(d.forms||[]).map(f=>`<div style="padding:10px;border-bottom:1px solid #ffffff10"><strong>${f.name}</strong><br><div class="webhook-url" style="margin-top:5px">${f.url}</div></div>`).join('')||'<div class="empty">No forms yet</div>'}</div></div>`}
-if(page==='settings'){const d=await api('/me');document.getElementById('page-content').innerHTML=`<div class="card"><h3>Account</h3><p><strong>${d.name}</strong></p><p style="color:var(--muted)">${d.twilio_phone||'No phone configured'}</p></div><div class="card"><h3>API Key</h3><div class="webhook-url">${apiKey}</div><p style="margin-top:10px;font-size:13px;color:var(--muted)">Use this in the X-API-Key header for API access.</p></div><div class="card"><h3>AI Settings</h3><div class="form-group"><label>Provider</label><select id="ai-provider"><option value="openai">OpenAI</option><option value="anthropic">Anthropic</option></select></div><div class="form-group"><label>API Key</label><input id="ai-key" type="password" placeholder="sk-... or xai-..."></div><div class="form-group"><label>Model</label><input id="ai-model" placeholder="gpt-4o-mini"></div><div class="form-group"><label>System Prompt</label><textarea id="ai-prompt" rows="3" placeholder="You are a helpful assistant for a local business..."></textarea></div><div class="form-group"><label><input type="checkbox" class="checkbox" id="ai-enabled"> Enable AI auto-reply</label></div><button onclick="saveAI()">Save AI Settings</button></div>`}
-}
-async function loadContacts(){const q=document.getElementById('filter-q')?.value||'';const tag=document.getElementById('filter-tag')?.value||'';const dnd=document.getElementById('filter-dnd')?.value||'';const d=await api(`/contacts?q=${q}&tag=${tag}&dnd=${dnd}`);document.getElementById('contacts-list').innerHTML=(d.contacts||[]).map(c=>`<tr><td><input type="checkbox" class="checkbox contact-check" value="${c.id}"></td><td>${c.name}</td><td>${c.phone}</td><td>${c.email}</td><td>${(c.tag_list||[]).map(t=>`<span class="tag" style="background:${t.color}20;color:${t.color}">${t.name}</span>`).join('')}</td><td>${c.source}</td><td><button class="btn-sm btn-secondary" onclick="editContact(${c.id})">Edit</button> <button class="btn-sm btn-danger" onclick="deleteContact(${c.id})">Delete</button></td></tr>`).join('')||'<tr><td colspan="7" class="empty">No contacts yet</td></tr>'}
-async function loadCampaigns(){const d=await api('/campaigns');document.getElementById('campaigns-list').innerHTML=(d.campaigns||[]).map(c=>`<tr><td>${c.name}</td><td>${c.status}</td><td>${c.sent_count}</td><td>${c.created_at.slice(0,10)}</td><td>${c.status==='draft'?`<button class="btn-sm" onclick="sendCampaign('${c.id}')">Send</button>`:''}</td></tr>`).join('')||'<tr><td colspan="5" class="empty">No campaigns yet</td></tr>'}
-async function loadWorkflows(){const d=await api('/workflows');document.getElementById('workflows-list').innerHTML=(d.workflows||[]).map(w=>`<tr><td>${w.name}</td><td>${w.trigger_type}</td><td>${w.status}</td><td>${w.enrollment_count}</td><td><button class="btn-sm btn-secondary" onclick="viewWorkflow('${w.id}')">View</button> ${w.status==='draft'?`<button class="btn-sm" onclick="publishWorkflow('${w.id}')">Publish</button>`:''}</td></tr>`).join('')||'<tr><td colspan="5" class="empty">No workflows yet</td></tr>'}
-function toggleAll(){const checked=document.getElementById('select-all').checked;document.querySelectorAll('.contact-check').forEach(el=>el.checked=checked)}
-function showAddContact(){alert('Add contact form would open here')}
-function editContact(id){alert('Edit contact '+id)}
-async function deleteContact(id){if(confirm('Delete this contact?')){await api(`/contacts/${id}`,{method:'DELETE'});loadContacts()}}
-function showNewCampaign(){alert('New campaign form would open here')}
-async function sendCampaign(id){if(confirm('Send this campaign?')){await api(`/campaigns/${id}/send`,{method:'POST'});loadCampaigns()}}
-function showNewWorkflow(){alert('Workflow builder would open here')}
-async function publishWorkflow(id){await api(`/workflows/${id}`,{method:'PATCH',body:JSON.stringify({status:'published'})});loadWorkflows()}
-function viewWorkflow(id){alert('View workflow '+id)}
-function showNewForm(){alert('New form would open here')}
-async function openConv(id){const d=await api(`/conversations/${id}`);document.getElementById('conv-detail').style.display='block';document.getElementById('conv-name').textContent=d.conversation.name||d.conversation.phone;document.getElementById('conv-msgs').innerHTML=(d.messages||[]).map(m=>`<div class="msg ${m.direction==='inbound'?'in':'out'}">${m.body}</div>`).join('');window.currentConv=id}
-async function sendReply(){const body=document.getElementById('conv-reply').value.trim();if(!body)return;await api(`/conversations/${window.currentConv}/reply`,{method:'POST',body:JSON.stringify({body})});document.getElementById('conv-reply').value='';openConv(window.currentConv)}
-async function saveAI(){const d={ai_provider:document.getElementById('ai-provider').value,ai_key:document.getElementById('ai-key').value,ai_model:document.getElementById('ai-model').value,ai_prompt:document.getElementById('ai-prompt').value,ai_enabled:document.getElementById('ai-enabled').checked?1:0};await api('/settings/ai',{method:'PATCH',body:JSON.stringify(d)});alert('AI settings saved')}
-async function loadAccount(){const d=await api('/me');document.getElementById('account-name').textContent=d.name}
-loadAccount();loadPage('dashboard');
-</script></body></html>'''
 
 if __name__ == '__main__':
     app.run(host='0.0.0.0', port=5000, debug=False)

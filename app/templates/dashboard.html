@@ -1,0 +1,584 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>KoldEmail CRM</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+:root{--bg:#0a0c12;--card:#121622;--accent:#8c72f5;--accent-hover:#7a62e5;--text:#e4e7ef;--muted:#a5aec0;--border:#ffffff17;--sidebar:240px;--success:#39ff14;--danger:#ef4444}
+body{font-family:system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--text)}
+.layout{display:flex;min-height:100vh}
+.sidebar{width:var(--sidebar);background:var(--card);border-right:1px solid var(--border);position:fixed;top:0;left:0;bottom:0;overflow-y:auto;display:flex;flex-direction:column}
+.sidebar-logo{padding:16px 20px;border-bottom:1px solid var(--border)}
+.sidebar-logo h1{color:var(--accent);font-size:18px}
+.account-switcher{padding:12px 20px;border-bottom:1px solid var(--border);position:relative}
+.account-switcher-btn{width:100%;padding:8px 12px;background:#0b0e17;border:1px solid var(--border);border-radius:8px;color:var(--text);font-size:13px;cursor:pointer;text-align:left;display:flex;justify-content:space-between;align-items:center}
+.account-switcher-btn:hover{border-color:var(--accent)}
+.account-dropdown{display:none;position:absolute;top:100%;left:12px;right:12px;background:var(--card);border:1px solid var(--border);border-radius:8px;z-index:50;margin-top:4px}
+.account-dropdown.show{display:block}
+.account-dropdown a{display:block;padding:10px 12px;color:var(--muted);text-decoration:none;font-size:13px;border-bottom:1px solid var(--border)}
+.account-dropdown a:last-child{border-bottom:0}
+.account-dropdown a:hover{background:var(--accent);color:white}
+.sidebar-nav{flex:1;padding:10px 0}
+.sidebar-nav a{display:flex;align-items:center;gap:10px;padding:10px 20px;color:var(--muted);text-decoration:none;font-size:14px;transition:all 0.2s}
+.sidebar-nav a:hover,.sidebar-nav a.active{background:var(--accent);color:white}
+.sidebar-nav a svg{width:18px;height:18px;flex-shrink:0}
+.main{flex:1;margin-left:var(--sidebar);padding:20px}
+.topbar{display:flex;justify-content:space-between;align-items:center;margin-bottom:20px;padding-bottom:15px;border-bottom:1px solid var(--border)}
+.topbar h2{font-size:20px}
+.topbar-right{display:flex;gap:10px;align-items:center}
+.card{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:20px;margin-bottom:20px}
+.card h3{margin-bottom:15px;font-size:16px;color:var(--accent)}
+table{width:100%;border-collapse:collapse}
+th,td{padding:10px;text-align:left;border-bottom:1px solid #ffffff10}
+th{color:var(--accent);font-weight:600;font-size:12px;text-transform:uppercase;letter-spacing:0.5px}
+td{font-size:14px}
+input,textarea,select{width:100%;padding:10px;margin:5px 0;background:#0b0e17;border:1px solid #ffffff20;border-radius:8px;color:var(--text);font-size:14px}
+input:focus,textarea:focus,select:focus{outline:none;border-color:var(--accent)}
+button{padding:10px 20px;background:var(--accent);color:white;border:0;border-radius:8px;cursor:pointer;font-weight:600;font-size:14px}
+button:hover{background:var(--accent-hover)}
+.btn-sm{padding:6px 12px;font-size:12px}
+.btn-danger{background:var(--danger)}.btn-danger:hover{background:#dc2626}
+.btn-secondary{background:transparent;border:1px solid var(--accent);color:var(--accent)}
+.btn-secondary:hover{background:var(--accent);color:white}
+.btn-success{background:var(--success);color:#000}.btn-success:hover{background:#2bcc0a}
+.form-group{margin-bottom:12px}
+label{display:block;margin-bottom:5px;color:var(--muted);font-size:13px}
+.filters{display:flex;gap:8px;margin-bottom:15px;flex-wrap:wrap}
+.filters input,.filters select{width:auto;min-width:150px}
+.tag{display:inline-block;padding:2px 8px;border-radius:10px;font-size:11px;margin:1px}
+.msg{padding:8px 12px;border-radius:8px;margin:5px 0;max-width:70%}
+.msg.in{background:#1a1a2e}
+.msg.out{background:var(--accent);margin-left:auto}
+.msg-list{max-height:400px;overflow-y:auto}
+.webhook-url{background:#0b0e17;padding:12px;border-radius:8px;font-family:monospace;word-break:break-all;font-size:12px;color:var(--success)}
+.checkbox{width:auto;margin-right:8px}
+.empty{color:var(--muted);text-align:center;padding:40px;font-size:14px}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:15px;margin-bottom:20px}
+.stat{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:20px;text-align:center}
+.stat-num{font-size:32px;font-weight:700;color:var(--accent)}
+.stat-label{color:var(--muted);font-size:13px;margin-top:5px}
+.modal{display:none;position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,0.7);z-index:100;overflow-y:auto}
+.modal.show{display:block}
+.modal-content{max-width:700px;margin:40px auto;background:var(--card);border:1px solid var(--border);border-radius:16px;padding:30px}
+.modal-header{display:flex;justify-content:space-between;align-items:center;margin-bottom:20px}
+.modal-header h3{margin:0}
+.close-btn{background:none;border:0;color:var(--muted);font-size:20px;cursor:pointer;padding:4px}
+.close-btn:hover{color:var(--text)}
+.step-item{background:#0b0e17;border:1px solid var(--border);border-radius:10px;padding:15px;margin-bottom:10px;position:relative}
+.step-item .step-num{position:absolute;top:-10px;left:-10px;background:var(--accent);color:white;width:24px;height:24px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:700}
+.step-item .step-actions{position:absolute;top:10px;right:10px;display:flex;gap:4px}
+.step-item .step-actions button{padding:2px 6px;font-size:11px;background:none;border:1px solid var(--border);color:var(--muted);border-radius:4px;cursor:pointer}
+.step-item .step-actions button:hover{border-color:var(--accent);color:var(--accent)}
+.step-type{color:var(--accent);font-size:12px;font-weight:600;text-transform:uppercase;margin-bottom:8px}
+.detail-layout{display:grid;grid-template-columns:250px 1fr;gap:20px}
+.detail-sidebar{background:#0b0e17;border-radius:10px;padding:15px}
+.detail-sidebar h4{color:var(--accent);font-size:13px;margin-bottom:10px;text-transform:uppercase}
+.detail-item{padding:8px 0;border-bottom:1px solid #ffffff10;font-size:13px}
+.detail-item:last-child{border-bottom:0}
+.detail-label{color:var(--muted);font-size:11px}
+.detail-main{min-height:400px}
+.timeline-item{padding:10px 0;border-bottom:1px solid #ffffff10;display:flex;gap:10px}
+.timeline-icon{width:32px;height:32px;border-radius:50%;background:var(--accent);display:flex;align-items:center;justify-content:center;font-size:14px;flex-shrink:0}
+.timeline-content{flex:1}
+.timeline-title{font-size:13px;color:var(--text)}
+.timeline-time{font-size:11px;color:var(--muted)}
+@media(max-width:768px){.sidebar{width:60px}.sidebar-logo h1{font-size:14px}.sidebar-nav a span{display:none}.main{margin-left:60px}.detail-layout{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<div class="layout">
+<div class="sidebar">
+<div class="sidebar-logo"><h1>KoldEmail CRM</h1></div>
+<div class="account-switcher" id="account-switcher">
+<button class="account-switcher-btn" onclick="toggleAccountDropdown()"><span id="current-account-name">Loading...</span><span>▾</span></button>
+<div class="account-dropdown" id="account-dropdown">
+<div id="account-list"></div>
+<a href="#" onclick="showNewAccount();return false" style="color:var(--accent)">+ New Sub-Account</a>
+</div>
+</div>
+<nav class="sidebar-nav">
+<a href="#" class="active" onclick="showPage('dashboard')"><svg fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 12l2-3m0 0l7-4 7 4M5 9v10a1 1 0 001 1h12a1 1 0 001-1V9m-9 4h4"/></svg><span>Dashboard</span></a>
+<a href="#" onclick="showPage('contacts')"><svg fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M17 20h5v-2a3 3 0 00-5.356-1.857M17 20H7m10 0v-2c0-.656-.126-1.283-.356-1.857M7 20H2v-2a3 3 0 015.356-1.857M7 20v-2c0-.656.126-1.283.356-1.857m0 0a5.002 5.002 0 019.288 0M15 7a3 3 0 11-6 0 3 3 0 016 0z"/></svg><span>Contacts</span></a>
+<a href="#" onclick="showPage('conversations')"><svg fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 12h.01M12 12h.01M16 12h.01M21 12c0 4.418-4.03 8-9 8a9.863 9.863 0 01-4.255-.949L3 20l1.395-3.72C3.512 15.042 3 13.574 3 12c0-4.418 4.03-8 9-8s9 3.582 9 8z"/></svg><span>Conversations</span></a>
+<a href="#" onclick="showPage('campaigns')"><svg fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M11 5.882V19.24a1.76 1.76 0 01-3.417.592l-2.147-6.15M18 13a3 3 0 100-6M5.436 13.683A4.001 4.001 0 017 6h1.832c4.1 0 7.625-1.234 9.168-3v14c-1.543-1.766-5.067-3-9.168-3H7a3.988 3.988 0 01-1.564-.317z"/></svg><span>Campaigns</span></a>
+<a href="#" onclick="showPage('workflows')"><svg fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 5a1 1 0 011-1h14a1 1 0 011 1v2a1 1 0 01-1 1H5a1 1 0 01-1-1V5zM4 13a1 1 0 011-1h6a1 1 0 011 1v6a1 1 0 01-1 1H5a1 1 0 01-1-1v-6zM16 13a1 1 0 011-1h2a1 1 0 011 1v6a1 1 0 01-1 1h-2a1 1 0 01-1-1v-6z"/></svg><span>Workflows</span></a>
+<a href="#" onclick="showPage('forms')"><svg fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"/></svg><span>Forms</span></a>
+<a href="#" onclick="showPage('settings')"><svg fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z"/><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"/></svg><span>Settings</span></a>
+</nav>
+</div>
+<div class="main">
+<div class="topbar"><h2 id="page-title">Dashboard</h2><div id="topbar-info" style="color:var(--muted);font-size:14px"></div></div>
+<div id="page-content"></div>
+</div>
+</div>
+
+<!-- Workflow Builder Modal -->
+<div class="modal" id="wf-modal">
+<div class="modal-content">
+<div class="modal-header"><h3>Workflow Builder</h3><button class="close-btn" onclick="closeModal('wf-modal')">✕</button></div>
+<div class="form-group"><label>Workflow name</label><input id="wf-name" placeholder="Welcome Sequence"></div>
+<div class="form-group"><label>Trigger</label><select id="wf-trigger" onchange="updateTriggerConfig()">
+<option value="contact_created">Contact Created</option>
+<option value="form_submitted">Form Submitted</option>
+<option value="tag_added">Tag Added</option>
+<option value="customer_replied">Customer Replied (SMS)</option>
+</select></div>
+<div class="form-group" id="wf-trigger-config"></div>
+<h3 style="margin:20px 0 10px;color:var(--accent)">Steps</h3>
+<div id="wf-steps"></div>
+<div style="display:flex;gap:8px;margin-top:15px;flex-wrap:wrap">
+<button class="btn-sm btn-secondary" onclick="addStep('send_sms')">+ Send SMS</button>
+<button class="btn-sm btn-secondary" onclick="addStep('send_email')">+ Send Email</button>
+<button class="btn-sm btn-secondary" onclick="addStep('wait')">+ Wait</button>
+<button class="btn-sm btn-secondary" onclick="addStep('add_tag')">+ Add Tag</button>
+<button class="btn-sm btn-secondary" onclick="addStep('remove_tag')">+ Remove Tag</button>
+<button class="btn-sm btn-secondary" onclick="addStep('condition')">+ If/Then</button>
+<button class="btn-sm btn-secondary" onclick="addStep('ai_reply')">+ AI Reply</button>
+<button class="btn-sm btn-secondary" onclick="addStep('webhook')">+ Webhook</button>
+</div>
+<div style="display:flex;gap:10px;margin-top:25px">
+<button onclick="saveWorkflow('draft')">Save as Draft</button>
+<button class="btn-success" onclick="saveWorkflow('published')">Publish</button>
+</div>
+</div>
+</div>
+
+<!-- Contact Detail Modal -->
+<div class="modal" id="contact-modal">
+<div class="modal-content" style="max-width:900px">
+<div class="modal-header"><h3 id="contact-modal-name">Contact</h3><button class="close-btn" onclick="closeModal('contact-modal')">✕</button></div>
+<div class="detail-layout">
+<div class="detail-sidebar">
+<h4>Details</h4>
+<div class="detail-item"><div class="detail-label">Phone</div><div id="cd-phone"></div></div>
+<div class="detail-item"><div class="detail-label">Email</div><div id="cd-email"></div></div>
+<div class="detail-item"><div class="detail-label">Source</div><div id="cd-source"></div></div>
+<div class="detail-item"><div class="detail-label">Tags</div><div id="cd-tags"></div></div>
+<div class="detail-item"><div class="detail-label">DND</div><div id="cd-dnd"></div></div>
+<h4 style="margin-top:15px">Notes</h4>
+<div id="cd-notes"></div>
+<div style="margin-top:10px"><input id="cd-new-note" placeholder="Add a note..."><button class="btn-sm" style="margin-top:5px;width:100%" onclick="addNote()">Add Note</button></div>
+<h4 style="margin-top:15px">Tasks</h4>
+<div id="cd-tasks"></div>
+<div style="margin-top:10px"><input id="cd-new-task" placeholder="New task..."><input id="cd-task-due" type="datetime-local" style="margin-top:5px"><button class="btn-sm" style="margin-top:5px;width:100%" onclick="addTask()">Add Task</button></div>
+</div>
+<div class="detail-main">
+<div class="tabs">
+<div class="tab active" onclick="showContactTab('messages')">Messages</div>
+<div class="tab" onclick="showContactTab('activity')">Activity</div>
+</div>
+<div id="contact-tab-messages" class="contact-tab-content">
+<div class="msg-list" id="cd-messages" style="max-height:350px"></div>
+<div style="display:flex;gap:8px;margin-top:15px"><input id="cd-reply" placeholder="Type a reply..." style="flex:1"><button onclick="sendContactReply()">Send</button></div>
+</div>
+<div id="contact-tab-activity" class="contact-tab-content" style="display:none">
+<div id="cd-activity"></div>
+</div>
+</div>
+</div>
+</div>
+</div>
+
+<!-- Campaign Builder Modal -->
+<div class="modal" id="campaign-modal">
+<div class="modal-content">
+<div class="modal-header"><h3>New Campaign</h3><button class="close-btn" onclick="closeModal('campaign-modal')">✕</button></div>
+<div class="form-group"><label>Campaign name</label><input id="camp-name" placeholder="Summer Promo"></div>
+<div class="form-group"><label>Message</label><textarea id="camp-msg" rows="4" placeholder="Hi {first_name}, ..."></textarea></div>
+<div class="form-group"><label>Select contacts</label><select id="camp-contacts" multiple size="6"></select></div>
+<div class="form-group"><label>Drip mode (optional)</label><div style="display:flex;gap:10px"><input id="camp-drip-size" type="number" placeholder="Batch size" style="width:50%"><input id="camp-drip-interval" type="number" placeholder="Minutes between batches" style="width:50%"></div></div>
+<button onclick="createCampaign()">Create Campaign</button>
+</div>
+</div>
+
+<!-- Form Builder Modal -->
+<div class="modal" id="form-modal">
+<div class="modal-content">
+<div class="modal-header"><h3>New Form</h3><button class="close-btn" onclick="closeModal('form-modal')">✕</button></div>
+<div class="form-group"><label>Form name</label><input id="form-name" placeholder="Contact Us"></div>
+<div class="form-group"><label>Auto-reply message (optional)</label><input id="form-reply" placeholder="Thanks! We'll be in touch."></div>
+<button onclick="createForm()">Create Form</button>
+<div id="form-result" style="display:none;margin-top:20px">
+<h4 style="color:var(--accent);margin-bottom:10px">Your form webhook URL:</h4>
+<div class="webhook-url" id="form-url"></div>
+<p style="margin-top:10px;font-size:13px;color:var(--muted">Point any form to this URL. Fields: name, phone, email, message</p>
+</div>
+</div>
+</div>
+
+<!-- Sub-Account Modal -->
+<div class="modal" id="account-modal">
+<div class="modal-content">
+<div class="modal-header"><h3>New Sub-Account</h3><button class="close-btn" onclick="closeModal('account-modal')">✕</button></div>
+<div class="form-group"><label>Account name</label><input id="sub-name" placeholder="Client Name"></div>
+<div class="form-group"><label>Twilio SID (optional)</label><input id="sub-twilio-sid" placeholder="AC..."></div>
+<div class="form-group"><label>Twilio Token (optional)</label><input id="sub-twilio-token" type="password"></div>
+<div class="form-group"><label>Twilio Phone (optional)</label><input id="sub-twilio-phone" placeholder="+15551234567"></div>
+<button onclick="createSubAccount()">Create Sub-Account</button>
+</div>
+</div>
+
+<script>
+const apiKey=sessionStorage.getItem('koldemail_api_key')||'';
+if(!apiKey)location.href='/login';
+let currentContactId=null;
+let currentConvId=null;
+let wfSteps=[];
+let editingWorkflowId=null;
+
+async function api(path,opts={}){const r=await fetch('/api'+path,{headers:{'Content-Type':'application/json','X-API-Key':apiKey},...opts});return r.json()}
+
+function showPage(page){
+document.querySelectorAll('.sidebar-nav a').forEach(el=>el.classList.remove('active'));
+event.target.closest('a').classList.add('active');
+document.getElementById('page-title').textContent=page.charAt(0).toUpperCase()+page.slice(1);
+const content=document.getElementById('page-content');
+content.innerHTML='<div class="empty">Loading...</div>';
+loadPage(page);
+}
+
+function toggleAccountDropdown(){document.getElementById('account-dropdown').classList.toggle('show')}
+function closeModal(id){document.getElementById(id).classList.remove('show')}
+
+async function loadAccount(){
+const d=await api('/accounts');
+document.getElementById('current-account-name').textContent=d.current.name;
+document.getElementById('topbar-info').textContent=d.current.twilio_phone||'';
+const list=document.getElementById('account-list');
+list.innerHTML=`<a href="#" onclick="switchAccount(${d.current.id})"><strong>${d.current.name}</strong> (current)</a>`;
+(d.sub_accounts||[]).forEach(a=>{
+list.innerHTML+=`<a href="#" onclick="switchAccount(${a.id})">${a.name}</a>`;
+});
+}
+
+async function switchAccount(id){
+await api(`/accounts/${id}/switch`,{method:'POST'});
+location.reload();
+}
+
+async function loadPage(page){
+if(page==='dashboard'){
+const[c,w,f]=await Promise.all([api('/contacts'),api('/conversations'),api('/forms')]);
+document.getElementById('page-content').innerHTML=`<div class="stats"><div class="stat"><div class="stat-num">${(c.contacts||[]).length}</div><div class="stat-label">Contacts</div></div><div class="stat"><div class="stat-num">${(w.conversations||[]).length}</div><div class="stat-label">Conversations</div></div><div class="stat"><div class="stat-num">${(f.forms||[]).length}</div><div class="stat-label">Forms</div></div></div>`;
+}
+if(page==='contacts'){
+const d=await api('/contacts');
+const tags=await api('/tags');
+document.getElementById('page-content').innerHTML=`<div class="card"><div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:15px"><h3>Contacts</h3><div style="display:flex;gap:8px"><button class="btn-sm btn-secondary" onclick="exportContacts()">Export CSV</button><button class="btn-sm btn-secondary" onclick="document.getElementById('import-file').click()">Import CSV</button><input type="file" id="import-file" accept=".csv" style="display:none" onchange="importContacts(this)"><button class="btn-sm" onclick="showAddContact()">+ Add Contact</button></div></div>
+<div class="filters"><input placeholder="Search..." id="filter-q" oninput="loadContacts()"><select id="filter-tag" onchange="loadContacts()"><option value="">All tags</option>${(tags.tags||[]).map(t=>`<option value="${t.name}">${t.name}</option>`).join('')}</select><select id="filter-dnd" onchange="loadContacts()"><option value="">All</option><option value="0">Not DND</option><option value="1">DND</option></select><button class="btn-sm btn-secondary" onclick="loadContacts()">Filter</button></div>
+<div id="contacts-table"><table><thead><tr><th><input type="checkbox" class="checkbox" id="select-all" onchange="toggleAll()"></th><th>Name</th><th>Phone</th><th>Email</th><th>Tags</th><th>Source</th><th>Actions</th></tr></thead><tbody id="contacts-list"></tbody></table></div>
+<div style="margin-top:15px;display:flex;gap:8px"><button class="btn-sm btn-secondary" onclick="bulkAction('add_tag')">Add Tag</button><button class="btn-sm btn-secondary" onclick="bulkAction('dnd')">Mark DND</button><button class="btn-sm btn-danger" onclick="bulkAction('delete')">Delete Selected</button></div></div>`;
+loadContacts();
+}
+if(page==='conversations'){
+const d=await api('/conversations');
+document.getElementById('page-content').innerHTML=`<div class="card"><h3>Conversations</h3><div id="conv-list">${(d.conversations||[]).map(c=>`<div style="padding:10px;border-bottom:1px solid #ffffff10;cursor:pointer" onclick="openConv(${c.id})"><strong>${c.name||c.phone}</strong> ${c.unread?'<span style="color:var(--accent);font-size:11px">●</span>':''}<br><span style="color:var(--muted);font-size:13px">${c.last_message}</span></div>`).join('')||'<div class="empty">No conversations yet</div>'}</div></div>
+<div class="card" id="conv-detail" style="display:none"><h3 id="conv-name"></h3><div class="msg-list" id="conv-msgs"></div><div style="display:flex;gap:8px;margin-top:15px"><input id="conv-reply" placeholder="Type a reply..." style="flex:1"><button onclick="sendReply()">Send</button></div></div>`;
+}
+if(page==='campaigns'){
+const d=await api('/campaigns');
+document.getElementById('page-content').innerHTML=`<div class="card"><div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:15px"><h3>Campaigns</h3><button class="btn-sm" onclick="showNewCampaign()">+ New Campaign</button></div><div id="campaigns-table"><table><thead><tr><th>Name</th><th>Status</th><th>Sent</th><th>Reply Rate</th><th>Created</th><th>Actions</th></tr></thead><tbody id="campaigns-list"></tbody></table></div></div>`;
+loadCampaigns();
+}
+if(page==='workflows'){
+const d=await api('/workflows');
+const templates=await api('/workflow-templates');
+document.getElementById('page-content').innerHTML=`<div class="card"><div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:15px"><h3>Workflows</h3><button class="btn-sm" onclick="showWorkflowBuilder()">+ New Workflow</button></div>
+<div style="margin-bottom:15px"><strong style="color:var(--muted);font-size:13px">Templates:</strong> ${(templates.templates||[]).map(t=>`<button class="btn-sm btn-secondary" style="margin:2px" onclick="useTemplate('${t.name}')">${t.name}</button>`).join('')}</div>
+<div id="workflows-table"><table><thead><tr><th>Name</th><th>Trigger</th><th>Status</th><th>Enrolled</th><th>Actions</th></tr></thead><tbody id="workflows-list"></tbody></table></div></div>`;
+loadWorkflows();
+}
+if(page==='forms'){
+const d=await api('/forms');
+document.getElementById('page-content').innerHTML=`<div class="card"><div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:15px"><h3>Forms</h3><button class="btn-sm" onclick="showNewForm()">+ New Form</button></div><div id="forms-list">${(d.forms||[]).map(f=>`<div style="padding:10px;border-bottom:1px solid #ffffff10"><strong>${f.name}</strong><br><div class="webhook-url" style="margin-top:5px">${f.url}</div></div>`).join('')||'<div class="empty">No forms yet</div>'}</div></div>`;
+}
+if(page==='settings'){
+const[d,users]=await Promise.all([api('/me'),api('/users')]);
+document.getElementById('page-content').innerHTML=`<div class="card"><h3>Account</h3><p><strong>${d.name}</strong></p><p style="color:var(--muted)">${d.twilio_phone||'No phone configured'}</p></div>
+<div class="card"><h3>API Key</h3><div class="webhook-url">${apiKey}</div><p style="margin-top:10px;font-size:13px;color:var(--muted)">Use this in the X-API-Key header for API access.</p></div>
+<div class="card"><h3>Twilio Settings</h3><div class="form-group"><label>Account SID</label><input id="set-twilio-sid" placeholder="AC..."></div><div class="form-group"><label>Auth Token</label><input id="set-twilio-token" type="password"></div><div class="form-group"><label>Phone Number</label><input id="set-twilio-phone" placeholder="+15551234567"></div><button onclick="saveTwilio()">Save Twilio</button></div>
+<div class="card"><h3>AI Settings</h3><div class="form-group"><label>Provider</label><select id="ai-provider"><option value="openai">OpenAI</option><option value="anthropic">Anthropic</option></select></div><div class="form-group"><label>API Key</label><input id="ai-key" type="password" placeholder="sk-... or xai-..."></div><div class="form-group"><label>Model</label><input id="ai-model" placeholder="gpt-4o-mini"></div><div class="form-group"><label>System Prompt</label><textarea id="ai-prompt" rows="3" placeholder="You are a helpful assistant for a local business..."></textarea></div><div class="form-group"><label><input type="checkbox" class="checkbox" id="ai-enabled"> Enable AI auto-reply</label></div><button onclick="saveAI()">Save AI Settings</button></div>
+<div class="card"><h3>Team Members</h3><table><thead><tr><th>Email</th><th>Name</th><th>Account</th><th>Actions</th></tr></thead><tbody>${(users.users||[]).map(u=>`<tr><td>${u.email}</td><td>${u.name}</td><td>${u.account_name}</td><td><button class="btn-sm btn-danger" onclick="removeUser(${u.id})">Remove</button></td></tr>`).join('')}</tbody></table>
+<div style="margin-top:15px"><h4>Invite User</h4><div class="form-group"><input id="invite-email" placeholder="user@example.com"></div><button class="btn-sm" onclick="inviteUser()">Send Invite</button></div></div>`;
+}
+}
+
+// --- Contacts ---
+async function loadContacts(){
+const q=document.getElementById('filter-q')?.value||'';
+const tag=document.getElementById('filter-tag')?.value||'';
+const dnd=document.getElementById('filter-dnd')?.value||'';
+const d=await api(`/contacts?q=${q}&tag=${tag}&dnd=${dnd}`);
+document.getElementById('contacts-list').innerHTML=(d.contacts||[]).map(c=>`<tr><td><input type="checkbox" class="checkbox contact-check" value="${c.id}"></td><td style="cursor:pointer;color:var(--accent)" onclick="openContact(${c.id})">${c.name}</td><td>${c.phone}</td><td>${c.email}</td><td>${(c.tag_list||[]).map(t=>`<span class="tag" style="background:${t.color}20;color:${t.color}">${t.name}</span>`).join('')}</td><td>${c.source}</td><td><button class="btn-sm btn-secondary" onclick="openContact(${c.id})">View</button></td></tr>`).join('')||'<tr><td colspan="7" class="empty">No contacts yet</td></tr>';
+}
+
+function toggleAll(){const checked=document.getElementById('select-all').checked;document.querySelectorAll('.contact-check').forEach(el=>el.checked=checked)}
+
+function showAddContact(){
+document.getElementById('page-content').innerHTML=`<div class="card"><h3>Add Contact</h3>
+<div class="form-group"><label>Name</label><input id="nc-name"></div>
+<div class="form-group"><label>Phone</label><input id="nc-phone"></div>
+<div class="form-group"><label>Email</label><input id="nc-email"></div>
+<div class="form-group"><label>Tags (comma-separated)</label><input id="nc-tags" placeholder="lead, hot"></div>
+<div class="form-group"><label>Notes</label><textarea id="nc-notes" rows="3"></textarea></div>
+<button onclick="createContact()">Create Contact</button>
+<button class="btn-secondary" onclick="loadPage('contacts')">Cancel</button></div>`;
+}
+
+async function createContact(){
+const d={name:document.getElementById('nc-name').value,phone:document.getElementById('nc-phone').value,email:document.getElementById('nc-email').value,tags:document.getElementById('nc-tags').value,notes:document.getElementById('nc-notes').value};
+await api('/contacts',{method:'POST',body:JSON.stringify(d)});
+loadPage('contacts');
+}
+
+async function openContact(id){
+currentContactId=id;
+const d=await api(`/contacts/${id}`);
+document.getElementById('contact-modal-name').textContent=d.contact.name||d.contact.phone;
+document.getElementById('cd-phone').textContent=d.contact.phone;
+document.getElementById('cd-email').textContent=d.contact.email;
+document.getElementById('cd-source').textContent=d.contact.source;
+document.getElementById('cd-tags').innerHTML=(d.tags||[]).map(t=>`<span class="tag" style="background:${t.color}20;color:${t.color}">${t.name}</span>`).join('');
+document.getElementById('cd-dnd').textContent=d.contact.dnd?'Yes':'No';
+document.getElementById('cd-notes').innerHTML=(d.notes||[]).map(n=>`<div class="detail-item">${n.body}<div class="detail-label">${n.created_at.slice(0,16)}</div></div>`).join('')||'<div class="empty">No notes</div>';
+document.getElementById('cd-tasks').innerHTML=(d.tasks||[]).map(t=>`<div class="detail-item">${t.title}<div class="detail-label">Due: ${t.due_at||'No date'}</div></div>`).join('')||'<div class="empty">No tasks</div>';
+document.getElementById('cd-messages').innerHTML=(d.messages||[]).map(m=>`<div class="msg ${m.direction==='inbound'?'in':'out'}">${m.body}</div>`).join('')||'<div class="empty">No messages</div>';
+document.getElementById('cd-activity').innerHTML=(d.activity||[]).map(a=>`<div class="timeline-item"><div class="timeline-icon">${a.type==='note'?'📝':a.type==='task'?'✓':a.type==='dnd'?'🚫':'📱'}</div><div class="timeline-content"><div class="timeline-title">${a.detail}</div><div class="timeline-time">${a.created_at.slice(0,16)}</div></div></div>`).join('')||'<div class="empty">No activity</div>';
+document.getElementById('contact-modal').classList.add('show');
+}
+
+function showContactTab(tab){
+document.querySelectorAll('.contact-tab-content').forEach(el=>el.style.display='none');
+document.getElementById('contact-tab-'+tab).style.display='block';
+document.querySelectorAll('.tabs .tab').forEach(el=>el.classList.remove('active'));
+event.target.classList.add('active');
+}
+
+async function addNote(){
+const body=document.getElementById('cd-new-note').value.trim();
+if(!body)return;
+await api(`/contacts/${currentContactId}/notes`,{method:'POST',body:JSON.stringify({body})});
+document.getElementById('cd-new-note').value='';
+openContact(currentContactId);
+}
+
+async function addTask(){
+const title=document.getElementById('cd-new-task').value.trim();
+const due_at=document.getElementById('cd-task-due').value;
+if(!title)return;
+await api(`/contacts/${currentContactId}/tasks`,{method:'POST',body:JSON.stringify({title,due_at})});
+document.getElementById('cd-new-task').value='';
+openContact(currentContactId);
+}
+
+async function sendContactReply(){
+const body=document.getElementById('cd-reply').value.trim();
+if(!body)return;
+const d=await api(`/conversations/${currentConvId}/reply`,{method:'POST',body:JSON.stringify({body})});
+document.getElementById('cd-reply').value='';
+openContact(currentContactId);
+}
+
+async function bulkAction(action){
+const ids=[...document.querySelectorAll('.contact-check:checked')].map(el=>parseInt(el.value));
+if(!ids.length){alert('Select contacts first');return}
+if(action==='delete'){if(!confirm(`Delete ${ids.length} contacts?`))return;await api('/contacts/bulk',{method:'POST',body:JSON.stringify({action:'delete',contact_ids:ids})})}
+if(action==='add_tag'){const tag=prompt('Tag name:');if(!tag)return;await api('/contacts/bulk',{method:'POST',body:JSON.stringify({action:'add_tag',contact_ids:ids,tag})})}
+if(action==='dnd'){await api('/contacts/bulk',{method:'POST',body:JSON.stringify({action:'dnd',contact_ids:ids,dnd:1})})}
+loadContacts();
+}
+
+function exportContacts(){location.href='/api/contacts/export?api_key='+apiKey}
+
+async function importContacts(input){
+const file=input.files[0];if(!file)return;
+const formData=new FormData();formData.append('file',file);
+const r=await fetch('/api/contacts/import',{method:'POST',headers:{'X-API-Key':apiKey},body:formData});
+const d=await r.json();alert(`Imported ${d.imported} contacts`);loadContacts();
+}
+
+// --- Conversations ---
+async function openConv(id){
+currentConvId=id;
+const d=await api(`/conversations/${id}`);
+document.getElementById('conv-detail').style.display='block';
+document.getElementById('conv-name').textContent=d.conversation.name||d.conversation.phone;
+document.getElementById('conv-msgs').innerHTML=(d.messages||[]).map(m=>`<div class="msg ${m.direction==='inbound'?'in':'out'}">${m.body}</div>`).join('');
+document.getElementById('conv-msgs').scrollTop=document.getElementById('conv-msgs').scrollHeight;
+}
+
+async function sendReply(){
+const body=document.getElementById('conv-reply').value.trim();if(!body)return;
+await api(`/conversations/${currentConvId}/reply`,{method:'POST',body:JSON.stringify({body})});
+document.getElementById('conv-reply').value='';openConv(currentConvId);
+}
+
+// --- Campaigns ---
+async function loadCampaigns(){
+const d=await api('/campaigns');
+document.getElementById('campaigns-list').innerHTML=(d.campaigns||[]).map(c=>`<tr><td>${c.name}</td><td>${c.status}</td><td>${c.sent_count}</td><td>${c.reply_rate||0}%</td><td>${c.created_at.slice(0,10)}</td><td>${c.status==='draft'?`<button class="btn-sm" onclick="sendCampaign('${c.id}')">Send</button>`:''}</td></tr>`).join('')||'<tr><td colspan="6" class="empty">No campaigns yet</td></tr>';
+}
+
+function showNewCampaign(){
+api('/contacts').then(d=>{
+document.getElementById('camp-contacts').innerHTML=(d.contacts||[]).map(c=>`<option value="${c.id}">${c.name||c.phone}</option>`).join('');
+document.getElementById('campaign-modal').classList.add('show');
+});
+}
+
+async function createCampaign(){
+const d={name:document.getElementById('camp-name').value,message:document.getElementById('camp-msg').value,contact_ids:[...document.getElementById('camp-contacts').selectedOptions].map(o=>parseInt(o.value)),drip_size:parseInt(document.getElementById('camp-drip-size').value)||0,drip_interval:parseInt(document.getElementById('camp-drip-interval').value)||0};
+await api('/campaigns',{method:'POST',body:JSON.stringify(d)});
+closeModal('campaign-modal');loadCampaigns();
+}
+
+async function sendCampaign(id){if(confirm('Send this campaign?')){await api(`/campaigns/${id}/send`,{method:'POST'});loadCampaigns()}}
+
+// --- Workflows ---
+async function loadWorkflows(){
+const d=await api('/workflows');
+document.getElementById('workflows-list').innerHTML=(d.workflows||[]).map(w=>`<tr><td>${w.name}</td><td>${w.trigger_type}</td><td>${w.status}</td><td>${w.enrollment_count}</td><td><button class="btn-sm btn-secondary" onclick="editWorkflow('${w.id}')">Edit</button> ${w.status==='draft'?`<button class="btn-sm btn-success" onclick="publishWorkflow('${w.id}')">Publish</button>`:''} <button class="btn-sm btn-secondary" onclick="viewWorkflowLogs('${w.id}')">Logs</button></td></tr>`).join('')||'<tr><td colspan="5" class="empty">No workflows yet</td></tr>';
+}
+
+function showWorkflowBuilder(){
+editingWorkflowId=null;wfSteps=[];
+document.getElementById('wf-name').value='';
+document.getElementById('wf-trigger').value='contact_created';
+document.getElementById('wf-steps').innerHTML='';
+document.getElementById('wf-modal').classList.add('show');
+}
+
+function closeWorkflowBuilder(){document.getElementById('wf-modal').classList.remove('show')}
+
+function updateTriggerConfig(){
+const trigger=document.getElementById('wf-trigger').value;
+const config=document.getElementById('wf-trigger-config');
+if(trigger==='form_submitted'){
+config.innerHTML='<label>Form (optional)</label><input id="wf-trigger-form" placeholder="Leave blank for any form">';
+}else if(trigger==='tag_added'){
+config.innerHTML='<label>Tag name</label><input id="wf-trigger-tag" placeholder="e.g. appointment-booked">';
+}else{
+config.innerHTML='';
+}
+}
+
+function addStep(type){
+const step={action:type,config:{}};
+wfSteps.push(step);
+renderSteps();
+}
+
+function removeStep(i){wfSteps.splice(i,1);renderSteps()}
+function moveStep(i,dir){if(dir===-1&&i>0){[wfSteps[i],wfSteps[i-1]]=[wfSteps[i-1],wfSteps[i]]}else if(dir===1&&i<wfSteps.length-1){[wfSteps[i],wfSteps[i+1]]=[wfSteps[i+1],wfSteps[i]]}renderSteps()}
+
+function renderSteps(){
+const container=document.getElementById('wf-steps');
+container.innerHTML=wfSteps.map((step,i)=>{
+const num=i+1;
+let configHtml='';
+if(step.action==='send_sms'){configHtml=`<div class="form-group"><label>Message</label><textarea onchange="wfSteps[${i}].config.message=this.value" placeholder="Hi {first_name}, ...">${step.config.message||''}</textarea></div>`}
+if(step.action==='send_email'){configHtml=`<div class="form-group"><label>Subject</label><input onchange="wfSteps[${i}].config.subject=this.value" value="${step.config.subject||''}"></div><div class="form-group"><label>Body</label><textarea onchange="wfSteps[${i}].config.body=this.value">${step.config.body||''}</textarea></div>`}
+if(step.action==='wait'){configHtml=`<div class="form-group"><label>Minutes</label><input type="number" onchange="wfSteps[${i}].config.minutes=parseInt(this.value)" value="${step.config.minutes||60}"></div>`}
+if(step.action==='add_tag'||step.action==='remove_tag'){configHtml=`<div class="form-group"><label>Tag name</label><input onchange="wfSteps[${i}].config.tag=this.value" value="${step.config.tag||''}"></div>`}
+if(step.action==='condition'){configHtml=`<div class="form-group"><label>Field</label><input onchange="wfSteps[${i}].config.field=this.value" value="${step.config.field||'tags'}"></div><div class="form-group"><label>Operator</label><select onchange="wfSteps[${i}].config.operator=this.value"><option value="equals">Equals</option><option value="not_equals">Not Equals</option><option value="contains">Contains</option><option value="not_contains">Not Contains</option><option value="is_empty">Is Empty</option><option value="is_not_empty">Is Not Empty</option></select></div><div class="form-group"><label>Value</label><input onchange="wfSteps[${i}].config.value=this.value" value="${step.config.value||''}"></div>`}
+if(step.action==='ai_reply'){configHtml=`<p style="color:var(--muted);font-size:13px">Uses your AI settings from Settings page</p>`}
+if(step.action==='webhook'){configHtml=`<div class="form-group"><label>Webhook URL</label><input onchange="wfSteps[${i}].config.url=this.value" value="${step.config.url||''}"></div>`}
+return `<div class="step-item"><div class="step-num">${num}</div><div class="step-actions"><button onclick="moveStep(${i},-1)">↑</button><button onclick="moveStep(${i},1)">↓</button><button onclick="removeStep(${i})">✕</button></div><div class="step-type">${step.action}</div>${configHtml}</div>`;
+}).join('');
+}
+
+async function saveWorkflow(status){
+const name=document.getElementById('wf-name').value.trim();
+if(!name){alert('Enter a workflow name');return}
+const trigger_type=document.getElementById('wf-trigger').value;
+const trigger_config={};
+if(trigger_type==='form_submitted'){const form=document.getElementById('wf-trigger-form')?.value;if(form)trigger_config.form_key=form}
+if(trigger_type==='tag_added'){const tag=document.getElementById('wf-trigger-tag')?.value;if(tag)trigger_config.tag=tag}
+const d={name,trigger_type,trigger_config,steps:wfSteps,status};
+if(editingWorkflowId){
+await api(`/workflows/${editingWorkflowId}`,{method:'PATCH',body:JSON.stringify(d)});
+}else{
+await api('/workflows',{method:'POST',body:JSON.stringify(d)});
+}
+closeModal('wf-modal');loadWorkflows();
+}
+
+async function publishWorkflow(id){await api(`/workflows/${id}`,{method:'PATCH',body:JSON.stringify({status:'published'})});loadWorkflows()}
+
+async function editWorkflow(id){
+const d=await api('/workflows');
+const wf=d.workflows.find(w=>w.id===id);
+if(!wf)return;
+editingWorkflowId=id;
+document.getElementById('wf-name').value=wf.name;
+document.getElementById('wf-trigger').value=wf.trigger_type;
+wfSteps=JSON.parse(wf.steps||'[]');
+updateTriggerConfig();
+renderSteps();
+document.getElementById('wf-modal').classList.add('show');
+}
+
+async function viewWorkflowLogs(id){
+const d=await api(`/workflows/${id}/logs`);
+alert((d.logs||[]).map(l=>`${l.executed_at}: ${l.action_type} — ${l.status} — ${l.detail}`).join('\n')||'No logs yet');
+}
+
+function useTemplate(name){
+const templates={'Welcome Sequence':{trigger_type:'contact_created',steps:[{action:'send_sms',config:{message:"Hi {first_name}! Thanks for reaching out. We'll be in touch soon."}},{action:'wait',config:{minutes:1440}},{action:'send_sms',config:{message:"Hi {first_name}, just checking in. Do you have any questions?"}}]},'Form Follow-Up':{trigger_type:'form_submitted',steps:[{action:'send_sms',config:{message:"Thanks for your inquiry! We'll get back to you within 24 hours."}},{action:'wait',config:{minutes:60}},{action:'send_sms',config:{message:"Hi {first_name}, following up on your form submission. Can we help?"}}]}};
+const t=templates[name];
+if(!t)return;
+document.getElementById('wf-name').value=name;
+document.getElementById('wf-trigger').value=t.trigger_type;
+wfSteps=t.steps;
+updateTriggerConfig();renderSteps();
+document.getElementById('wf-modal').classList.add('show');
+}
+
+// --- Forms ---
+function showNewForm(){document.getElementById('form-modal').classList.add('show')}
+
+async function createForm(){
+const d={name:document.getElementById('form-name').value,auto_reply:document.getElementById('form-reply').value};
+const r=await api('/forms',{method:'POST',body:JSON.stringify(d)});
+document.getElementById('form-result').style.display='block';
+document.getElementById('form-url').textContent=r.url;
+}
+
+// --- Sub-Accounts ---
+function showNewAccount(){document.getElementById('account-modal').classList.add('show')}
+
+async function createSubAccount(){
+const d={name:document.getElementById('sub-name').value,twilio_sid:document.getElementById('sub-twilio-sid').value,twilio_token:document.getElementById('sub-twilio-token').value,twilio_phone:document.getElementById('sub-twilio-phone').value};
+await api('/accounts',{method:'POST',body:JSON.stringify(d)});
+closeModal('account-modal');loadAccount();
+}
+
+// --- Settings ---
+async function saveTwilio(){
+const d={twilio_sid:document.getElementById('set-twilio-sid').value,twilio_token:document.getElementById('set-twilio-token').value,twilio_phone:document.getElementById('set-twilio-phone').value};
+await api('/settings/ai',{method:'PATCH',body:JSON.stringify(d)});alert('Twilio settings saved');
+}
+
+async function saveAI(){
+const d={ai_provider:document.getElementById('ai-provider').value,ai_key:document.getElementById('ai-key').value,ai_model:document.getElementById('ai-model').value,ai_prompt:document.getElementById('ai-prompt').value,ai_enabled:document.getElementById('ai-enabled').checked?1:0};
+await api('/settings/ai',{method:'PATCH',body:JSON.stringify(d)});alert('AI settings saved');
+}
+
+async function inviteUser(){
+const email=document.getElementById('invite-email').value.trim();
+if(!email)return;
+await api('/users',{method:'POST',body:JSON.stringify({email})});
+alert('User invited');loadPage('settings');
+}
+
+async function removeUser(id){
+if(!confirm('Remove this user?'))return;
+await api(`/users/${id}`,{method:'DELETE'});loadPage('settings');
+}
+
+loadAccount();loadPage('dashboard');
+</script>
+</body>
+</html>
