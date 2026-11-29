@@ -1177,20 +1177,59 @@ function setBusiness(s) {
   <div class="fg"><label>Timezone (used for {{right_now.*}} and task due dates)</label><select id="sb-tz">${[...new Set([s.timezone, ...TZS])].map((t) => `<option ${t === s.timezone ? 'selected' : ''}>${esc(t)}</option>`).join('')}</select></div>
   <button onclick="saveSettings({name:$('#sb-name').value,business_email:$('#sb-email').value,business_phone:$('#sb-phone').value,business_website:$('#sb-web').value,business_address:$('#sb-addr').value,timezone:$('#sb-tz').value})">Save</button></div>`;
 }
+const SMS_PROVIDERS = [['twilio', 'Twilio', 'sms'], ['sendivo', 'Sendivo', 'send'], ['webhook', 'Custom webhook', 'link']];
 function setPhone(s) {
-  $('#set-body').innerHTML = `<div class="card" style="max-width:760px"><div class="card-head"><h3>Twilio</h3>${s.sms_provider ? `<span class="pill st-completed">Connected: ${esc(s.sms_provider)}</span>` : '<span class="pill st-paused">Not connected</span>'}</div>
-  <div class="grid2"><div class="fg"><label>Account SID</label><input id="sp-sid" value="${esc(s.twilio_sid)}" placeholder="AC…"></div><div class="fg"><label>Auth token</label><input id="sp-token" type="password" placeholder="${s.twilio_token_set ? esc(s.twilio_token_masked) + ' (saved — leave blank to keep)' : 'Paste auth token'}"></div></div>
-  <div class="fg"><label>Twilio phone number</label><input id="sp-phone" value="${esc(s.twilio_phone)}" placeholder="+15551234567"></div>
-  <div class="row"><button onclick="savePhone()">Save</button></div>
-  <div class="section-title">Receive replies</div><p class="small muted" style="margin-bottom:6px">In Twilio → Phone Numbers → your number → Messaging → "A message comes in", set Webhook (HTTP POST) to:</p><div class="code-box">${esc(s.inbound_sms_webhook)}</div>
-  <div class="section-title">Send a test SMS</div><div class="row"><input id="sp-test" placeholder="Your cell, e.g. 555-123-4567" style="max-width:260px"><button class="btn-sec" onclick="testSms(this)">Send test</button></div></div>
-  <div class="card" style="max-width:760px"><h3>Default form auto-reply</h3><p class="muted small" style="margin-bottom:10px">Used for forms that don't have their own auto-reply.</p>${composer('sp-ar', s.auto_reply || '', { rows: 2 })}<label class="check" style="margin:10px 0"><input type="checkbox" id="sp-are" ${s.auto_reply_enabled ? 'checked' : ''}> Enabled</label><button onclick="saveSettings({auto_reply:$('#sp-ar').value,auto_reply_enabled:$('#sp-are').checked?1:0})">Save</button></div>
-  <div class="card" style="max-width:760px"><h3>Other providers</h3><p class="muted small" style="margin-bottom:10px">Used only when Twilio isn't configured.</p>
-  <div class="fg"><label>Generic SMS webhook (we POST {"to","body"})</label><input id="sp-wh" value="${esc(s.sms_webhook_url)}" placeholder="https://…"></div>
-  <div class="hint" style="margin-bottom:10px">Inbound for non-Twilio providers: POST {"from","body"} to <span class="mono">${esc(s.generic_inbound_webhook)}</span></div>
-  <button onclick="saveSettings({sms_webhook_url:$('#sp-wh').value})">Save</button></div>`;
+  const active = s.sms_provider || '';
+  const pick = SP.view || s.sms_provider_choice || active || 'twilio';
+  SP.view = pick;
+  const configured = { twilio: !!(s.twilio_sid && s.twilio_token_set && s.twilio_phone), sendivo: !!s.sendivo_key_set, webhook: !!s.sms_webhook_url };
+  const card = ([k, l, icon]) => `<button class="sms-prov ${pick === k ? 'on' : ''}" onclick="SP.view='${k}';setPhone(S.settings)"><span class="tl-ico">${ic(icon)}</span><span class="grow" style="text-align:left"><b>${l}</b><span class="small muted" style="display:block">${active === k ? 'Sending texts' : configured[k] ? 'Configured' : 'Not set up'}</span></span>${active === k ? ic('check') : ''}</button>`;
+  let body = '';
+  if (pick === 'twilio') body = `<div class="grid2"><div class="fg"><label>Account SID</label><input id="sp-sid" value="${esc(s.twilio_sid)}" placeholder="AC…"></div><div class="fg"><label>Auth token</label><input id="sp-token" type="password" placeholder="${s.twilio_token_set ? esc(s.twilio_token_masked) + ' (saved — leave blank to keep)' : 'Paste auth token'}"></div></div>
+    <div class="fg"><label>Twilio phone number</label><input id="sp-phone" value="${esc(s.twilio_phone)}" placeholder="+15551234567"></div>
+    <div class="row"><button onclick="savePhone('twilio')">Save & use Twilio</button></div>
+    <div class="section-title">Receive replies</div><p class="small muted" style="margin-bottom:6px">In Twilio → Phone Numbers → your number → Messaging → "A message comes in", set Webhook (HTTP POST) to:</p><div class="code-box">${esc(s.inbound_sms_webhook)}</div>`;
+  if (pick === 'sendivo') body = `<p class="muted small" style="margin-bottom:12px">Send through <a href="https://sendivo.io" target="_blank">Sendivo</a> with your API key. Create one in your Sendivo dashboard (it starts with <span class="mono">sdk_</span>).</p>
+    <div class="fg"><label>Sendivo API key</label><div class="row" style="flex-wrap:nowrap"><input id="sp-skey" type="password" class="grow" autocomplete="off" placeholder="${s.sendivo_key_set ? esc(s.sendivo_key_masked) + ' (saved — leave blank to keep)' : 'sdk_…'}"><button class="btn-sec" onclick="sendivoTest(this)">${ic('refresh')}Test connection</button></div><div id="sp-stest" class="hint"></div></div>
+    <div class="fg"><label>Send from number</label><div id="sp-sfrom-wrap"><input id="sp-sfrom" value="${esc(s.sendivo_from)}" placeholder="Leave blank to use your Sendivo default number"></div><div class="hint">Click <b>Test connection</b> to pick from the numbers on your Sendivo account.</div></div>
+    <details style="margin-bottom:12px"><summary class="small muted" style="cursor:pointer">Advanced</summary><div class="fg" style="margin-top:8px"><label>API base URL</label><input id="sp-sbase" value="${esc(s.sendivo_base)}" placeholder="https://app.sendivo.io/api/v1"></div></details>
+    <div class="row"><button onclick="savePhone('sendivo')">Save & use Sendivo</button>${s.sendivo_key_set ? `<button class="btn-sec" onclick="if(confirm('Remove the saved Sendivo key?'))saveSettings({sendivo_key:'__clear__',sms_provider:''},'Sendivo key removed').then(()=>setPhone(S.settings))">Remove key</button>` : ''}</div>
+    <div class="section-title">Receive replies</div><p class="small muted" style="margin-bottom:6px">In Sendivo, add a webhook for <b>incoming messages</b> pointing to this URL so replies, STOP opt-outs and AI auto-replies work:</p><div class="row" style="flex-wrap:nowrap"><div class="code-box grow">${esc(s.sendivo_inbound_webhook)}</div><button class="btn-sec btn-sm" onclick="navigator.clipboard.writeText(${esc(JSON.stringify(s.sendivo_inbound_webhook))}).then(()=>toast('Webhook URL copied'))">${ic('copy')}Copy</button></div>
+    <div class="hint">This link contains this sub-account's private key — only paste it into Sendivo.</div>`;
+  if (pick === 'webhook') body = `<p class="muted small" style="margin-bottom:10px">For any other SMS gateway (Zapier, Make, your own server). We POST <span class="mono">{"to","body"}</span> to your URL.</p>
+    <div class="fg"><label>Outbound webhook URL</label><input id="sp-wh" value="${esc(s.sms_webhook_url)}" placeholder="https://…"></div>
+    <div class="row"><button onclick="savePhone('webhook')">Save & use webhook</button></div>
+    <div class="section-title">Receive replies</div><p class="small muted" style="margin-bottom:6px">POST <span class="mono">{"from","body"}</span> (JSON or form) to:</p><div class="code-box">${esc(s.generic_inbound_webhook)}</div>`;
+  $('#set-body').innerHTML = `<div class="card" style="max-width:820px"><div class="card-head"><h3>SMS provider</h3>${active ? `<span class="pill st-completed">Sending with ${esc(SMS_PROVIDERS.find((p) => p[0] === active)?.[1] || active)}</span>` : '<span class="pill st-paused">Not connected</span>'}</div>
+    <p class="muted small" style="margin-bottom:12px">Pick who sends this sub-account's texts. Each sub-account can use a different provider.</p>
+    <div class="sms-provs">${SMS_PROVIDERS.map(card).join('')}</div>
+    <div style="margin-top:16px">${body}</div>
+    <div class="section-title">Send a test SMS</div><div class="row"><input id="sp-test" placeholder="Your cell, e.g. 555-123-4567" style="max-width:260px"><button class="btn-sec" onclick="testSms(this)">Send test</button>${active ? `<span class="small muted">sends with ${esc(SMS_PROVIDERS.find((p) => p[0] === active)?.[1] || active)}</span>` : ''}</div></div>
+  <div class="card" style="max-width:820px"><h3>Default form auto-reply</h3><p class="muted small" style="margin-bottom:10px">Used for forms that don't have their own auto-reply.</p>${composer('sp-ar', s.auto_reply || '', { rows: 2 })}<label class="check" style="margin:10px 0"><input type="checkbox" id="sp-are" ${s.auto_reply_enabled ? 'checked' : ''}> Enabled</label><button onclick="saveSettings({auto_reply:$('#sp-ar').value,auto_reply_enabled:$('#sp-are').checked?1:0})">Save</button></div>`;
 }
-async function savePhone() { await saveSettings({ twilio_sid: $('#sp-sid').value, twilio_token: $('#sp-token').value, twilio_phone: $('#sp-phone').value }, 'Phone settings saved'); setPhone(S.settings); }
+const SP = { view: '' };
+async function savePhone(kind) {
+  let body;
+  if (kind === 'twilio') body = { twilio_sid: $('#sp-sid').value, twilio_token: $('#sp-token').value, twilio_phone: $('#sp-phone').value, sms_provider: 'twilio' };
+  if (kind === 'sendivo') {
+    const key = $('#sp-skey').value.trim();
+    if (!key && !S.settings.sendivo_key_set) return toast('Paste your Sendivo API key', 'err');
+    body = { sendivo_key: key, sendivo_from: $('#sp-sfrom').value, sendivo_base: $('#sp-sbase').value, sms_provider: 'sendivo' };
+  }
+  if (kind === 'webhook') { if (!$('#sp-wh').value.trim()) return toast('Enter the webhook URL', 'err'); body = { sms_webhook_url: $('#sp-wh').value, sms_provider: 'webhook' }; }
+  const r = await saveSettings(body, 'SMS provider saved');
+  if (r) { SP.view = kind; setPhone(S.settings); }
+}
+async function sendivoTest(btn) {
+  btn.disabled = true; $('#sp-stest').textContent = 'Checking…';
+  try {
+    const d = await post('/settings/sendivo/test', { key: $('#sp-skey').value.trim(), base: $('#sp-sbase').value.trim() });
+    const cur = $('#sp-sfrom').value;
+    $('#sp-stest').innerHTML = `<span style="color:var(--ok)">✓ Key works.</span> ${d.numbers.length ? `${d.numbers.length} number${d.numbers.length === 1 ? '' : 's'} found.` : 'No phone numbers on this Sendivo account yet — Sendivo will use your default.'}`;
+    if (d.numbers.length) $('#sp-sfrom-wrap').innerHTML = `<select id="sp-sfrom"><option value="">Sendivo default number</option>${d.numbers.map((n) => `<option value="${esc(n.phone)}" ${n.phone === cur ? 'selected' : ''}>${esc(fmtPhone(n.phone))}${n.label ? ' — ' + esc(n.label) : ''}${n.active ? '' : ' (inactive)'}</option>`).join('')}</select>`;
+  } catch (e) { $('#sp-stest').innerHTML = `<span style="color:var(--danger)">${esc(e.message)}</span>`; }
+  btn.disabled = false;
+}
 async function testSms(btn) { btn.disabled = true; await act(() => post('/settings/test-sms', { to: $('#sp-test').value }), 'Test message sent'); btn.disabled = false; }
 function setAI(s) {
   $('#set-body').innerHTML = `<div class="card" style="max-width:760px"><h3>AI auto-reply</h3><p class="muted small" style="margin-bottom:12px">When enabled, inbound texts get an automatic AI reply (not for STOP/START or DND contacts). You can also use the "AI reply" workflow step instead.</p>

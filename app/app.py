@@ -195,6 +195,7 @@ MIGRATION_COLUMNS = {
         'business_address': "TEXT DEFAULT ''",
         'business_website': "TEXT DEFAULT ''",
         'timezone': "TEXT DEFAULT 'America/New_York'",
+        'sms_provider': "TEXT DEFAULT ''", 'sendivo_from': "TEXT DEFAULT ''",
     },
     'users': {'last_login_at': "TEXT DEFAULT ''"},
     'login_codes': {'attempts': 'INTEGER DEFAULT 0'},
@@ -856,7 +857,7 @@ def build_merge_context(c, account, contact=None, user=None):
     if account is not None:
         a = dict(account)
         ctx['location.name'] = a.get('name') or ''
-        ctx['location.phone'] = a.get('business_phone') or a.get('twilio_phone') or ''
+        ctx['location.phone'] = a.get('business_phone') or (a.get('sendivo_from') if a.get('sms_provider') == 'sendivo' else '') or a.get('twilio_phone') or a.get('sendivo_from') or ''
         ctx['location.email'] = a.get('business_email') or ''
         ctx['location.address'] = a.get('business_address') or ''
         ctx['location.full_address'] = a.get('business_address') or ''
@@ -1039,7 +1040,10 @@ def needs_setup():
 def _resp_error(r):
     try:
         j = r.json()
-        return str(j.get('message') or j.get('error') or j)[:300]
+        e = j.get('error') if isinstance(j, dict) else None
+        if isinstance(e, dict):
+            return str(e.get('message') or e.get('code') or e)[:300]
+        return str(j.get('message') or e or j)[:300]
     except Exception:
         return f'HTTP {r.status_code}: {r.text[:200]}'
 
@@ -1054,14 +1058,65 @@ class TwilioSMS:
         return (True, '') if r.ok else (False, _resp_error(r))
 
 
+SENDIVO_BASE = 'https://app.sendivo.io/api/v1'
+
+
+def _sendivo_http(method, url, **kw):
+    """Single HTTP entry point for Sendivo (patched in tests)."""
+    kw.setdefault('timeout', 30)
+    return requests.request(method, url, **kw)
+
+
 class SendivoSMS:
-    def __init__(self, key, base_url):
+    """Sendivo REST API: POST /sms {to, message, from?} with `Authorization: Bearer sdk_…`."""
+    def __init__(self, key, base_url='', from_phone=''):
         self.key = key
-        self.base_url = base_url or 'https://app.sendivo.io/api/v1'
+        self.base_url = (base_url or SENDIVO_BASE).rstrip('/')
+        self.from_phone = from_phone
 
     def send(self, to, body):
-        r = requests.post(f'{self.base_url}/sms', headers={'Authorization': f'Bearer {self.key}'}, json={'to': to, 'message': body}, timeout=30)
-        return (True, '') if r.ok else (False, _resp_error(r))
+        payload = {'to': to, 'message': body}
+        if self.from_phone:
+            payload['from'] = self.from_phone
+        r = _sendivo_http('POST', f'{self.base_url}/sms', headers={'Authorization': f'Bearer {self.key}', 'Accept': 'application/json'}, json=payload)
+        try:
+            j = r.json()
+        except Exception:
+            j = {}
+        if r.ok and not (isinstance(j, dict) and j.get('success') is False):
+            return True, ''
+        return False, _resp_error(r)
+
+
+def sendivo_numbers(key, base_url=''):
+    """Validate a Sendivo key and list its phone numbers. Returns (ok, numbers|error)."""
+    r = _sendivo_http('GET', f'{(base_url or SENDIVO_BASE).rstrip("/")}/phone-numbers', headers={'Authorization': f'Bearer {key}', 'Accept': 'application/json'}, timeout=20)
+    try:
+        j = r.json()
+    except Exception:
+        j = {}
+    if not r.ok or (isinstance(j, dict) and j.get('success') is False):
+        return False, _resp_error(r)
+    items = j
+    for _ in range(3):  # unwrap {data: {...}} / {data: [...]} / {phone_numbers: [...]}
+        if isinstance(items, dict):
+            items = next((items[k] for k in ('data', 'phone_numbers', 'numbers', 'items', 'results') if k in items), items)
+    out = []
+    for it in items if isinstance(items, list) else []:
+        if isinstance(it, str):
+            num, label, active = it, '', True
+        elif isinstance(it, dict):
+            num = it.get('phone_number') or it.get('number') or it.get('phone') or it.get('e164') or ''
+            camp = it.get('campaign') if isinstance(it.get('campaign'), dict) else {}
+            label = it.get('friendly_name') or it.get('name') or camp.get('name') or ''
+            st = str(it.get('status') or it.get('messaging_status') or '').lower()
+            active = st in ('', 'active', 'enabled', 'assigned', 'ready', 'approved')
+        else:
+            continue
+        p = normalize_phone(str(num))
+        if p:
+            out.append({'phone': p, 'label': str(label or ''), 'active': active})
+    return True, out
 
 
 class WebhookSMS:
@@ -1073,12 +1128,30 @@ class WebhookSMS:
         return (True, '') if r.ok else (False, _resp_error(r))
 
 
+def _acct(account, k):
+    try:
+        return account[k] or ''
+    except (IndexError, KeyError):
+        return ''
+
+
+def sms_provider_name(account):
+    """Which provider sends for this account: the explicit choice if it's configured, else the first configured one."""
+    ok = {'twilio': bool(_acct(account, 'twilio_sid') and _acct(account, 'twilio_token') and _acct(account, 'twilio_phone')),
+          'sendivo': bool(_acct(account, 'sendivo_key')), 'webhook': bool(_acct(account, 'sms_webhook_url'))}
+    choice = _acct(account, 'sms_provider')
+    if choice in ok and ok[choice]:
+        return choice
+    return next((k for k in ('twilio', 'sendivo', 'webhook') if ok[k]), '')
+
+
 def get_sms_provider(account):
-    if account['twilio_sid'] and account['twilio_token'] and account['twilio_phone']:
+    name = sms_provider_name(account)
+    if name == 'twilio':
         return TwilioSMS(account['twilio_sid'], account['twilio_token'], account['twilio_phone'])
-    if account['sendivo_key']:
-        return SendivoSMS(account['sendivo_key'], account['sendivo_base'])
-    if account['sms_webhook_url']:
+    if name == 'sendivo':
+        return SendivoSMS(account['sendivo_key'], _acct(account, 'sendivo_base'), _acct(account, 'sendivo_from'))
+    if name == 'webhook':
         return WebhookSMS(account['sms_webhook_url'])
     return None
 
@@ -2240,12 +2313,14 @@ def me():
 @require_auth
 def get_settings():
     a = g.account
-    provider = 'twilio' if (a['twilio_sid'] and a['twilio_token'] and a['twilio_phone']) else ('sendivo' if a['sendivo_key'] else ('webhook' if a['sms_webhook_url'] else ''))
+    provider = sms_provider_name(a)
     return jsonify({
         'name': a['name'], 'business_email': a['business_email'], 'business_phone': a['business_phone'], 'business_address': a['business_address'],
         'business_website': a['business_website'], 'timezone': a['timezone'] or 'America/New_York',
         'twilio_sid': a['twilio_sid'], 'twilio_token_set': bool(a['twilio_token']), 'twilio_token_masked': mask(a['twilio_token']), 'twilio_phone': a['twilio_phone'],
-        'sendivo_key_set': bool(a['sendivo_key']), 'sendivo_base': a['sendivo_base'], 'sms_webhook_url': a['sms_webhook_url'],
+        'sendivo_key_set': bool(a['sendivo_key']), 'sendivo_key_masked': mask(a['sendivo_key']), 'sendivo_base': a['sendivo_base'], 'sendivo_from': a['sendivo_from'],
+        'sms_provider_choice': a['sms_provider'] or '', 'sendivo_inbound_webhook': base_url() + '/webhooks/sms/sendivo/' + a['api_key'],
+        'sms_webhook_url': a['sms_webhook_url'],
         'auto_reply': a['auto_reply'], 'auto_reply_enabled': bool(a['auto_reply_enabled']),
         'ai_provider': a['ai_provider'] or 'openai', 'ai_key_set': bool(a['ai_key']), 'ai_key_masked': mask(a['ai_key']), 'ai_model': a['ai_model'],
         'ai_prompt': a['ai_prompt'], 'ai_enabled': bool(a['ai_enabled']),
@@ -2255,7 +2330,7 @@ def get_settings():
 
 
 SETTINGS_FIELDS = ['name', 'business_email', 'business_phone', 'business_address', 'business_website', 'timezone', 'twilio_sid', 'twilio_token', 'twilio_phone',
-                   'sendivo_key', 'sendivo_base', 'sms_webhook_url', 'auto_reply', 'auto_reply_enabled', 'ai_provider', 'ai_key', 'ai_model', 'ai_prompt', 'ai_enabled']
+                   'sendivo_key', 'sendivo_base', 'sendivo_from', 'sms_provider', 'sms_webhook_url', 'auto_reply', 'auto_reply_enabled', 'ai_provider', 'ai_key', 'ai_model', 'ai_prompt', 'ai_enabled']
 SECRET_FIELDS = {'twilio_token', 'sendivo_key', 'ai_key'}
 
 
@@ -2280,6 +2355,15 @@ def save_settings(d):
             if not p:
                 raise ValueError('Twilio phone must be a valid number, e.g. +15551234567')
             v = p
+        if k == 'sendivo_from' and v:
+            p = normalize_phone(v)
+            if not p:
+                raise ValueError('Sendivo "from" number must be a valid phone number')
+            v = p
+        if k == 'sms_provider' and v not in ('', 'twilio', 'sendivo', 'webhook'):
+            raise ValueError('SMS provider must be twilio, sendivo or webhook')
+        if k == 'sendivo_base' and v and not v.startswith('https://'):
+            raise ValueError('Sendivo API URL must start with https://')
         if k == 'twilio_sid' and v and not v.startswith('AC'):
             raise ValueError('Twilio Account SID starts with "AC"')
         if k == 'business_email' and v and not EMAIL_RE.match(v):
@@ -3981,6 +4065,50 @@ def twilio_signature_ok(auth_token):
     return False
 
 
+INBOUND_FROM_KEYS = ('from', 'From', 'from_number', 'from_phone', 'fromNumber', 'sender', 'sender_phone', 'phone', 'phone_number', 'contact_phone', 'msisdn', 'source')
+INBOUND_BODY_KEYS = ('body', 'Body', 'message', 'text', 'content', 'message_body', 'msg', 'sms')
+
+
+def parse_inbound_payload(d, depth=0):
+    """Tolerant inbound-SMS parser for provider webhooks: finds the sender phone and text in flat or nested JSON."""
+    phone, body = '', ''
+    if not isinstance(d, dict) or depth > 3:
+        return phone, body
+    for k in INBOUND_FROM_KEYS:
+        v = d.get(k)
+        if isinstance(v, dict):
+            v = v.get('phone_number') or v.get('phone') or v.get('number') or ''
+        if isinstance(v, (str, int)) and normalize_phone(str(v)):
+            phone = normalize_phone(str(v))
+            break
+    for k in INBOUND_BODY_KEYS:
+        v = d.get(k)
+        if isinstance(v, str) and v.strip():
+            body = v
+            break
+    if not phone or not body:
+        for k in ('data', 'payload', 'message', 'sms', 'object', 'event', 'contact'):
+            if isinstance(d.get(k), dict):
+                p2, b2 = parse_inbound_payload(d[k], depth + 1)
+                phone, body = phone or p2, body or b2
+            if phone and body:
+                break
+    return phone, body
+
+
+def inbound_is_status_event(d):
+    """True for delivery/status callbacks (not customer replies), judged by event/type/direction words."""
+    if not isinstance(d, dict):
+        return False
+    parts = [d.get(k) for k in ('event', 'type', 'event_type', 'direction', 'status')]
+    if isinstance(d.get('data'), dict):
+        parts += [d['data'].get(k) for k in ('event', 'type', 'event_type', 'direction')]
+    words = set(re.findall(r'[a-z]+', ' '.join(str(p) for p in parts if isinstance(p, (str, int))).lower()))
+    if words & {'inbound', 'incoming', 'received', 'reply', 'replied', 'mo'}:
+        return False
+    return bool(words & {'status', 'delivered', 'delivery', 'sent', 'outbound', 'failed', 'undelivered', 'queued', 'dlr'})
+
+
 @app.post('/webhooks/sms/inbound/<api_key>')
 def generic_inbound(api_key):
     """Inbound SMS for non-Twilio providers: POST {from, body} (JSON or form)."""
@@ -3990,11 +4118,49 @@ def generic_inbound(api_key):
     c.close()
     if not acct:
         return err('Unknown account', 404)
-    phone = normalize_phone(d.get('from') or d.get('From') or d.get('phone') or '')
-    body = str(d.get('body') or d.get('Body') or d.get('message') or '')
+    phone, body = parse_inbound_payload(d)
     if not phone:
         return err('"from" must be a valid phone number')
     return jsonify({'ok': True, 'contact_id': handle_inbound_sms(acct, phone, body)})
+
+
+@app.post('/webhooks/sms/sendivo/<api_key>')
+def sendivo_inbound(api_key):
+    """Sendivo webhook: inbound replies create/advance the conversation; delivery-status events are acknowledged and ignored."""
+    d = request.get_json(silent=True) or request.form.to_dict()
+    c = db()
+    acct = c.execute('SELECT * FROM accounts WHERE api_key=? AND active=1', (api_key,)).fetchone()
+    c.close()
+    if not acct:
+        return err('Unknown account', 404)
+    if inbound_is_status_event(d):
+        return jsonify({'ok': True, 'ignored': 'status event'})
+    phone, body = parse_inbound_payload(d)
+    if not phone:
+        print(f'[SENDIVO] Inbound webhook without a sender phone for account {acct["id"]}: {str(d)[:300]}')
+        return jsonify({'ok': True, 'ignored': 'no sender phone'})
+    if acct['sendivo_from'] and phone == acct['sendivo_from']:
+        return jsonify({'ok': True, 'ignored': 'own number'})
+    return jsonify({'ok': True, 'contact_id': handle_inbound_sms(acct, phone, body)})
+
+
+@app.post('/api/settings/sendivo/test')
+@require_auth
+def sendivo_test():
+    """Check a Sendivo API key (the one typed in, or the saved one) and return its phone numbers."""
+    d = req_json()
+    key = str(d.get('key') or '').strip()
+    if not key or key.startswith('•'):
+        key = g.account['sendivo_key']
+    if not key:
+        return err('Paste your Sendivo API key first')
+    try:
+        ok, res = sendivo_numbers(key, str(d.get('base') or g.account['sendivo_base'] or ''))
+    except requests.RequestException as e:
+        return err(f'Could not reach Sendivo: {e}', 502)
+    if not ok:
+        return err(f'Sendivo rejected the key: {res}', 400)
+    return jsonify({'ok': True, 'numbers': res})
 
 
 # =====================================================================

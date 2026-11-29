@@ -28,6 +28,7 @@ class FakeSMS:
         return True, ''
 
 
+REAL_GET_SMS_PROVIDER = A.get_sms_provider
 A.get_sms_provider = lambda account: FakeSMS()
 CODES = {}
 _orig_send_email = A.send_email
@@ -676,11 +677,111 @@ def test_google_and_bulk():
     print('GOOGLE + BULK TESTS PASSED')
 
 
+def test_sendivo():
+    client = A.app.test_client()
+    login(client, 'owner@example.com')
+    client.post('/api/accounts/switch-back')
+    calls = []
+    state = {'fail': False}
+    class R:
+        def __init__(self, code, data):
+            self.status_code, self._d = code, data
+            self.ok = 200 <= code < 300
+            self.content = b'x'
+            self.text = json.dumps(data)
+        def json(self):
+            return self._d
+    def fake(method, url, **kw):
+        calls.append((method, url, kw))
+        auth = kw['headers'].get('Authorization', '')
+        if auth != 'Bearer sdk_good':
+            return R(401, {'success': False, 'error': {'code': 'INVALID_API_KEY', 'message': 'Invalid or expired API key.'}})
+        if url.endswith('/phone-numbers'):
+            return R(200, {'success': True, 'data': [{'id': 1, 'phone_number': '+15551112222', 'status': 'active', 'campaign': {'name': 'Roofing'}},
+                                                     {'id': 2, 'phone_number': '(555) 333-4444', 'status': 'inactive'}]})
+        if url.endswith('/sms') and method == 'POST':
+            if state['fail']:
+                return R(200, {'success': False, 'error': {'code': 'NO_CAMPAIGN', 'message': 'No approved campaign'}})
+            return R(200, {'success': True, 'data': {'id': 'msg_1'}})
+        raise AssertionError(url)
+    orig = A._sendivo_http
+    A._sendivo_http = fake
+    A.get_sms_provider = REAL_GET_SMS_PROVIDER
+    saved = A.db().execute('SELECT twilio_sid, twilio_token, twilio_phone, sms_provider FROM accounts WHERE id=(SELECT account_id FROM users WHERE email=?)', ('owner@example.com',)).fetchone()
+    try:
+        # key test
+        r = client.post('/api/settings/sendivo/test', json={'key': 'sdk_bad'})
+        assert r.status_code == 400 and 'Invalid or expired' in r.json['error'], r.json
+        r = client.post('/api/settings/sendivo/test', json={'key': 'sdk_good'})
+        assert r.status_code == 200 and r.json['numbers'] == [{'phone': '+15551112222', 'label': 'Roofing', 'active': True}, {'phone': '+15553334444', 'label': '', 'active': False}], r.json
+        # save & select sendivo (even if twilio is configured, the explicit choice wins)
+        assert client.patch('/api/settings', json={'sendivo_from': 'not a phone'}).status_code == 400
+        assert client.patch('/api/settings', json={'sms_provider': 'carrier-pigeon'}).status_code == 400
+        assert client.patch('/api/settings', json={'twilio_sid': 'AC123', 'twilio_token': 'tok', 'twilio_phone': '+15550009999'}).status_code == 200
+        r = client.patch('/api/settings', json={'sendivo_key': 'sdk_good', 'sendivo_from': '555-111-2222', 'sms_provider': 'sendivo'})
+        assert r.status_code == 200, r.json
+        s = client.get('/api/settings').json
+        assert s['sms_provider'] == 'sendivo' and s['sendivo_from'] == '+15551112222' and s['sendivo_key_set'] and 'sdk_good' not in json.dumps(s)
+        assert s['sendivo_inbound_webhook'].endswith('/webhooks/sms/sendivo/' + client.get('/api/settings').json['api_key'])
+        # saved key used when the field is blank
+        assert client.post('/api/settings/sendivo/test', json={'key': ''}).status_code == 200
+        # send via sendivo
+        calls.clear()
+        cid = client.post('/api/contacts', json={'first_name': 'Sendy', 'phone': '5557771234'}).json['id']
+        r = client.post(f'/api/contacts/{cid}/sms', json={'body': 'Hi {{contact.first_name}}'})
+        assert r.status_code == 200, r.json
+        m, url, kw = calls[-1]
+        assert m == 'POST' and url == 'https://app.sendivo.io/api/v1/sms' and kw['headers']['Authorization'] == 'Bearer sdk_good'
+        assert kw['json'] == {'to': '+15557771234', 'message': 'Hi Sendy', 'from': '+15551112222'}, kw['json']
+        # 200 with success:false is a failure, with Sendivo's message
+        state['fail'] = True
+        r = client.post(f'/api/contacts/{cid}/sms', json={'body': 'again'})
+        assert r.status_code >= 400 and 'No approved campaign' in r.json['error'], r.json
+        state['fail'] = False
+        # switching back to twilio by choice
+        client.patch('/api/settings', json={'sms_provider': 'twilio'})
+        assert client.get('/api/settings').json['sms_provider'] == 'twilio'
+        client.patch('/api/settings', json={'sms_provider': 'sendivo'})
+        # inbound webhook
+        key = client.get('/api/settings').json['api_key']
+        pub = A.app.test_client()
+        assert pub.post('/webhooks/sms/sendivo/badkey', json={'from': '+15557771234', 'message': 'x'}).status_code == 404
+        r = pub.post(f'/webhooks/sms/sendivo/{key}', json={'event': 'message.received', 'data': {'from': '+15557771234', 'to': '+15551112222', 'message': 'Yes I am interested'}})
+        assert r.status_code == 200 and r.json.get('contact_id') == cid, r.json
+        th = client.get(f'/api/contacts/{cid}').json['messages']
+        assert th[-1]['direction'] == 'inbound' and th[-1]['body'] == 'Yes I am interested'
+        r = pub.post(f'/webhooks/sms/sendivo/{key}', json={'event': 'message.delivered', 'data': {'to': '+15557771234', 'from': '+15551112222', 'status': 'delivered'}})
+        assert r.json.get('ignored') == 'status event', r.json
+        r = pub.post(f'/webhooks/sms/sendivo/{key}', json={'from': '+15551112222', 'text': 'echo'})
+        assert r.json.get('ignored') == 'own number'
+        r = pub.post(f'/webhooks/sms/sendivo/{key}', data={'From': '5557771234', 'Body': 'STOP'})
+        assert r.status_code == 200
+        assert client.get(f'/api/contacts/{cid}').json['contact']['dnd'] == 1
+        # new contact from inbound
+        r = pub.post(f'/webhooks/sms/sendivo/{key}', json={'type': 'inbound', 'contact': {'phone': '+15559990001'}, 'body': 'who is this'})
+        assert r.json.get('contact_id'), r.json
+        # nested sender object
+        assert A.parse_inbound_payload({'message': {'from': {'phone_number': '+15559990002'}, 'text': 'hi'}}) == ('+15559990002', 'hi')
+        assert A.inbound_is_status_event({'event': 'sms.status', 'status': 'sent'}) and not A.inbound_is_status_event({'event': 'sms.inbound'})
+        # merge field location.phone uses the sendivo number when no business phone
+        r = client.post('/api/merge-fields/preview', json={'text': '{{location.phone}}'}).json
+        assert r['rendered'] in ('+15551112222', '(555) 111-2222'), r
+    finally:
+        A._sendivo_http = orig
+        A.get_sms_provider = lambda account: FakeSMS()
+        c = A.db()
+        c.execute("UPDATE accounts SET sendivo_key='', sendivo_from='', sms_provider=?, twilio_sid=?, twilio_token=?, twilio_phone=? WHERE id=(SELECT account_id FROM users WHERE email='owner@example.com')",
+                  (saved['sms_provider'] or '', saved['twilio_sid'] or '', saved['twilio_token'] or '', saved['twilio_phone'] or ''))
+        c.commit(); c.close()
+    print('SENDIVO TESTS PASSED')
+
+
 if __name__ == '__main__':
     try:
         test_everything()
         test_v2_features()
         test_google_and_bulk()
+        test_sendivo()
         test_legacy_db_migration()
     finally:
         shutil.rmtree(TMP, ignore_errors=True)
