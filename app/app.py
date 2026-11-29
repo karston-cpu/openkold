@@ -198,6 +198,11 @@ MIGRATION_COLUMNS = {
         'timezone': "TEXT DEFAULT 'America/New_York'",
         'sms_provider': "TEXT DEFAULT ''", 'sendivo_from': "TEXT DEFAULT ''",
         'sendivo_webhook_secret': "TEXT DEFAULT ''", 'sendivo_reply_tags': 'INTEGER DEFAULT 1', 'sendivo_optout_sync': 'INTEGER DEFAULT 1',
+        'email_provider': "TEXT DEFAULT ''", 'email_preset': "TEXT DEFAULT ''", 'smtp_host': "TEXT DEFAULT ''", 'smtp_port': 'INTEGER DEFAULT 587',
+        'smtp_security': "TEXT DEFAULT 'starttls'", 'smtp_user': "TEXT DEFAULT ''", 'smtp_pass': "TEXT DEFAULT ''",
+        'email_from_name': "TEXT DEFAULT ''", 'email_from_address': "TEXT DEFAULT ''", 'email_daily_limit': 'INTEGER DEFAULT 0',
+        'imap_enabled': 'INTEGER DEFAULT 0', 'imap_host': "TEXT DEFAULT ''", 'imap_port': 'INTEGER DEFAULT 993', 'imap_user': "TEXT DEFAULT ''",
+        'imap_pass': "TEXT DEFAULT ''", 'imap_last_uid': 'INTEGER DEFAULT 0', 'imap_uidvalidity': "TEXT DEFAULT ''", 'imap_status': "TEXT DEFAULT ''",
     },
     'users': {'last_login_at': "TEXT DEFAULT ''"},
     'login_codes': {'attempts': 'INTEGER DEFAULT 0'},
@@ -1267,15 +1272,7 @@ def deliver_sms(account, contact_id, body, source='manual', render=True, user=No
 # --- Email ---
 
 
-def send_email(to, subject, body, reply_to=None, from_name=None, html=None, headers=None):
-    host = os.environ.get('SMTP_HOST', '')
-    port = int(os.environ.get('SMTP_PORT', 25) or 25)
-    user = os.environ.get('SMTP_USER', '')
-    password = os.environ.get('SMTP_PASS', '')
-    from_addr = os.environ.get('SMTP_FROM', user or 'noreply@koldemail.com')
-    if not host:
-        print(f'[EMAIL] SMTP_HOST not set. Would send to {to}: {subject}\n{body}', flush=True)
-        return True
+def build_email(to, subject, body, from_addr, from_name=None, reply_to=None, html=None, headers=None):
     if html:
         from email.mime.multipart import MIMEMultipart
         msg = MIMEMultipart('alternative')
@@ -1289,9 +1286,114 @@ def send_email(to, subject, body, reply_to=None, from_name=None, html=None, head
     msg['From'] = formataddr((from_name, from_addr)) if from_name else from_addr
     msg['To'] = to
     msg['Date'] = formatdate(localtime=False)
-    msg['Message-ID'] = make_msgid(domain=from_addr.split('@')[-1])
+    msg['Message-ID'] = make_msgid(domain=from_addr.split('@')[-1] or 'koldemail.com')
     if reply_to:
         msg['Reply-To'] = reply_to
+    return msg
+
+
+def _public_host_ok(host):
+    """Block connecting tenant SMTP/IMAP settings to this server's private network (SSRF)."""
+    import ipaddress
+    import socket
+    if os.environ.get('ALLOW_PRIVATE_MAIL_HOSTS') == '1':
+        return True
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except OSError:
+        raise ValueError(f'Could not find the server "{host}" — check the spelling')
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0].split('%')[0])
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast or ip.is_unspecified:
+            raise ValueError(f'"{host}" points to a private address, which is not allowed')
+    return True
+
+
+def _smtp_http(cfg):
+    """Open an authenticated SMTP connection for an account config (patched in tests)."""
+    _public_host_ok(cfg['host'])
+    port, sec = int(cfg['port'] or 587), cfg.get('security') or 'starttls'
+    s = smtplib.SMTP_SSL(cfg['host'], port, timeout=30) if sec == 'ssl' else smtplib.SMTP(cfg['host'], port, timeout=30)
+    try:
+        s.ehlo()
+        if sec == 'starttls':
+            s.starttls()
+            s.ehlo()
+        if cfg.get('user') and cfg.get('password'):
+            auths = (s.esmtp_features.get('auth') or '').upper().split()
+            if 'PLAIN' in auths:
+                s.esmtp_features['auth'] = 'PLAIN'  # one method only: Gmail hangs up on the fallback attempt and hides the real error
+            try:
+                s.login(cfg['user'], cfg['password'])
+            except smtplib.SMTPServerDisconnected:
+                raise smtplib.SMTPAuthenticationError(535, b'Server closed the connection during login')
+    except Exception:
+        try:
+            s.close()
+        except Exception:
+            pass
+        raise
+    return s
+
+
+def smtp_error_text(e):
+    t = str(e)
+    if (isinstance(e, smtplib.SMTPAuthenticationError) or 'Username and Password not accepted' in t or '535' in t[:8]
+            or 'AUTHENTICATIONFAILED' in t or 'Invalid credentials' in t or 'LOGIN failed' in t or 'authentication failed' in t.lower()):
+        return 'Login rejected — check the username and password. Gmail/Google Workspace/Yahoo need an App Password, not your normal password.'
+    if isinstance(e, (TimeoutError,)) or 'timed out' in t.lower():
+        return 'Connection timed out — check the server name and port.'
+    if isinstance(e, ConnectionRefusedError) or 'refused' in t.lower():
+        return 'Connection refused — check the port and security setting (587 = STARTTLS, 465 = SSL).'
+    if isinstance(e, smtplib.SMTPRecipientsRefused):
+        return 'The recipient address was rejected by your mail server.'
+    return t[:300] or e.__class__.__name__
+
+
+def account_smtp(account):
+    """The account's own sending server, or None to use the KoldEmail system server."""
+    if _acct(account, 'email_provider') != 'smtp' or not _acct(account, 'smtp_host') or not _acct(account, 'email_from_address'):
+        return None
+    return {'host': account['smtp_host'], 'port': account['smtp_port'] or 587, 'security': account['smtp_security'] or 'starttls',
+            'user': account['smtp_user'], 'password': account['smtp_pass'], 'from_addr': account['email_from_address'],
+            'from_name': account['email_from_name'] or account['name']}
+
+
+def send_email_via(cfg, to, subject, body, html=None, headers=None, reply_to=None):
+    """Send through an account's SMTP server. Returns (ok, error, message_id_header)."""
+    msg = build_email(to, subject, body, cfg['from_addr'], cfg.get('from_name'), reply_to=reply_to, html=html, headers=headers)
+    try:
+        s = _smtp_http(cfg)
+        try:
+            s.send_message(msg)
+        finally:
+            try:
+                s.quit()
+            except Exception:
+                pass
+        return True, '', msg['Message-ID']
+    except Exception as e:
+        print(f'[EMAIL] Account SMTP send to {to} failed: {e}', flush=True)
+        return False, smtp_error_text(e), ''
+
+
+def emails_sent_today(c, account_id):
+    start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
+    return c.execute("""SELECT COUNT(*) FROM messages m JOIN conversations cv ON cv.id=m.conversation_id
+                         WHERE cv.account_id=? AND m.channel='email' AND m.direction='outbound' AND m.status IN ('sent','sending','delivered') AND m.sent_at>=?""",
+                     (account_id, start)).fetchone()[0]
+
+
+def send_email(to, subject, body, reply_to=None, from_name=None, html=None, headers=None):
+    host = os.environ.get('SMTP_HOST', '')
+    port = int(os.environ.get('SMTP_PORT', 25) or 25)
+    user = os.environ.get('SMTP_USER', '')
+    password = os.environ.get('SMTP_PASS', '')
+    from_addr = os.environ.get('SMTP_FROM', user or 'noreply@koldemail.com')
+    if not host:
+        print(f'[EMAIL] SMTP_HOST not set. Would send to {to}: {subject}\n{body}', flush=True)
+        return True
+    msg = build_email(to, subject, body, from_addr, from_name, reply_to=reply_to, html=html, headers=headers)
     try:
         s = smtplib.SMTP_SSL(host, port, timeout=30) if port == 465 else smtplib.SMTP(host, port, timeout=30)
         with s:
@@ -1331,6 +1433,10 @@ def deliver_email(account, contact_id, subject, body, source='manual', user=None
         text = (render_merge(body, ctx) if render else body).strip()
         if not text:
             return {'ok': False, 'skipped': True, 'error': 'Email body is empty'}
+        cfg = account_smtp(account)
+        limit = int(_acct(account, 'email_daily_limit') or 0)
+        if cfg and limit and emails_sent_today(c, account['id']) >= limit:
+            return {'ok': False, 'skipped': False, 'deferred': True, 'error': f'Daily email limit reached ({limit}/day) — remaining emails send tomorrow'}
         conv = get_or_create_conversation(c, account['id'], contact_id)
         now = now_iso()
         mid = c.execute("INSERT INTO messages(conversation_id, direction, body, sent_at, status, channel, subject) VALUES (?, 'outbound', ?, ?, 'sending', 'email', ?)",
@@ -1343,10 +1449,13 @@ def deliver_email(account, contact_id, subject, body, source='manual', user=None
         html_body = ('<div style="font-family:Arial,sans-serif;font-size:15px;line-height:1.5;color:#222">' + _html.escape(text).replace('\n', '<br>') +
                      f'<hr style="border:0;border-top:1px solid #ddd;margin:24px 0 8px"><div style="font-size:12px;color:#888">{_html.escape(addr)}<br>'
                      f'<a href="{unsub}" style="color:#888">Unsubscribe</a></div><img src="{pixel}" width="1" height="1" alt=""></div>')
-        ok = send_email(contact['email'], subj, text + footer_txt, reply_to=account['business_email'] or None, from_name=account['name'],
-                        html=html_body, headers={'List-Unsubscribe': f'<{unsub}>', 'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click'})
-        err_msg = '' if ok else 'SMTP send failed'
-        c.execute('UPDATE messages SET status=?, error=? WHERE id=?', ('sent' if ok else 'failed', err_msg, mid))
+        hdrs = {'List-Unsubscribe': f'<{unsub}>', 'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click'}
+        if cfg:
+            ok, err_msg, msgid = send_email_via(cfg, contact['email'], subj, text + footer_txt, html=html_body, headers=hdrs)
+        else:
+            ok = send_email(contact['email'], subj, text + footer_txt, reply_to=account['business_email'] or None, from_name=account['name'], html=html_body, headers=hdrs)
+            err_msg, msgid = ('' if ok else 'SMTP send failed'), ''
+        c.execute('UPDATE messages SET status=?, error=?, provider_id=? WHERE id=?', ('sent' if ok else 'failed', err_msg, msgid or '', mid))
         c.execute('UPDATE conversations SET last_message=?, last_direction=?, last_at=? WHERE id=?', (f'✉ {subj}', 'outbound', now, conv['id']))
         c.execute('UPDATE contacts SET last_activity_at=? WHERE id=?', (now, contact_id))
         prefix = f'[{source}] ' if source != 'manual' else ''
@@ -1781,6 +1890,13 @@ def run_campaign_batch(campaign_id):
         else:
             res = deliver_sms(account, r['contact_id'], camp['message'], source=f"campaign: {camp['name']}")
         c = db()
+        if not res['ok'] and res.get('deferred'):
+            tomorrow = (datetime.now(timezone.utc) + timedelta(days=1)).replace(hour=0, minute=5, second=0, microsecond=0)
+            c.execute("UPDATE campaign_contacts SET status='pending' WHERE id=?", (r['id'],))
+            c.execute('UPDATE campaigns SET next_batch_at=? WHERE id=?', (to_iso(tomorrow), campaign_id))
+            c.commit()
+            c.close()
+            return
         if not res['ok'] and res.get('error') == NO_PROVIDER:
             c.execute("UPDATE campaign_contacts SET status='pending' WHERE id=?", (r['id'],))
             c.execute("UPDATE campaigns SET status='paused' WHERE id=?", (campaign_id,))
@@ -2381,7 +2497,12 @@ def get_settings():
         'twilio_sid': a['twilio_sid'], 'twilio_token_set': bool(a['twilio_token']), 'twilio_token_masked': mask(a['twilio_token']), 'twilio_phone': a['twilio_phone'],
         'sendivo_key_set': bool(a['sendivo_key']), 'sendivo_key_masked': mask(a['sendivo_key']), 'sendivo_base': a['sendivo_base'], 'sendivo_from': a['sendivo_from'],
         'sms_provider_choice': a['sms_provider'] or '', 'sendivo_inbound_webhook': base_url() + '/webhooks/sms/sendivo/' + a['api_key'],
-        'sendivo_secret_set': bool(a['sendivo_webhook_secret']), 'sendivo_reply_tags': a['sendivo_reply_tags'], 'sendivo_optout_sync': a['sendivo_optout_sync'],
+        'sendivo_secret_set': bool(a['sendivo_webhook_secret']),
+        'email_provider': a['email_provider'] or '', 'email_preset': a['email_preset'] or '', 'smtp_host': a['smtp_host'], 'smtp_port': a['smtp_port'],
+        'smtp_security': a['smtp_security'], 'smtp_user': a['smtp_user'], 'smtp_pass_set': bool(a['smtp_pass']), 'email_from_name': a['email_from_name'],
+        'email_from_address': a['email_from_address'], 'email_daily_limit': a['email_daily_limit'], 'imap_enabled': a['imap_enabled'], 'imap_host': a['imap_host'],
+        'imap_port': a['imap_port'], 'imap_user': a['imap_user'], 'imap_pass_set': bool(a['imap_pass']), 'imap_status': a['imap_status'],
+        'system_email_from': os.environ.get('SMTP_FROM', 'noreply@koldemail.com'), 'sendivo_reply_tags': a['sendivo_reply_tags'], 'sendivo_optout_sync': a['sendivo_optout_sync'],
         'sms_webhook_url': a['sms_webhook_url'],
         'auto_reply': a['auto_reply'], 'auto_reply_enabled': bool(a['auto_reply_enabled']),
         'ai_provider': a['ai_provider'] or 'openai', 'ai_key_set': bool(a['ai_key']), 'ai_key_masked': mask(a['ai_key']), 'ai_model': a['ai_model'],
@@ -2392,8 +2513,10 @@ def get_settings():
 
 
 SETTINGS_FIELDS = ['name', 'business_email', 'business_phone', 'business_address', 'business_website', 'timezone', 'twilio_sid', 'twilio_token', 'twilio_phone',
-                   'sendivo_key', 'sendivo_base', 'sendivo_from', 'sms_provider', 'sendivo_webhook_secret', 'sendivo_reply_tags', 'sendivo_optout_sync', 'sms_webhook_url', 'auto_reply', 'auto_reply_enabled', 'ai_provider', 'ai_key', 'ai_model', 'ai_prompt', 'ai_enabled']
-SECRET_FIELDS = {'twilio_token', 'sendivo_key', 'ai_key', 'sendivo_webhook_secret'}
+                   'sendivo_key', 'sendivo_base', 'sendivo_from', 'sms_provider', 'sendivo_webhook_secret', 'sendivo_reply_tags', 'sendivo_optout_sync', 'email_provider', 'email_preset', 'smtp_host', 'smtp_port',
+                   'smtp_security', 'smtp_user', 'smtp_pass', 'email_from_name', 'email_from_address', 'email_daily_limit', 'imap_enabled', 'imap_host',
+                   'imap_port', 'imap_user', 'imap_pass', 'sms_webhook_url', 'auto_reply', 'auto_reply_enabled', 'ai_provider', 'ai_key', 'ai_model', 'ai_prompt', 'ai_enabled']
+SECRET_FIELDS = {'twilio_token', 'sendivo_key', 'ai_key', 'sendivo_webhook_secret', 'smtp_pass', 'imap_pass'}
 
 
 def save_settings(d):
@@ -2408,7 +2531,7 @@ def save_settings(d):
                 continue  # blank = keep the stored secret
             if v == '__clear__':
                 v = ''
-        elif k in ('auto_reply_enabled', 'ai_enabled', 'sendivo_reply_tags', 'sendivo_optout_sync'):
+        elif k in ('auto_reply_enabled', 'ai_enabled', 'sendivo_reply_tags', 'sendivo_optout_sync', 'imap_enabled'):
             v = 1 if v in (1, True, '1', 'true', 'on') else 0
         else:
             v = str(v).strip()
@@ -2422,6 +2545,25 @@ def save_settings(d):
             if not p:
                 raise ValueError('Sendivo "from" number must be a valid phone number')
             v = p
+        if k in ('smtp_port', 'imap_port', 'email_daily_limit'):
+            try:
+                v = int(str(v).strip() or 0)
+            except ValueError:
+                raise ValueError(f'{k.replace("_", " ").capitalize()} must be a number')
+            if k != 'email_daily_limit' and not 1 <= v <= 65535:
+                raise ValueError('Port must be between 1 and 65535')
+            if k == 'email_daily_limit' and not 0 <= v <= 100000:
+                raise ValueError('Daily limit must be between 0 and 100000')
+        if k == 'smtp_security' and v not in ('starttls', 'ssl', 'none'):
+            raise ValueError('Security must be starttls, ssl or none')
+        if k == 'email_provider' and v not in ('', 'smtp'):
+            raise ValueError('Email provider must be smtp or blank')
+        if k in ('smtp_host', 'imap_host') and v and not re.fullmatch(r'[A-Za-z0-9.-]{3,253}', v):
+            raise ValueError('Server name looks wrong — use something like smtp.gmail.com')
+        if k == 'email_from_address' and v:
+            if not EMAIL_RE.match(v):
+                raise ValueError('From email must be a valid email address')
+            v = v.lower()
         if k == 'sms_provider' and v not in ('', 'twilio', 'sendivo', 'webhook'):
             raise ValueError('SMS provider must be twilio, sendivo or webhook')
         if k == 'sendivo_base' and v and not v.startswith('https://'):
@@ -2445,6 +2587,14 @@ def save_settings(d):
     if not sets:
         return 0
     c = db()
+    mailbox_keys = ('imap_host', 'imap_user', 'smtp_user', 'imap_enabled', 'email_from_address')
+    if 'imap_pass=?' in sets or 'smtp_pass=?' in sets:
+        sets.append('imap_status=?'); vals.append('')
+    if any(f'{k}=?' in sets for k in mailbox_keys) and any(str(vals[sets.index(f'{k}=?')]) != str(g.account[k] or '') for k in mailbox_keys if f'{k}=?' in sets):
+        sets += ['imap_last_uid=?', 'imap_uidvalidity=?']
+        vals += [0, '']
+        if 'imap_status=?' not in sets:
+            sets.append('imap_status=?'); vals.append('')
     c.execute(f"UPDATE accounts SET {','.join(sets)} WHERE id=?", vals + [g.account['id']])
     c.commit()
     c.close()
@@ -4274,6 +4424,55 @@ def sendivo_inbound(api_key):
     return jsonify({'ok': True, 'contact_id': cid})
 
 
+@app.post('/api/settings/email/test')
+@require_auth
+def email_test():
+    """Check the saved SMTP (and IMAP) settings; optionally send a test email."""
+    d = req_json()
+    a = g.account
+    cfg = account_smtp(a)
+    if not cfg:
+        return err('Connect an email server first (server, from address and password), then Save')
+    out = {'smtp': None, 'imap': None}
+    to = str(d.get('to') or '').strip()
+    try:
+        if to:
+            if not EMAIL_RE.match(to):
+                return err('Enter a valid email address to send the test to')
+            ok, e, _ = send_email_via(cfg, to, f'Test email from {a["name"]}', f'This is a test email from KoldEmail CRM.\n\nIt was sent through {cfg["host"]} as {cfg["from_addr"]}. If you can read this, sending works.')
+            out['smtp'] = 'ok' if ok else e
+        else:
+            s = _smtp_http(cfg)
+            try:
+                s.quit()
+            except Exception:
+                pass
+            out['smtp'] = 'ok'
+    except ValueError as e:
+        out['smtp'] = str(e)
+    except Exception as e:
+        out['smtp'] = smtp_error_text(e)
+    if account_imap(a):
+        try:
+            m = _imap_http(account_imap(a))
+            try:
+                m.logout()
+            except Exception:
+                pass
+            out['imap'] = 'ok'
+        except ValueError as e:
+            out['imap'] = str(e)
+        except Exception as e:
+            out['imap'] = smtp_error_text(e)
+    return jsonify(out)
+
+
+@app.post('/api/settings/email/check-replies')
+@require_auth
+def email_check_now():
+    return jsonify(poll_account_inbox(g.account['id']))
+
+
 @app.get('/api/settings/sendivo/overview')
 @require_auth
 def sendivo_overview():
@@ -5779,6 +5978,190 @@ def terms_page():
 
 
 init_db()
+# --- Email replies (IMAP) ---
+
+IMAP_POLL_SECONDS = int(os.environ.get('IMAP_POLL_SECONDS', 90) or 90)
+_QUOTE_MARKERS = re.compile(r'^(On .{3,200} wrote:|-{2,}\s*Original Message\s*-{2,}|_{5,}|From: .+|Sent from my \w+.*)$', re.I | re.M)
+
+
+def _imap_http(cfg):
+    """Open a logged-in IMAP connection (patched in tests)."""
+    import imaplib
+    _public_host_ok(cfg['host'])
+    port = int(cfg['port'] or 993)
+    if port == 993:
+        m = imaplib.IMAP4_SSL(cfg['host'], port, timeout=30)
+    else:
+        m = imaplib.IMAP4(cfg['host'], port, timeout=30)
+        m.starttls()
+    m.login(cfg['user'], cfg['password'])
+    return m
+
+
+def account_imap(account):
+    if not _acct(account, 'imap_enabled') or not _acct(account, 'imap_host'):
+        return None
+    return {'host': account['imap_host'], 'port': account['imap_port'] or 993,
+            'user': account['imap_user'] or account['smtp_user'] or account['email_from_address'], 'password': account['imap_pass'] or account['smtp_pass']}
+
+
+def email_text_part(msg):
+    """Best plain-text body of a parsed email, with the quoted thread removed."""
+    import html as _html
+    part = msg.get_body(preferencelist=('plain', 'html')) if hasattr(msg, 'get_body') else None
+    if part is None:
+        return ''
+    try:
+        text = part.get_content()
+    except Exception:
+        text = (part.get_payload(decode=True) or b'').decode('utf-8', 'replace')
+    if part.get_content_type() == 'text/html':
+        text = re.sub(r'(?is)<(script|style).*?</\1>', '', text)
+        text = re.sub(r'(?i)<br\s*/?>|</p>|</div>', '\n', text)
+        text = _html.unescape(re.sub(r'<[^>]+>', '', text))
+    lines = []
+    for ln in text.replace('\r\n', '\n').split('\n'):
+        if ln.startswith('>') or _QUOTE_MARKERS.match(ln.strip()):
+            break
+        lines.append(ln)
+    out = '\n'.join(lines).strip()
+    return re.sub(r'\n{3,}', '\n\n', out)[:5000] or text.strip()[:5000]
+
+
+def handle_bounce(c, account_id, msg):
+    raw = msg.as_string()
+    m = re.search(r'(?im)^(?:Final|Original)-Recipient:\s*[^;]*;\s*<?([^\s>]+@[^\s>]+)>?', raw) or re.search(r'(?i)<([^\s<>]+@[^\s<>]+)>[^\n]*(?:does not exist|not found|unknown|rejected|failed)', raw)
+    if not m:
+        return False
+    addr = m.group(1).strip().lower()
+    row = c.execute('SELECT id FROM contacts WHERE account_id=? AND lower(email)=? LIMIT 1', (account_id, addr)).fetchone()
+    if not row:
+        return False
+    c.execute('UPDATE contacts SET email_dnd=1, updated_at=? WHERE id=?', (now_iso(), row['id']))
+    log_activity(c, row['id'], account_id, 'email_failed', f'Email bounced ({addr}) — unsubscribed from email')
+    return True
+
+
+def poll_account_inbox(account_id):
+    """Fetch new mail since the last check; replies from contacts land in their conversation. Returns a summary dict."""
+    import email as _email
+    from email import policy as _policy
+    from email.utils import parseaddr
+    c = db()
+    acct = c.execute('SELECT * FROM accounts WHERE id=?', (account_id,)).fetchone()
+    c.close()
+    cfg = account_imap(acct) if acct else None
+    if not cfg:
+        return {'ok': False, 'error': 'Reply checking is off'}
+    res = {'ok': True, 'imported': 0, 'bounces': 0, 'checked': 0}
+    try:
+        m = _imap_http(cfg)
+    except Exception as e:
+        err = smtp_error_text(e)
+        _set_imap(account_id, status=f'error: {err}')
+        return {'ok': False, 'error': err}
+    try:
+        typ, _ = m.select('INBOX', readonly=True)
+        if typ != 'OK':
+            raise RuntimeError('Could not open the INBOX folder')
+        uv = (m.untagged_responses.get('UIDVALIDITY') or [b''])[0]
+        uv = uv.decode() if isinstance(uv, bytes) else str(uv)
+        typ, data = m.uid('search', None, 'ALL')
+        uids = [int(x) for x in (data[0] or b'').split()] if typ == 'OK' else []
+        last = int(acct['imap_last_uid'] or 0)
+        if not last or (acct['imap_uidvalidity'] and uv and uv != acct['imap_uidvalidity']):
+            _set_imap(account_id, last_uid=max(uids or [0]) or 1, uidvalidity=uv, status='ok')  # start from now; don't import old mail
+            return dict(res, started=True)
+        new = sorted(u for u in uids if u > last)[:200]
+        own = (acct['email_from_address'] or '').lower()
+        for uid in new:
+            typ, msgdata = m.uid('fetch', str(uid), '(BODY.PEEK[])')
+            raw = next((p[1] for p in (msgdata or []) if isinstance(p, tuple)), None)
+            last = max(last, uid)
+            if not raw:
+                continue
+            res['checked'] += 1
+            msg = _email.message_from_bytes(raw, policy=_policy.default)
+            sender = parseaddr(str(msg.get('From', '')))[1].lower()
+            local = sender.split('@')[0]
+            fire = None
+            c = db()
+            try:
+                if local in ('mailer-daemon', 'postmaster') or msg.get_content_type() == 'multipart/report':
+                    if handle_bounce(c, account_id, msg):
+                        res['bounces'] += 1
+                        c.commit()
+                    continue
+                if not sender or sender == own:
+                    continue
+                contact = c.execute('SELECT * FROM contacts WHERE account_id=? AND lower(email)=? ORDER BY id LIMIT 1', (account_id, sender)).fetchone()
+                if not contact:
+                    continue  # only track conversations with existing contacts
+                msgid = str(msg.get('Message-ID', '')).strip()
+                if msgid and c.execute('SELECT 1 FROM messages WHERE provider_id=? LIMIT 1', (msgid,)).fetchone():
+                    continue
+                subject = str(msg.get('Subject', '') or '')[:300]
+                body = email_text_part(msg) or '(no text)'
+                conv = get_or_create_conversation(c, account_id, contact['id'])
+                now = now_iso()
+                c.execute("INSERT INTO messages(conversation_id, direction, body, sent_at, status, channel, subject, provider_id) VALUES (?, 'inbound', ?, ?, 'received', 'email', ?, ?)",
+                          (conv['id'], body, now, subject, msgid))
+                c.execute('UPDATE conversations SET last_message=?, last_direction=?, last_at=?, unread=unread+1 WHERE id=?', (f'✉ {subject or body[:60]}', 'inbound', now, conv['id']))
+                c.execute('UPDATE contacts SET last_activity_at=? WHERE id=?', (now, contact['id']))
+                log_activity(c, contact['id'], account_id, 'email_in', f'{subject}: {body[:200]}')
+                c.commit()
+                res['imported'] += 1
+                fire = (contact['id'], body)
+            finally:
+                c.close()
+            if fire:
+                stop_on_reply(account_id, fire[0])
+                trigger_workflows('customer_replied', fire[0], account_id, {'body': fire[1], 'channel': 'email'})
+        _set_imap(account_id, last_uid=last, uidvalidity=uv, status='ok')
+    except Exception as e:
+        _set_imap(account_id, status=f'error: {str(e)[:200]}')
+        res = {'ok': False, 'error': str(e)[:300]}
+    finally:
+        try:
+            m.logout()
+        except Exception:
+            pass
+    return res
+
+
+def _set_imap(account_id, last_uid=None, uidvalidity=None, status=None):
+    c = db()
+    sets, vals = [], []
+    if last_uid is not None:
+        sets.append('imap_last_uid=?'); vals.append(int(last_uid))
+    if uidvalidity is not None:
+        sets.append('imap_uidvalidity=?'); vals.append(uidvalidity)
+    if status is not None:
+        sets.append('imap_status=?'); vals.append(f'{status} · {now_iso()}')
+    if sets:
+        c.execute(f"UPDATE accounts SET {', '.join(sets)} WHERE id=?", vals + [account_id])
+        c.commit()
+    c.close()
+
+
+def email_reply_worker():
+    while True:
+        time.sleep(IMAP_POLL_SECONDS)
+        try:
+            c = db()
+            rows = c.execute("SELECT id, imap_status FROM accounts WHERE active=1 AND imap_enabled=1 AND imap_host<>''").fetchall()
+            c.close()
+            for r in rows:
+                st = r['imap_status'] or ''
+                if st.startswith('error'):
+                    when = parse_iso(st.rsplit(' · ', 1)[-1]) if ' · ' in st else None
+                    if when and now_dt() - when < timedelta(minutes=30):
+                        continue  # back off after a failed login so the provider doesn't lock the mailbox
+                poll_account_inbox(r['id'])
+        except Exception as e:
+            print(f'[IMAP] worker error: {e}', flush=True)
+
+
 _workers_started = False
 
 
@@ -5789,6 +6172,7 @@ def start_workers():
     _workers_started = True
     threading.Thread(target=workflow_worker, daemon=True, name='workflow-worker').start()
     threading.Thread(target=campaign_worker, daemon=True, name='campaign-worker').start()
+    threading.Thread(target=email_reply_worker, daemon=True, name='email-reply-worker').start()
 
 
 if os.environ.get('KOLDEMAIL_NO_WORKERS') != '1':

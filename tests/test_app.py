@@ -47,6 +47,7 @@ A.send_email = fake_email
 
 
 def login(client, email):
+    _c = A.db(); _c.execute('DELETE FROM login_codes WHERE email=?', (email,)); _c.commit(); _c.close()  # tests reuse users; stay under the 5-codes/15-min limit
     r = client.post('/api/auth/login', json={'email': email})
     assert r.status_code == 200, r.json
     r = client.post('/api/auth/verify', json={'email': email, 'code': CODES[email]})
@@ -855,12 +856,127 @@ def test_sendivo():
     print('SENDIVO TESTS PASSED')
 
 
+def test_email_connect():
+    import smtplib
+    client = A.app.test_client()
+    login(client, 'owner@example.com')
+    client.post('/api/accounts/switch-back')
+    sent, state = [], {'auth_fail': False}
+    class FakeSMTP:
+        def send_message(self, msg):
+            sent.append(msg)
+        def quit(self):
+            pass
+    def fake_smtp(cfg):
+        if state['auth_fail']:
+            raise smtplib.SMTPAuthenticationError(535, b'5.7.8 Username and Password not accepted')
+        assert cfg['host'] == 'smtp.gmail.com' and cfg['user'] == 'me@biz.com' and cfg['password'] == 'abcd efgh ijkl mnop' and cfg['security'] == 'starttls'
+        return FakeSMTP()
+    inbox = {}
+    class FakeIMAP:
+        untagged_responses = {'UIDVALIDITY': [b'777']}
+        def select(self, box, readonly=True):
+            return 'OK', [b'1']
+        def uid(self, cmd, *args):
+            if cmd == 'search':
+                return 'OK', [' '.join(str(u) for u in sorted(inbox)).encode()]
+            return 'OK', [(b'%s (BODY[] {1}' % args[0].encode(), inbox[int(args[0])]), b')']
+        def logout(self):
+            pass
+    o_smtp, o_imap = A._smtp_http, A._imap_http
+    A._smtp_http, A._imap_http = fake_smtp, lambda cfg: FakeIMAP()
+    try:
+        assert client.post('/api/settings/email/test', json={}).status_code == 400  # nothing connected yet
+        assert client.patch('/api/settings', json={'smtp_port': 'abc'}).status_code == 400
+        assert client.patch('/api/settings', json={'email_from_address': 'nope'}).status_code == 400
+        assert client.patch('/api/settings', json={'smtp_security': 'magic'}).status_code == 400
+        assert client.patch('/api/settings', json={'smtp_host': 'bad host!'}).status_code == 400
+        r = client.patch('/api/settings', json={'email_provider': 'smtp', 'email_preset': 'gmail', 'email_from_name': 'Biz Co', 'email_from_address': 'Me@Biz.com',
+                                                'smtp_user': 'me@biz.com', 'smtp_pass': 'abcd efgh ijkl mnop', 'smtp_host': 'smtp.gmail.com', 'smtp_port': '587',
+                                                'smtp_security': 'starttls', 'email_daily_limit': '0', 'imap_enabled': 1, 'imap_host': 'imap.gmail.com', 'imap_port': 993})
+        assert r.status_code == 200, r.json
+        s = client.get('/api/settings').json
+        assert s['email_provider'] == 'smtp' and s['email_from_address'] == 'me@biz.com' and s['smtp_pass_set'] and 'abcd efgh' not in json.dumps(s)
+        t1 = client.post('/api/settings/email/test', json={}).json
+        assert t1 == {'smtp': 'ok', 'imap': 'ok'}, t1
+        t2 = client.post('/api/settings/email/test', json={'to': 'owner@example.com'}).json
+        assert t2['smtp'] == 'ok' and sent[-1]['To'] == 'owner@example.com' and 'me@biz.com' in sent[-1]['From']
+        state['auth_fail'] = True
+        t3 = client.post('/api/settings/email/test', json={}).json
+        assert 'App Password' in t3['smtp'], t3
+        state['auth_fail'] = False
+        # sending to a contact goes through the account's server
+        sent.clear()
+        cid = client.post('/api/contacts', json={'first_name': 'Erin', 'email': 'Erin@Client.com'}).json['id']
+        r = client.post(f'/api/contacts/{cid}/email', json={'subject': 'Hi {{contact.first_name}}', 'body': 'Quick question'})
+        assert r.status_code == 200, r.json
+        msg = sent[-1]
+        assert msg['Subject'] == 'Hi Erin' and msg['From'] == 'Biz Co <me@biz.com>' and msg['List-Unsubscribe']
+        out = [m for m in client.get(f'/api/contacts/{cid}').json['messages'] if m['channel'] == 'email'][-1]
+        assert out['provider_id'] == msg['Message-ID'] and out['status'] == 'sent'
+        # daily limit: allow exactly one more today, then defer
+        acct = A.db().execute("SELECT * FROM accounts WHERE email_from_address='me@biz.com'").fetchone()
+        _c = A.db(); n_today = A.emails_sent_today(_c, acct['id']); _c.close()
+        assert n_today >= 1
+        client.patch('/api/settings', json={'email_daily_limit': n_today + 1})
+        assert client.post(f'/api/contacts/{cid}/email', json={'subject': 'two', 'body': 'x'}).status_code == 200
+        acct = A.db().execute("SELECT * FROM accounts WHERE email_from_address='me@biz.com'").fetchone()
+        res = A.deliver_email(acct, cid, 'three', 'x')
+        assert res.get('deferred') and 'limit' in res['error'], res
+        # replies over IMAP: first check only sets the starting point
+        inbox[1] = b'From: Old <old@x.com>\r\nSubject: old\r\nMessage-ID: <old@x>\r\n\r\nold mail'
+        r = client.post('/api/settings/email/check-replies').json
+        assert r['ok'] and r.get('started'), r
+        reply = ('From: Erin <erin@client.com>\r\nTo: me@biz.com\r\nSubject: Re: Hi Erin\r\nMessage-ID: <r1@client.com>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n'
+                 'Yes, let\'s talk tomorrow.\r\n\r\nOn Mon, Jan 1, 2026 at 9:00 AM Biz Co <me@biz.com> wrote:\r\n> Quick question\r\n').encode()
+        inbox[2] = reply
+        inbox[3] = b'From: Stranger <who@else.com>\r\nSubject: spam\r\nMessage-ID: <s@x>\r\n\r\nbuy now'
+        bcid = client.post('/api/contacts', json={'first_name': 'Gone', 'email': 'gone@nowhere.com'}).json['id']
+        inbox[4] = (b'From: Mail Delivery Subsystem <mailer-daemon@googlemail.com>\r\nSubject: Delivery Status Notification (Failure)\r\nMessage-ID: <b@x>\r\n'
+                    b'Content-Type: text/plain\r\n\r\nAddress not found\r\nFinal-Recipient: rfc822; gone@nowhere.com\r\nAction: failed\r\n')
+        r = client.post('/api/settings/email/check-replies').json
+        assert r == {'ok': True, 'imported': 1, 'bounces': 1, 'checked': 3}, r
+        msgs = client.get(f'/api/contacts/{cid}').json['messages']
+        rin = [m for m in msgs if m['direction'] == 'inbound' and m['channel'] == 'email']
+        assert len(rin) == 1 and rin[0]['body'] == "Yes, let's talk tomorrow." and rin[0]['subject'] == 'Re: Hi Erin', rin
+        assert client.get(f'/api/contacts/{bcid}').json['contact']['email_dnd'] == 1
+        r = client.post('/api/settings/email/check-replies').json
+        assert r['imported'] == 0 and r['checked'] == 0, r  # nothing new, no duplicates
+        assert client.get('/api/settings').json['imap_status'].startswith('ok')
+        # changing mailbox resets the starting point
+        client.patch('/api/settings', json={'imap_host': 'imap.other.com'})
+        assert A.db().execute("SELECT imap_last_uid FROM accounts WHERE email_from_address='me@biz.com'").fetchone()[0] == 0
+        # html-only reply parsing
+        import email as _e
+        from email import policy as _p
+        hm = _e.message_from_bytes(b'From: a@b.com\r\nContent-Type: text/html\r\n\r\n<div>Sounds <b>good</b></div><br><div class="gmail_quote">On Tue wrote:</div>', policy=_p.default)
+        assert A.email_text_part(hm).startswith('Sounds good'), A.email_text_part(hm)
+        # SSRF guard
+        for bad in ('127.0.0.1', 'localhost', '10.0.0.5', '169.254.169.254'):
+            try:
+                A._public_host_ok(bad)
+                raise AssertionError(bad)
+            except ValueError:
+                pass
+        # disconnect -> back to system mail
+        client.patch('/api/settings', json={'email_provider': '', 'imap_enabled': 0})
+        acct = A.db().execute("SELECT * FROM accounts WHERE email_from_address='me@biz.com'").fetchone()
+        assert A.account_smtp(acct) is None
+    finally:
+        A._smtp_http, A._imap_http = o_smtp, o_imap
+        c = A.db()
+        c.execute("UPDATE accounts SET email_provider='', imap_enabled=0, email_daily_limit=0 WHERE email_from_address='me@biz.com'")
+        c.commit(); c.close()
+    print('EMAIL CONNECT TESTS PASSED')
+
+
 if __name__ == '__main__':
     try:
         test_everything()
         test_v2_features()
         test_google_and_bulk()
         test_sendivo()
+        test_email_connect()
         test_legacy_db_migration()
     finally:
         shutil.rmtree(TMP, ignore_errors=True)

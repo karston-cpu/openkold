@@ -1132,13 +1132,13 @@ function formEmbed(key) {
 // SETTINGS
 // =====================================================================
 const TZS = ['America/New_York', 'America/Chicago', 'America/Denver', 'America/Phoenix', 'America/Los_Angeles', 'America/Anchorage', 'Pacific/Honolulu', 'America/Puerto_Rico', 'America/Toronto', 'America/Vancouver', 'Europe/London', 'Europe/Berlin', 'Australia/Sydney', 'UTC'];
-const SET_TABS = [['business', 'Business Profile'], ['phone', 'Phone & SMS'], ['integrations', 'Integrations'], ['ai', 'AI Assistant'], ['fields', 'Custom Fields'], ['tags', 'Tags'], ['team', 'Team'], ['accounts', 'Sub-Accounts'], ['appearance', 'Appearance'], ['api', 'API & Webhooks']];
+const SET_TABS = [['business', 'Business Profile'], ['phone', 'Phone & SMS'], ['email', 'Email'], ['integrations', 'Integrations'], ['ai', 'AI Assistant'], ['fields', 'Custom Fields'], ['tags', 'Tags'], ['team', 'Team'], ['accounts', 'Sub-Accounts'], ['appearance', 'Appearance'], ['api', 'API & Webhooks']];
 async function pageSettings(args) {
   const tab = SET_TABS.find((t) => t[0] === args[0]) ? args[0] : 'business';
   const s = await api('/settings');
   S.settings = s;
   $('#page').innerHTML = `<div class="tabs">${SET_TABS.map(([k, l]) => `<a class="tab ${k === tab ? 'active' : ''}" href="#/settings/${k}" style="text-decoration:none">${l}</a>`).join('')}</div><div id="set-body"></div>`;
-  await ({ business: setBusiness, phone: setPhone, integrations: setIntegrations, ai: setAI, fields: setFields, tags: setTags, team: setTeam, accounts: setAccounts, appearance: setAppearance, api: setApi })[tab](s);
+  await ({ business: setBusiness, phone: setPhone, email: setEmail, integrations: setIntegrations, ai: setAI, fields: setFields, tags: setTags, team: setTeam, accounts: setAccounts, appearance: setAppearance, api: setApi })[tab](s);
 }
 async function saveSettings(body, msg = 'Saved') { const r = await act(() => patch('/settings', body), msg); if (r) { S.settings = await api('/settings'); loadAccounts(); } return r; }
 function setAppearance() {
@@ -1258,6 +1258,91 @@ async function sendivoTest(btn) {
   btn.disabled = false;
 }
 async function testSms(btn) { btn.disabled = true; await act(() => post('/settings/test-sms', { to: $('#sp-test').value }), 'Test message sent'); btn.disabled = false; }
+const EMAIL_PRESETS = {
+  gmail: { label: 'Gmail', host: 'smtp.gmail.com', port: 587, sec: 'starttls', imap: 'imap.gmail.com', limit: 450, appPw: 'https://myaccount.google.com/apppasswords',
+    help: 'Gmail needs an <b>App Password</b> (not your normal password). Turn on 2-Step Verification, then create one at <a href="https://myaccount.google.com/apppasswords" target="_blank">myaccount.google.com/apppasswords</a> and paste the 16-letter code below. Gmail allows about 500 emails a day.' },
+  workspace: { label: 'Google Workspace', host: 'smtp.gmail.com', port: 587, sec: 'starttls', imap: 'imap.gmail.com', limit: 1800, appPw: 'https://myaccount.google.com/apppasswords',
+    help: 'Use your work email and an <b>App Password</b> from <a href="https://myaccount.google.com/apppasswords" target="_blank">myaccount.google.com/apppasswords</a> (needs 2-Step Verification; your admin must allow it). Workspace allows about 2,000 emails a day.' },
+  outlook: { label: 'Outlook / Microsoft 365', host: 'smtp.office365.com', port: 587, sec: 'starttls', imap: 'outlook.office365.com', limit: 2000,
+    help: 'Microsoft 365 admins must turn on <b>Authenticated SMTP</b> for the mailbox. Accounts with 2-step sign-in need an App Password. Some Microsoft tenants block password logins entirely — if the test fails, use SMTP from your domain host or Mailgun instead.' },
+  yahoo: { label: 'Yahoo', host: 'smtp.mail.yahoo.com', port: 465, sec: 'ssl', imap: 'imap.mail.yahoo.com', limit: 450,
+    help: 'Yahoo needs an <b>App Password</b>: Account Security → Generate app password.' },
+  zoho: { label: 'Zoho Mail', host: 'smtp.zoho.com', port: 465, sec: 'ssl', imap: 'imap.zoho.com', limit: 450,
+    help: 'Use your Zoho email and password (or an app-specific password if 2FA is on). IMAP must be enabled in Zoho Mail settings.' },
+  mailgun: { label: 'Mailgun', host: 'smtp.mailgun.org', port: 587, sec: 'starttls', imap: '', limit: 0,
+    help: 'In Mailgun → Sending → Domain settings → SMTP credentials, use the login (e.g. postmaster@mg.yourdomain.com) and its password. Best for big campaigns. Mailgun doesn\'t receive replies — set your From address to a real inbox you read.' },
+  sendgrid: { label: 'SendGrid', host: 'smtp.sendgrid.net', port: 587, sec: 'starttls', imap: '', user: 'apikey', limit: 0,
+    help: 'Username is literally <span class="mono">apikey</span>; the password is a SendGrid API key with Mail Send permission. Your From address must be a verified sender in SendGrid.' },
+  custom: { label: 'Other SMTP server', host: '', port: 587, sec: 'starttls', imap: '', limit: 0,
+    help: 'Use the SMTP details from your email host (cPanel, GoDaddy, Namecheap, Fastmail, Amazon SES, etc.). Port 587 uses STARTTLS; 465 uses SSL.' },
+};
+const EM = { preset: '' };
+function setEmail(s) {
+  const own = s.email_provider === 'smtp';
+  const pk = EM.preset || s.email_preset || (own ? 'custom' : 'gmail');
+  EM.preset = pk;
+  const p = EMAIL_PRESETS[pk];
+  const sameP = pk === s.email_preset;
+  const v = (k, def) => (sameP || pk === 'custom') && s[k] ? s[k] : def;
+  const st = s.imap_status || '';
+  const stHtml = !st ? '' : st.startsWith('ok') ? `<span style="color:var(--ok)">✓ Connected</span> <span class="muted">· last checked ${esc(fmtDate(st.split(' · ')[1] || ''))}</span>` : `<span style="color:var(--danger)">${esc(st.replace(/^error: /, '').split(' · ')[0])}</span>`;
+  $('#set-body').innerHTML = `<div class="card" style="max-width:820px"><div class="card-head"><h3>Email sending</h3>${own ? `<span class="pill st-completed" style="text-transform:none">Sending as ${esc(s.email_from_address)}</span>` : '<span class="pill st-paused">Using KoldEmail default</span>'}</div>
+    <p class="muted small" style="margin-bottom:12px">Connect this sub-account's own mailbox or SMTP server so emails come from <b>your</b> address, and replies come back into Conversations. Until you connect one, emails go out from <span class="mono">${esc(s.system_email_from)}</span>.</p>
+    <div class="em-presets">${Object.entries(EMAIL_PRESETS).map(([k, x]) => `<button class="sms-prov ${pk === k ? 'on' : ''}" onclick="EM.preset='${k}';setEmail(S.settings)"><span class="grow" style="text-align:left"><b>${x.label}</b>${s.email_preset === k && own ? '<span class="small muted" style="display:block">Connected</span>' : ''}</span></button>`).join('')}</div>
+    <div class="hint-box" style="margin:14px 0">${p.help}</div>
+    <div class="grid2"><div class="fg"><label>From name</label><input id="em-fname" value="${esc(s.email_from_name || '')}" placeholder="${esc(s.name || 'Your business')}"></div>
+      <div class="fg"><label>From email</label><input id="em-from" type="email" value="${esc(s.email_from_address || '')}" placeholder="you@yourdomain.com" oninput="const u=$('#em-user');if(u&&!u.dataset.touched&&!'${p.user || ''}')u.value=this.value"></div></div>
+    <div class="grid2"><div class="fg"><label>Username</label><input id="em-user" value="${esc(p.user || v('smtp_user', s.email_from_address || ''))}" oninput="this.dataset.touched=1" placeholder="Usually your full email address"></div>
+      <div class="fg"><label>${p.appPw ? 'App Password' : 'Password'}</label><input id="em-pass" type="password" autocomplete="new-password" placeholder="${s.smtp_pass_set && own ? '•••••••• (saved — leave blank to keep)' : p.appPw ? '16-letter app password' : 'Password or API key'}"></div></div>
+    <details ${pk === 'custom' ? 'open' : ''} style="margin-bottom:12px"><summary class="small muted" style="cursor:pointer">Server settings ${pk === 'custom' ? '' : '(filled in for ' + p.label + ')'}</summary>
+      <div class="grid-srv" style="margin-top:8px"><div class="fg"><label>SMTP server</label><input id="em-host" value="${esc(v('smtp_host', p.host))}" placeholder="smtp.yourhost.com"></div>
+      <div class="fg"><label>Port</label><input id="em-port" type="number" value="${esc(v('smtp_port', p.port))}"></div>
+      <div class="fg"><label>Security</label><select id="em-sec">${[['starttls', 'STARTTLS (587)'], ['ssl', 'SSL/TLS (465)'], ['none', 'None']].map(([k, l]) => `<option value="${k}" ${v('smtp_security', p.sec) === k ? 'selected' : ''}>${l}</option>`).join('')}</select></div></div>
+      <div class="fg"><label>Daily sending limit</label><input id="em-limit" type="number" min="0" value="${esc(v('email_daily_limit', p.limit))}" style="max-width:160px"><div class="hint">0 = no limit. When a campaign hits the limit it pauses and continues tomorrow, which protects your mailbox from being suspended.</div></div></details>
+    <div class="section-title">Replies</div>
+    <label class="check" style="margin-bottom:8px"><input type="checkbox" id="em-imap" ${s.imap_enabled && sameP ? 'checked' : (!sameP && p.imap ? 'checked' : '')} onchange="$('#em-imap-box').style.display=this.checked?'':'none'"> Check this inbox for replies (IMAP) — replies from contacts show up in their conversation and trigger "Customer Replied" workflows; bounced emails unsubscribe the contact</label>
+    <div id="em-imap-box" style="${(s.imap_enabled && sameP) || (!sameP && p.imap) ? '' : 'display:none'}"><div class="grid-srv"><div class="fg"><label>IMAP server</label><input id="em-ihost" value="${esc(v('imap_host', p.imap))}" placeholder="imap.yourhost.com"></div><div class="fg"><label>Port</label><input id="em-iport" type="number" value="${esc(v('imap_port', 993))}"></div><div class="fg"><label>Status</label><div style="padding-top:8px" class="small">${stHtml || '<span class="muted">Not checked yet</span>'}</div></div></div>
+      <details class="small muted" style="margin-bottom:10px"><summary style="cursor:pointer">Different login for the inbox?</summary><div class="grid2" style="margin-top:8px"><div class="fg"><label>IMAP username</label><input id="em-iuser" value="${esc(s.imap_user || '')}" placeholder="Same as above"></div><div class="fg"><label>IMAP password</label><input id="em-ipass" type="password" autocomplete="new-password" placeholder="${s.imap_pass_set ? '•••••••• (saved)' : 'Same as above'}"></div></div></details></div>
+    <div class="row" style="margin-top:6px"><button onclick="saveEmail()">Save & connect</button>${own ? `<button class="btn-sec" onclick="if(confirm('Disconnect this email account? Emails will go out from the KoldEmail default address.'))saveSettings({email_provider:'',imap_enabled:0},'Email disconnected').then(()=>{EM.preset='';setEmail(S.settings)})">Disconnect</button>` : ''}</div>
+    <div id="em-result" class="hint" style="margin-top:8px"></div>
+    ${own ? `<div class="section-title">Test it</div><div class="row"><input id="em-test" type="email" value="${esc(S.me?.user?.email || '')}" placeholder="Send a test email to…" style="max-width:280px"><button class="btn-sec" onclick="testEmail(this)">Send test email</button>${s.imap_enabled ? '<button class="btn-sec" onclick="checkReplies(this)">Check for replies now</button>' : ''}</div><div id="em-test-result" class="hint"></div>` : ''}
+  </div>`;
+}
+async function saveEmail() {
+  const from = $('#em-from').value.trim();
+  if (!from) return toast('Enter the email address you send from', 'err');
+  const pw = $('#em-pass').value.trim();
+  const own = S.settings.email_provider === 'smtp';
+  if (!pw && !(own && S.settings.smtp_pass_set)) return toast('Enter the password' + (EMAIL_PRESETS[EM.preset].appPw ? ' (App Password)' : ''), 'err');
+  const imap = $('#em-imap').checked;
+  const body = { email_provider: 'smtp', email_preset: EM.preset, email_from_name: $('#em-fname').value, email_from_address: from, smtp_user: $('#em-user').value.trim() || from,
+    smtp_pass: pw, smtp_host: $('#em-host').value.trim(), smtp_port: $('#em-port').value, smtp_security: $('#em-sec').value, email_daily_limit: $('#em-limit').value || 0,
+    imap_enabled: imap ? 1 : 0, imap_host: imap ? $('#em-ihost').value.trim() : S.settings.imap_host, imap_port: $('#em-iport').value || 993, imap_user: $('#em-iuser').value.trim(), imap_pass: $('#em-ipass').value.trim() };
+  if (!body.smtp_host) return toast('Enter the SMTP server', 'err');
+  if (imap && !body.imap_host) return toast('Enter the IMAP server or turn off reply checking', 'err');
+  const r = await saveSettings(body, 'Email settings saved — testing connection…');
+  if (!r) return;
+  setEmail(S.settings);
+  $('#em-result').textContent = 'Testing the connection…';
+  try {
+    const t = await post('/settings/email/test', {});
+    const line = (l, x) => x == null ? '' : x === 'ok' ? `<div style="color:var(--ok)">✓ ${l} works</div>` : `<div style="color:var(--danger)">✗ ${l}: ${esc(x)}</div>`;
+    $('#em-result').innerHTML = line('Sending (SMTP)', t.smtp) + line('Reply checking (IMAP)', t.imap);
+  } catch (e) { $('#em-result').innerHTML = `<span style="color:var(--danger)">${esc(e.message)}</span>`; }
+}
+async function testEmail(btn) {
+  btn.disabled = true; $('#em-test-result').textContent = 'Sending…';
+  try { const t = await post('/settings/email/test', { to: $('#em-test').value.trim() }); $('#em-test-result').innerHTML = t.smtp === 'ok' ? `<span style="color:var(--ok)">✓ Sent — check ${esc($('#em-test').value)} (and the spam folder).</span>` : `<span style="color:var(--danger)">${esc(t.smtp)}</span>`; }
+  catch (e) { $('#em-test-result').innerHTML = `<span style="color:var(--danger)">${esc(e.message)}</span>`; }
+  btn.disabled = false;
+}
+async function checkReplies(btn) {
+  btn.disabled = true; $('#em-test-result').textContent = 'Checking the inbox…';
+  try { const r = await post('/settings/email/check-replies', {}); S.settings = await api('/settings');
+    $('#em-test-result').innerHTML = r.ok ? `<span style="color:var(--ok)">✓ Inbox connected.</span> ${r.started ? 'Watching for new replies from now on.' : `${r.imported} new repl${r.imported === 1 ? 'y' : 'ies'} from contacts${r.bounces ? `, ${r.bounces} bounce${r.bounces === 1 ? '' : 's'}` : ''}.`}` : `<span style="color:var(--danger)">${esc(r.error)}</span>`; }
+  catch (e) { $('#em-test-result').innerHTML = `<span style="color:var(--danger)">${esc(e.message)}</span>`; }
+  btn.disabled = false;
+}
 function setAI(s) {
   $('#set-body').innerHTML = `<div class="card" style="max-width:760px"><h3>AI auto-reply</h3><p class="muted small" style="margin-bottom:12px">When enabled, inbound texts get an automatic AI reply (not for STOP/START or DND contacts). You can also use the "AI reply" workflow step instead.</p>
   <div class="grid2"><div class="fg"><label>Provider</label><select id="ai-prov"><option value="openai" ${s.ai_provider === 'openai' ? 'selected' : ''}>OpenAI</option><option value="anthropic" ${s.ai_provider === 'anthropic' ? 'selected' : ''}>Anthropic</option></select></div><div class="fg"><label>Model</label><input id="ai-model" value="${esc(s.ai_model)}" placeholder="gpt-4o-mini / claude-3-5-haiku-latest"></div></div>
