@@ -231,8 +231,8 @@ async function refreshUnread() {
 }
 
 // ---------- router ----------
-const PAGES = { dashboard: pageDashboard, conversations: pageConversations, contacts: pageContacts, opportunities: pageOpportunities, calendars: pageCalendars, campaigns: pageCampaigns, workflows: pageWorkflows, templates: pageTemplates, links: pageLinks, forms: pageForms, settings: pageSettings };
-const TITLES = { dashboard: 'Dashboard', conversations: 'Conversations', contacts: 'Contacts', opportunities: 'Opportunities', calendars: 'Calendars', campaigns: 'Campaigns', workflows: 'Workflows', templates: 'Templates', links: 'Trigger Links', forms: 'Forms', settings: 'Settings' };
+const PAGES = { dashboard: pageDashboard, conversations: pageConversations, contacts: pageContacts, opportunities: pageOpportunities, calendars: pageCalendars, campaigns: pageCampaigns, workflows: pageWorkflows, templates: pageTemplates, links: pageLinks, sites: pageSites, reputation: pageReputation, forms: pageForms, settings: pageSettings };
+const TITLES = { dashboard: 'Dashboard', conversations: 'Conversations', contacts: 'Contacts', opportunities: 'Opportunities', calendars: 'Calendars', campaigns: 'Campaigns', workflows: 'Workflows', templates: 'Templates', links: 'Trigger Links', sites: 'Sites & Funnels', reputation: 'Reputation', forms: 'Forms', settings: 'Settings' };
 async function route() {
   clearTimers();
   closePopover();
@@ -252,7 +252,7 @@ window.addEventListener('hashchange', route);
 async function pageDashboard() {
   const st = await api('/stats');
   const set = await api('/settings');
-  const ico = { link_click: '🔗', email_in: '✉', note: '📝', task: '✓', dnd: '🚫', sms_out: '➚', sms_in: '✉', sms_failed: '⚠', tag: '🏷', created: '＋', form: '☰', email_out: '@' };
+  const ico = { review: '⭐', call: '📞', webchat: '💬', link_click: '🔗', email_in: '✉', note: '📝', task: '✓', dnd: '🚫', sms_out: '➚', sms_in: '✉', sms_failed: '⚠', tag: '🏷', created: '＋', form: '☰', email_out: '@' };
   $('#page').innerHTML = `
   ${!set.sms_provider ? `<div class="card" style="border-color:#f5b84a66"><b>Connect a phone number to start texting.</b> <span class="muted">Add your Twilio details in</span> <a href="#/settings/phone">Settings → Phone & SMS</a>.</div>` : ''}
   <div class="stats">
@@ -477,6 +477,7 @@ function renderBulk() {
     <button class="btn-sm" onclick="bulkSms()">${ic('sms')}Send SMS</button>
     <button class="btn-sec btn-sm" onclick="bulkEmail()">${ic('mail')}Send Email</button>
     <button class="btn-sec btn-sm" onclick="bulkWorkflow()">${ic('workflow')}Add to Workflow</button>
+    <button class="btn-sec btn-sm" onclick="bulkReview()">${ic('star')}Request review</button>
     <button class="btn-sec btn-sm" onclick="bulkTag('add_tag')">${ic('tag')}Add Tag</button>
     <button class="btn-sec btn-sm" onclick="bulkPipeline()">${ic('kanban')}Add to Pipeline</button>
     <button class="btn-sec btn-sm" data-pop onclick="bulkMore(this)">${ic('more')}More</button></div>`;
@@ -970,7 +971,7 @@ function campAudChange() { const v = $('#cm-aud').value; $('#cm-aud-tag').style.
 // =====================================================================
 const ACTIONS = {
   send_sms: 'Send SMS', send_email: 'Send email', internal_notify: 'Notify me (email)', wait: 'Wait', add_tag: 'Add tag', remove_tag: 'Remove tag',
-  update_field: 'Update contact field', condition: 'If / Else (continue only if…)', opportunity: 'Create / update opportunity', set_dnd: 'Set DND', add_note: 'Add note', create_task: 'Create task', ai_reply: 'AI reply', webhook: 'Webhook',
+  update_field: 'Update contact field', condition: 'If / Else (continue only if…)', opportunity: 'Create / update opportunity', set_dnd: 'Set DND', add_note: 'Add note', create_task: 'Create task', send_review_request: 'Send review request', ai_reply: 'AI reply', webhook: 'Webhook',
 };
 function pipelineSelect(cur, on) { return `<select onchange="${on}"><option value="">Any pipeline</option>${S.pipelines.map((p) => `<option value="${p.id}" ${String(p.id) === String(cur) ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select>`; }
 function stageSelect(pid, cur, on, anyLabel = 'Any stage') { const p = S.pipelines.find((x) => String(x.id) === String(pid)); return `<select onchange="${on}"><option value="">${anyLabel}</option>${(p ? p.stages : []).map((s) => `<option value="${s.id}" ${String(s.id) === String(cur) ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}</select>`; }
@@ -1004,10 +1005,12 @@ function wfRender() {
   const t = WF.trigger_type;
   let cfg = '';
   if (t === 'tag_added' || t === 'tag_removed') cfg = `<div class="fg"><label>Tag</label><input list="wf-tags" value="${esc(tc.tag || '')}" oninput="WF.trigger_config.tag=this.value" placeholder="Any tag (leave blank)"><datalist id="wf-tags">${S.tags.map((x) => `<option value="${esc(x.name)}">`).join('')}</datalist></div>`;
+  if (t === 'review_submitted') cfg = `<div class="fg"><label>Which ratings</label><select onchange="WF.trigger_config.sentiment=this.value"><option value="">Any rating</option><option value="positive" ${tc.sentiment === 'positive' ? 'selected' : ''}>Happy (at or above your threshold)</option><option value="negative" ${tc.sentiment === 'negative' ? 'selected' : ''}>Unhappy (left private feedback)</option></select></div>`;
+  if (t === 'missed_call') cfg = '<div class="hint">Fires when someone calls your Twilio number and nobody answers. Turn on missed-call text back in Settings → Phone & SMS.</div>';
   if (t === 'trigger_link_clicked') cfg = `<div class="fg"><label>Link</label><select onchange="WF.trigger_config.link_id=this.value"><option value="">Any trigger link</option>${(WF.links || []).map((l) => `<option value="${l.id}" ${String(tc.link_id) === String(l.id) ? 'selected' : ''}>${esc(l.name)}</option>`).join('')}</select><div class="hint">Fires the first time a contact clicks the link. Create links under Marketing → Trigger Links.</div></div>`;
   if (t === 'form_submitted') cfg = `<div class="fg"><label>Form</label><select onchange="WF.trigger_config.form_key=this.value"><option value="">Any form</option>${WF.forms.map((f) => `<option value="${esc(f.form_key)}" ${tc.form_key === f.form_key ? 'selected' : ''}>${esc(f.name)}</option>`).join('')}</select></div>`;
   if (t === 'customer_replied') cfg = `<div class="fg"><label>Only if the reply contains (optional)</label><input value="${esc(tc.keyword || '')}" oninput="WF.trigger_config.keyword=this.value" placeholder="e.g. yes"></div>
-    <div class="fg"><label>Channel</label><select onchange="WF.trigger_config.channel=this.value"><option value="">SMS or email</option><option value="sms" ${tc.channel === 'sms' ? 'selected' : ''}>SMS only</option><option value="email" ${tc.channel === 'email' ? 'selected' : ''}>Email only</option></select></div>
+    <div class="fg"><label>Channel</label><select onchange="WF.trigger_config.channel=this.value"><option value="">SMS or email</option><option value="sms" ${tc.channel === 'sms' ? 'selected' : ''}>SMS only</option><option value="email" ${tc.channel === 'email' ? 'selected' : ''}>Email only</option><option value="webchat" ${tc.channel === 'webchat' ? 'selected' : ''}>Web chat only</option></select></div>
     <div class="fg"><label>Only if the reply type is (Sendivo AI classification)</label><select onchange="WF.trigger_config.reply_class=this.value"><option value="">Any reply</option>${Object.entries(REPLY_CLASSES).map(([k, v]) => `<option value="${k}" ${tc.reply_class === k ? 'selected' : ''}>${v[0]}</option>`).join('')}</select><div class="hint">Sendivo labels each reply automatically — e.g. start a workflow only when a lead replies Positive.</div></div>`;
   if (t === 'manual') cfg = `<div class="hint">Contacts enter this workflow only when you add them from the Contacts page (select → "Add to workflow").</div>`;
   if (['opportunity_created', 'opportunity_stage_changed', 'opportunity_status_changed'].includes(t)) {
@@ -1076,6 +1079,7 @@ function stepHtml(s, i) {
     case 'set_dnd': body = `<select onchange="wfSet(${i},'dnd',+this.value)"><option value="1" ${c.dnd ? 'selected' : ''}>Turn DND on (stop all messages)</option><option value="0" ${!c.dnd ? 'selected' : ''}>Turn DND off</option></select>`; break;
     case 'add_note': body = composer(`wf-note-${i}`, c.body || '', { rows: 2, oninput: `wfSet(${i},'body',this.value)`, sms: false, noTemplates: true, noPreview: true }); break;
     case 'create_task': body = `<div class="grid2"><div><label>Task</label><input value="${esc(c.title || '')}" ${on('title')}></div><div><label>Due in (days, 0 = no due date)</label><input type="number" min="0" step="any" value="${esc(c.due_in_days ?? 1)}" ${on('due_in_days')}></div></div>`; break;
+    case 'send_review_request': body = `<div class="fg"><label>Send by</label><select onchange="WF.steps[${i}].config.channel=this.value"><option value="sms">Text message</option><option value="email" ${s.config.channel === 'email' ? 'selected' : ''}>Email</option></select></div><div class="muted small">Sends your review request message (set it under Marketing → Reputation) with the contact's personal rating link.</div>`; break;
     case 'ai_reply': body = '<div class="muted small">Sends an AI-written reply based on the conversation, using your AI settings (Settings → AI Assistant). Only replies if the last message is from the contact.</div>'; break;
     case 'webhook': body = `<input value="${esc(c.url || '')}" ${on('url')} placeholder="https://hooks.zapier.com/…"><div class="hint">POSTs the contact (all fields, custom fields and tags) as JSON.</div>`; break;
     default: body = '<div class="muted">Unknown step</div>';
@@ -1135,6 +1139,286 @@ function openLink(id) {
   $('#lk-go').onclick = async (e) => { const body = { name: $('#lk-name').value.trim(), url: $('#lk-url').value.trim() }; if (await act(() => (id ? patch(`/trigger-links/${id}`, body) : post('/trigger-links', body)), 'Link saved')) { closeModal(e.target); S.merge = (await api('/merge-fields')).groups; pageLinks(); } };
 }
 async function delLink(id) { if (confirm('Delete this trigger link? Links already sent keep working, but new messages can\'t use it.') && await act(() => del(`/trigger-links/${id}`), 'Deleted')) { S.merge = (await api('/merge-fields')).groups; pageLinks(); } }
+
+// =====================================================================
+// SITES & FUNNELS (website builder)
+// =====================================================================
+let SE = null; // site editor state
+async function pageSites(parts) {
+  if (parts && parts[0]) return siteEditor(+parts[0]);
+  $('#topbar-right').innerHTML = `<button class="btn-sec" onclick="newSite('funnel')">${ic('layers')}New funnel</button><button onclick="newSite('website')">${ic('plus')}New website</button>`;
+  const [d, st] = await Promise.all([api('/sites'), api('/settings')]);
+  S.sitesMeta = d;
+  const cards = d.sites.map((s) => `<div class="site-card">
+      <div class="site-thumb" style="background:linear-gradient(135deg,${esc(s.theme.color)},#0b1020)"><span>${esc(s.name)}</span><em>${s.kind === 'funnel' ? 'Funnel' : 'Website'}</em></div>
+      <div class="site-body"><div class="row" style="justify-content:space-between"><b class="link" onclick="location.hash='#/sites/${s.id}'">${esc(s.name)}</b>${s.status === 'published' ? '<span class="pill st-done">Live</span>' : '<span class="pill">Draft</span>'}</div>
+      <div class="small muted trunc">${s.status === 'published' ? `<a href="${esc(s.url)}" target="_blank" rel="noopener">${esc(s.url.replace(/^https?:\/\//, ''))}</a>` : esc(s.url.replace(/^https?:\/\//, ''))}</div>
+      <div class="site-stats"><span><b>${s.pages.length}</b> page${s.pages.length === 1 ? '' : 's'}</span><span><b>${s.views.toLocaleString()}</b> views</span><span><b>${s.leads.toLocaleString()}</b> leads</span></div>
+      <div class="row" style="gap:6px"><button class="btn-sm" onclick="location.hash='#/sites/${s.id}'">${ic('edit')}Edit</button>${s.status === 'published' ? `<a class="btn btn-sm btn-sec" href="${esc(s.url)}" target="_blank" rel="noopener">${ic('link')}View</a>` : ''}<button class="btn-sm btn-sec" onclick="delSite(${s.id})">${ic('trash')}</button></div></div></div>`).join('');
+  $('#page').innerHTML = `${d.sites.length ? `<div class="site-grid">${cards}</div>` : `<div class="card empty"><div style="font-size:40px">🌐</div><div style="font-size:17px;margin:6px 0"><b>Build a website or funnel in about a minute</b></div>
+      <div class="muted" style="max-width:520px;margin:0 auto 14px">Describe the business and AI writes the whole site: headline, services, reviews, FAQ and a lead form that drops leads straight into your CRM. Edit anything after, then publish.</div>
+      <div class="row" style="justify-content:center;gap:8px"><button onclick="newSite('website')">${ic('plus')}New website</button><button class="btn-sec" onclick="newSite('funnel')">${ic('layers')}New funnel</button></div></div>`}
+    ${chatWidgetCard(st)}${d.is_admin ? '<div id="plat-ai"></div>' : ''}`;
+  if (d.is_admin) loadPlatformAi();
+}
+function chatWidgetCard(s) {
+  const code = `<script src="${location.origin}/widget/${s.widget_key}.js" async></script>`;
+  return `<div class="card" style="max-width:900px"><h3>💬 Web chat widget</h3><p class="muted small" style="margin-bottom:10px">A "Text us" bubble for any website. Visitors leave their name, mobile number and question. They become a contact, the message lands in Conversations, and they get an instant text back so you can keep the conversation going by SMS. It's added to your KoldEmail sites automatically.</p>
+    <label class="check" style="margin-bottom:10px"><input type="checkbox" id="cw-on" ${s.chat_widget_enabled ? 'checked' : ''}> Show the chat widget</label>
+    <div class="grid2"><div class="fg"><label>Color</label><input id="cw-color" type="color" value="${esc(s.chat_widget_color || '#2563eb')}" style="height:40px;padding:4px"></div>
+    <div class="fg"><label>Greeting</label><input id="cw-greet" value="${esc(s.chat_widget_greeting || '')}" placeholder="Hi there! Have a question? Text us here."></div></div>
+    <div class="fg"><label>Instant text back</label>${composer('cw-reply', s.chat_widget_reply || '', { rows: 2, sms: true })}</div>
+    <div class="row" style="gap:8px;margin-bottom:12px"><button onclick="saveSettings({chat_widget_enabled:$('#cw-on').checked?1:0,chat_widget_color:$('#cw-color').value,chat_widget_greeting:$('#cw-greet').value,chat_widget_reply:$('#cw-reply').value},'Chat widget saved')">Save</button></div>
+    <div class="fg"><label>Put it on any other website (paste before &lt;/body&gt;)</label><div class="row" style="gap:6px;flex-wrap:nowrap"><input class="mono grow" readonly value="${esc(code)}" onclick="this.select()"><button class="btn-sec" onclick="navigator.clipboard.writeText(${esc(JSON.stringify(code))}).then(()=>toast('Copied'))">${ic('copy')}Copy</button></div></div></div>`;
+}
+async function loadPlatformAi() {
+  const a = await api('/admin/ai');
+  $('#plat-ai').innerHTML = `<div class="card" style="max-width:900px"><h3>✨ AI for all sub-accounts <span class="pill">Agency</span></h3><p class="muted small" style="margin-bottom:10px">Sub-accounts without their own AI key use this key to write websites and sections. Each one is limited to ${a.daily_limit} AI generations per day. A full website costs about 2–5¢ with Claude Haiku or GPT-4o-mini. ${a.used_30d} AI generations used this month.</p>
+    <div class="grid-srv"><div class="fg"><label>API key ${a.key_set ? '<span class="pill st-done">Saved</span>' : ''}</label><input id="pa-key" type="password" placeholder="${a.key_set ? '•••••••• (leave blank to keep)' : 'sk-ant-… or sk-…'}" autocomplete="off"></div>
+    <div class="fg"><label>Provider</label><select id="pa-prov"><option value="anthropic" ${a.provider === 'anthropic' ? 'selected' : ''}>Anthropic (Claude)</option><option value="openai" ${a.provider === 'openai' ? 'selected' : ''}>OpenAI</option></select></div>
+    <div class="fg"><label>Model (optional)</label><input id="pa-model" value="${esc(a.model || '')}" placeholder="claude-haiku-4-5 / gpt-4o-mini"></div></div>
+    <div class="row" style="gap:8px"><button onclick="savePlatformAi()">Save</button>${a.key_set ? '<button class="btn-sec" onclick="savePlatformAi(true)">Remove key</button>' : ''}</div></div>`;
+}
+async function savePlatformAi(clear) {
+  const body = clear ? { clear_key: true } : { provider: $('#pa-prov').value, model: $('#pa-model').value.trim(), key: $('#pa-key').value.trim() };
+  if (await act(() => patch('/admin/ai', body), clear ? 'Key removed' : 'Saved')) loadPlatformAi();
+}
+async function delSite(id) { if (confirm('Delete this site and all its pages? This can’t be undone.') && await act(() => del(`/sites/${id}`), 'Site deleted')) pageSites(); }
+function newSite(kind) {
+  const ai = S.sitesMeta ? S.sitesMeta.ai_ready : false;
+  const st = S.settings || {};
+  const m = openModal(`${modalHead(kind === 'funnel' ? 'New funnel' : 'New website')}
+    <p class="muted small" style="margin-bottom:12px">${kind === 'funnel' ? 'A focused landing page that collects leads, plus a thank-you page with your booking calendar.' : 'A full website with Home, Services, About and Contact pages, each with a lead form.'}</p>
+    <div class="grid2"><div class="fg"><label>Site name</label><input id="ns-name" placeholder="e.g. Waters Tree Service"></div><div class="fg"><label>Business name</label><input id="ns-biz" value="${esc(st.name || '')}"></div>
+    <div class="fg"><label>What kind of business?</label><input id="ns-ind" placeholder="e.g. tree service, roofing, med spa"></div><div class="fg"><label>City / service area</label><input id="ns-city" placeholder="e.g. Tulsa, OK"></div>
+    <div class="fg"><label>Services (comma separated)</label><input id="ns-svc" placeholder="Tree removal, Trimming, Stump grinding"></div><div class="fg"><label>Phone</label><input id="ns-phone" placeholder="(918) 555-0100"></div></div>
+    <div class="fg"><label>Anything else? (offer, what makes them different, tone)</label><textarea id="ns-desc" rows="3" placeholder="Family owned since 1998, 24/7 emergency service, free estimates, 10% off for seniors…"></textarea></div>
+    <div class="row" style="gap:14px;align-items:center;margin-bottom:6px"><div class="fg" style="margin:0"><label>Brand color</label><input id="ns-color" type="color" value="#16a34a" style="height:40px;width:70px;padding:4px"></div>
+    <label class="check" style="margin-top:18px"><input type="checkbox" id="ns-ai" ${ai ? 'checked' : 'disabled'}> ✨ Write it with AI ${ai ? '' : '<span class="muted small">(add an AI key in Settings → AI first)</span>'}</label></div>
+    <div class="modal-foot"><button class="btn-sec" onclick="closeModal(this)">Cancel</button><button id="ns-go">${ic('zap')}Build my ${kind === 'funnel' ? 'funnel' : 'site'}</button></div>`, 'wide');
+  $('#ns-go').onclick = async (e) => {
+    const name = $('#ns-name').value.trim() || $('#ns-biz').value.trim();
+    if (!name) return toast('Name your site', 'err');
+    const useAi = $('#ns-ai').checked;
+    e.target.disabled = true; e.target.innerHTML = useAi ? '✨ Writing your site… (20–60s)' : 'Building…';
+    const r = await act(() => post('/sites', { kind, name, business: $('#ns-biz').value.trim(), industry: $('#ns-ind').value.trim(), city: $('#ns-city').value.trim(), services: $('#ns-svc').value.trim(), phone: $('#ns-phone').value.trim(), description: $('#ns-desc').value.trim(), color: $('#ns-color').value, use_ai: useAi }));
+    if (!r) { e.target.disabled = false; e.target.textContent = 'Try again'; return; }
+    closeModal(m);
+    if (r.ai_note) toast(r.ai_note, 'err'); else toast(r.used_ai ? '✨ Your site is ready — review it and hit Publish' : 'Site created — edit it and hit Publish');
+    location.hash = `#/sites/${r.site.id}`;
+  };
+}
+
+// ---- editor ----
+async function siteEditor(id) {
+  const [d, meta] = await Promise.all([api(`/sites/${id}`), S.sitesMeta ? Promise.resolve(S.sitesMeta) : api('/sites')]);
+  S.sitesMeta = meta;
+  const s = d.site;
+  SE = { site: s, pageId: (SE && SE.site.id === id && s.pages.some((p) => p.id === SE.pageId)) ? SE.pageId : s.pages[0].id, theme: { ...s.theme }, settings: { ...s.settings }, sel: null, tab: 'sections', dirty: false, device: 'desktop' };
+  SE.blocks = JSON.parse(JSON.stringify(s.pages.find((p) => p.id === SE.pageId).blocks));
+  $('#page-title').innerHTML = `<span class="link" onclick="location.hash='#/sites'">Sites</span> <span class="muted">/</span> ${esc(s.name)}`;
+  renderSiteTop();
+  $('#page').innerHTML = `<div class="se"><div class="se-left" id="se-left"></div><div class="se-right"><div class="se-frame-wrap" id="se-wrap"><iframe id="se-frame" sandbox="allow-scripts allow-popups" title="Preview"></iframe></div></div></div>`;
+  renderSELeft(); sePreview(true);
+}
+function renderSiteTop() {
+  const s = SE.site;
+  $('#topbar-right').innerHTML = `<select id="se-page" onchange="seSwitchPage(+this.value)" style="width:auto">${s.pages.map((p) => `<option value="${p.id}" ${p.id === SE.pageId ? 'selected' : ''}>${esc(p.title)}${p.path ? ` (/${esc(p.path)})` : ' (home)'}</option>`).join('')}</select>
+    <div class="seg"><button class="${SE.device === 'desktop' ? 'on' : ''}" onclick="SE.device='desktop';renderSiteTop();$('#se-wrap').className='se-frame-wrap';seFit()">🖥</button><button class="${SE.device === 'mobile' ? 'on' : ''}" onclick="SE.device='mobile';renderSiteTop();$('#se-wrap').className='se-frame-wrap mobile';seFit()">📱</button></div>
+    <button class="btn-sec" id="se-save" onclick="seSave()">${SE.dirty ? 'Save' : 'Saved'}</button>
+    ${s.status === 'published' ? `<a class="btn btn-sec" href="${esc(s.url)}${sePage().path ? '/' + esc(sePage().path) : ''}" target="_blank" rel="noopener">${ic('link')}View live</a><button class="btn-sec" onclick="sePublish('draft')">Unpublish</button>` : `<button onclick="sePublish('published')">${ic('send')}Publish</button>`}`;
+}
+function seMark() { SE.dirty = true; const b = $('#se-save'); if (b) b.textContent = 'Save'; }
+function sePage() { return SE.site.pages.find((p) => p.id === SE.pageId); }
+function seBT(t) { return S.sitesMeta.block_types[t]; }
+function blockSummary(b) { return b.headline || b.title || (b.items && b.items[0] && (b.items[0].title || b.items[0].q || b.items[0].text || b.items[0].value)) || ''; }
+function renderSELeft() {
+  const el = $('#se-left');
+  const tabs = `<div class="se-tabs">${[['sections', 'Sections'], ['design', 'Design'], ['settings', 'Settings']].map(([k, l]) => `<button class="${SE.tab === k ? 'on' : ''}" onclick="SE.tab='${k}';SE.sel=null;renderSELeft()">${l}</button>`).join('')}</div>`;
+  if (SE.tab === 'sections' && SE.sel !== null && SE.blocks[SE.sel]) { el.innerHTML = tabs + seBlockEditor(SE.sel); return; }
+  if (SE.tab === 'design') { el.innerHTML = tabs + seDesign(); return; }
+  if (SE.tab === 'settings') { el.innerHTML = tabs + seSettings(); return; }
+  el.innerHTML = tabs + `<div class="se-list">${SE.blocks.map((b, i) => { const bt = seBT(b.type) || { label: b.type, icon: '▫' }; return `<div class="se-item" onclick="SE.sel=${i};renderSELeft();seScrollTo('${esc(b.id)}')">
+      <span class="se-ico">${bt.icon}</span><div class="grow" style="min-width:0"><div><b>${esc(bt.label)}</b></div><div class="small muted trunc">${esc(blockSummary(b))}</div></div>
+      <div class="se-acts" onclick="event.stopPropagation()"><button class="icon-btn" title="Move up" ${i ? '' : 'disabled'} onclick="seMove(${i},-1)">↑</button><button class="icon-btn" title="Move down" ${i < SE.blocks.length - 1 ? '' : 'disabled'} onclick="seMove(${i},1)">↓</button><button class="icon-btn" title="Duplicate" onclick="seDup(${i})">${ic('copy')}</button><button class="icon-btn" title="Delete" onclick="seDel(${i})">${ic('trash')}</button></div></div>`; }).join('') || '<div class="muted small" style="padding:14px">No sections yet.</div>'}</div>
+    <button class="btn-sec" style="width:100%;margin-top:10px" onclick="seAddMenu()">${ic('plus')}Add section</button>
+    <div class="hint" style="margin-top:12px">Click a section to edit it. Changes show on the right right away. Hit <b>Save</b> when you're done, then <b>Publish</b>.</div>`;
+}
+function seScrollTo(id) { SE.scrollTo = id; sePreview(); }
+function seMove(i, dir) { const b = SE.blocks.splice(i, 1)[0]; SE.blocks.splice(i + dir, 0, b); seMark(); renderSELeft(); sePreview(); }
+function seDup(i) { const b = JSON.parse(JSON.stringify(SE.blocks[i])); b.id = Math.random().toString(36).slice(2, 10); SE.blocks.splice(i + 1, 0, b); seMark(); renderSELeft(); sePreview(); }
+function seDel(i) { if (!confirm('Delete this section?')) return; SE.blocks.splice(i, 1); seMark(); renderSELeft(); sePreview(); }
+const SE_DEFAULTS = {
+  hero: { headline: 'Your headline here', subheadline: 'One sentence on why customers should pick you.', button_text: 'Get a free quote', button_link: '#quote', style: 'gradient' },
+  features: { title: 'Our services', items: [{ icon: '⭐', title: 'Service one', text: 'Short description.' }, { icon: '🛠', title: 'Service two', text: 'Short description.' }, { icon: '✅', title: 'Service three', text: 'Short description.' }] },
+  text: { title: 'About us', body: 'Tell your story here.' }, stats: { items: [{ value: '500+', label: 'Happy customers' }, { value: '5★', label: 'Average rating' }, { value: '24h', label: 'Response time' }] },
+  testimonials: { title: 'What customers say', items: [{ quote: 'Fantastic service from start to finish.', name: 'Sarah M.', detail: '' }] }, gallery: { title: 'Our work', items: [] },
+  pricing: { title: 'Pricing', items: [{ name: 'Basic', price: '$99', period: '', features: 'Feature one\nFeature two', button_text: 'Get started', button_link: '#quote' }, { name: 'Pro', price: '$199', period: '', features: 'Everything in Basic\nFeature three', button_text: 'Get started', button_link: '#quote', featured: true }] },
+  faq: { title: 'Frequently asked questions', items: [{ q: 'Do you offer free estimates?', a: 'Yes, always free.' }] }, cta: { headline: 'Ready to get started?', text: '', button_text: 'Get a free quote', button_link: '#quote' },
+  form: { id: 'quote', title: 'Get your free quote', text: 'We’ll text you back within minutes.', show_email: true, show_message: true, button_text: 'Send', tags: 'website lead' },
+  calendar: { title: 'Book a time', text: '' }, video: { title: '', url: '' }, contact: { title: 'Contact us', phone: '', email: '', address: '', hours: '', show_map: true }, logos: { title: '', items: [{ text: 'Licensed & insured' }, { text: 'Free estimates' }] },
+};
+function seAddMenu() {
+  const bts = S.sitesMeta.block_types;
+  const m = openModal(`${modalHead('Add a section')}<div class="se-add">${Object.entries(bts).map(([k, b]) => `<button class="btn-sec" data-t="${k}"><span style="font-size:22px">${b.icon}</span><span>${esc(b.label)}</span></button>`).join('')}</div>`);
+  $$('.se-add button', m).forEach((b) => b.onclick = () => { const t = b.dataset.t; const nb = { type: t, id: Math.random().toString(36).slice(2, 10), ...JSON.parse(JSON.stringify(SE_DEFAULTS[t] || {})) }; if (t === 'form' && SE.blocks.some((x) => x.id === 'quote')) nb.id = 'form-' + nb.id; SE.blocks.push(nb); SE.sel = SE.blocks.length - 1; closeModal(m); seMark(); renderSELeft(); seScrollTo(nb.id); });
+}
+function seGet(path) { return path.split('.').reduce((o, k) => (o == null ? undefined : o[k]), SE.blocks); }
+function seSet(path, val) { const ks = path.split('.'); const last = ks.pop(); const o = ks.reduce((x, k) => x[k], SE.blocks); o[last] = val; seMark(); sePreview(); }
+function seField(f, path) {
+  const v = seGet(path);
+  const id = 'sef-' + path.replace(/\./g, '-');
+  const inp = `data-path="${path}"`;
+  if (f.type === 'checkbox') return `<label class="check" style="margin:4px 0 10px"><input type="checkbox" ${inp} ${v ? 'checked' : ''}> ${esc(f.label)}</label>`;
+  let ctl;
+  if (f.type === 'textarea') ctl = `<textarea id="${id}" rows="3" ${inp}>${esc(v || '')}</textarea>`;
+  else if (f.type === 'select') ctl = `<select ${inp}>${f.options.map((o) => `<option ${o === (v || f.options[0]) ? 'selected' : ''}>${o}</option>`).join('')}</select>`;
+  else if (f.type === 'form') ctl = `<select ${inp}><option value="">This site's form (${esc(SE.settings.form_key || '')})</option>${S.sitesMeta.forms.map((x) => `<option value="${esc(x.form_key)}" ${x.form_key === v ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select>`;
+  else if (f.type === 'calendar') ctl = S.sitesMeta.calendars.length ? `<select ${inp}><option value="">First calendar</option>${S.sitesMeta.calendars.map((x) => `<option value="${esc(x.slug)}" ${x.slug === v ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select>` : '<div class="hint">Create a calendar under Calendars first.</div>';
+  else if (f.type === 'image') ctl = `<div class="row" style="gap:6px;flex-wrap:nowrap"><input id="${id}" ${inp} value="${esc(v || '')}" placeholder="https://… or upload"><button type="button" class="btn-sec btn-sm" onclick="seUpload('${path}')">${ic('upload')}</button></div>${v ? `<img src="${esc(v)}" class="se-imgprev" alt="">` : ''}`;
+  else if (f.type === 'link') ctl = `<input id="${id}" ${inp} value="${esc(v || '')}" placeholder="#quote, /contact, tel:+1…, https://…" list="se-links">`;
+  else ctl = `<input id="${id}" ${inp} value="${esc(v || '')}">`;
+  return `<div class="fg"><label>${esc(f.label)}</label>${ctl}</div>`;
+}
+function seBlockEditor(i) {
+  const b = SE.blocks[i]; const bt = seBT(b.type);
+  const pages = SE.site.pages.map((p) => `<option value="/${esc(p.path)}">`).join('') + SE.blocks.filter((x) => x.id).map((x) => `<option value="#${esc(x.id)}">`).join('');
+  let html = `<div class="row" style="justify-content:space-between;margin-bottom:10px"><button class="btn-sec btn-sm" onclick="SE.sel=null;renderSELeft()">← All sections</button><b>${bt.icon} ${esc(bt.label)}</b></div><datalist id="se-links">${pages}</datalist><div id="se-fields">`;
+  for (const f of bt.fields) {
+    if (f.type === 'items') {
+      html += `<div class="section-title">${esc(f.label)}</div>${(b.items || []).map((it, j) => `<div class="se-itemcard"><div class="row" style="justify-content:space-between"><span class="small muted">#${j + 1}</span><div><button class="icon-btn" ${j ? '' : 'disabled'} onclick="seItemMove(${i},${j},-1)">↑</button><button class="icon-btn" onclick="seItemDel(${i},${j})">${ic('trash')}</button></div></div>${f.item_fields.map((sf) => seField(sf, `${i}.items.${j}.${sf.key}`)).join('')}</div>`).join('')}
+        <button class="btn-sec btn-sm" onclick="seItemAdd(${i})">${ic('plus')}Add</button>`;
+    } else html += seField(f, `${i}.${f.key}`);
+  }
+  html += `<div class="fg" style="margin-top:12px"><label>Section ID (for links like #quote)</label><input data-path="${i}.id" value="${esc(b.id || '')}"></div></div>`;
+  if (S.sitesMeta.ai_ready) html += `<div class="se-ai"><div class="section-title">✨ Rewrite with AI</div><div class="row" style="gap:6px;flex-wrap:nowrap"><input id="se-ai-ins" placeholder="e.g. punchier, mention 24/7 emergency service"><button class="btn-sm" id="se-ai-go" onclick="seAiBlock(${i})">Rewrite</button></div></div>`;
+  setTimeout(() => {
+    const box = $('#se-fields'); if (!box) return;
+    box.oninput = (e) => { const p = e.target.dataset.path; if (!p || e.target.type === 'checkbox') return; seSet(p, e.target.value); };
+    box.onchange = (e) => { const p = e.target.dataset.path; if (!p) return; if (e.target.type === 'checkbox') seSet(p, e.target.checked); if (/\.(image)$/.test(p) || e.target.tagName === 'SELECT') renderSELeft(); };
+  });
+  return html;
+}
+function seItemAdd(i) { const bt = seBT(SE.blocks[i].type); const f = bt.fields.find((x) => x.type === 'items'); SE.blocks[i].items = SE.blocks[i].items || []; SE.blocks[i].items.push(Object.fromEntries(f.item_fields.map((sf) => [sf.key, sf.type === 'checkbox' ? false : '']))); seMark(); renderSELeft(); sePreview(); }
+function seItemDel(i, j) { SE.blocks[i].items.splice(j, 1); seMark(); renderSELeft(); sePreview(); }
+function seItemMove(i, j, d) { const it = SE.blocks[i].items.splice(j, 1)[0]; SE.blocks[i].items.splice(j + d, 0, it); seMark(); renderSELeft(); sePreview(); }
+function seUpload(path) {
+  const inp = document.createElement('input'); inp.type = 'file'; inp.accept = 'image/png,image/jpeg,image/gif,image/webp';
+  inp.onchange = async () => { const fd = new FormData(); fd.append('file', inp.files[0]); const r = await act(() => api('/uploads', { method: 'POST', body: fd }), 'Uploaded'); if (!r) return;
+    if (path === 'theme.logo') { SE.theme.logo = r.url; seMark(); renderSELeft(); sePreview(); } else { seSet(path, r.url); renderSELeft(); } };
+  inp.click();
+}
+async function seAiBlock(i) {
+  const btn = $('#se-ai-go'); btn.disabled = true; btn.textContent = 'Writing…';
+  const r = await act(() => post(`/sites/${SE.site.id}/ai-block`, { block: SE.blocks[i], instruction: $('#se-ai-ins').value.trim() }));
+  if (r) { SE.blocks[i] = r.block; seMark(); toast('Section rewritten — Save to keep it'); renderSELeft(); sePreview(); } else { btn.disabled = false; btn.textContent = 'Rewrite'; }
+}
+function seDesign() {
+  const sw = ['#2563eb', '#16a34a', '#dc2626', '#ea580c', '#9333ea', '#0891b2', '#111827', '#ca8a04', '#db2777', '#0f766e'];
+  return `<div class="fg"><label>Brand color</label><div class="row" style="gap:6px;flex-wrap:wrap">${sw.map((c) => `<button class="se-sw ${SE.theme.color === c ? 'on' : ''}" style="background:${c}" onclick="SE.theme.color='${c}';seMark();renderSELeft();sePreview()"></button>`).join('')}<input type="color" value="${esc(SE.theme.color)}" onchange="SE.theme.color=this.value;seMark();renderSELeft();sePreview()" style="width:44px;height:32px;padding:2px"></div></div>
+    <div class="fg"><label>Font</label><select onchange="SE.theme.font=this.value;seMark();sePreview()">${S.sitesMeta.fonts.map((f) => `<option ${f === SE.theme.font ? 'selected' : ''}>${f}</option>`).join('')}</select></div>
+    <label class="check" style="margin-bottom:12px"><input type="checkbox" ${SE.theme.dark ? 'checked' : ''} onchange="SE.theme.dark=this.checked;seMark();sePreview()"> Dark mode</label>
+    <div class="fg"><label>Logo</label><div class="row" style="gap:6px;flex-wrap:nowrap"><input value="${esc(SE.theme.logo || '')}" placeholder="https://… or upload" onchange="SE.theme.logo=this.value;seMark();sePreview()"><button class="btn-sec btn-sm" onclick="seUpload('theme.logo')">${ic('upload')}</button>${SE.theme.logo ? `<button class="btn-sec btn-sm" onclick="SE.theme.logo='';seMark();renderSELeft();sePreview()">${ic('x')}</button>` : ''}</div>${SE.theme.logo ? `<img src="${esc(SE.theme.logo)}" class="se-imgprev" alt="">` : ''}</div>`;
+}
+function seSettings() {
+  const s = SE.site, st = SE.settings, p = sePage();
+  const base = s.url.replace(/\/s\/[^/]+$/, '/s/');
+  return `<div class="section-title">This page</div>
+    <div class="fg"><label>Page name</label><input id="sp-title" value="${esc(p.title)}"></div>
+    ${p.path !== '' ? `<div class="fg"><label>Page address</label><div class="row" style="gap:4px;flex-wrap:nowrap"><span class="small muted">/${esc(s.slug)}/</span><input id="sp-path" value="${esc(p.path)}"></div></div>` : ''}
+    <div class="fg"><label>SEO description</label><textarea id="sp-seo" rows="2">${esc(p.seo_description || '')}</textarea></div>
+    <div class="row" style="gap:6px;margin-bottom:16px"><button class="btn-sm" onclick="seSavePageMeta()">Save page</button><button class="btn-sm btn-sec" onclick="seAddPage()">${ic('plus')}New page</button>${p.path !== '' ? `<button class="btn-sm btn-sec" onclick="seDelPage()">${ic('trash')}Delete page</button>` : ''}</div>
+    <div class="section-title">Site</div>
+    <div class="fg"><label>Site name</label><input id="ss-name" value="${esc(s.name)}"></div>
+    <div class="fg"><label>Web address</label><div class="row" style="gap:4px;flex-wrap:nowrap"><span class="small muted" style="white-space:nowrap">${esc(base.replace(/^https?:\/\//, ''))}</span><input id="ss-slug" value="${esc(s.slug)}"></div></div>
+    <div class="fg"><label>Business name (top-left)</label><input id="ss-brand" value="${esc(st.brand || '')}"></div>
+    <div class="fg"><label>Phone (header button + mobile call bar)</label><input id="ss-phone" value="${esc(st.phone || '')}"></div>
+    <div class="fg"><label>Address (footer)</label><input id="ss-addr" value="${esc(st.address || '')}"></div>
+    <div class="fg"><label>Leads go to form</label><select id="ss-form">${S.sitesMeta.forms.map((x) => `<option value="${esc(x.form_key)}" ${x.form_key === st.form_key ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select><div class="hint">Use Workflows → "Form Submitted" to text new leads instantly.</div></div>
+    <label class="check"><input type="checkbox" id="ss-callbar" ${st.callbar !== false ? 'checked' : ''}> Sticky "Call / Text" bar on phones</label>
+    <label class="check" style="margin-bottom:10px"><input type="checkbox" id="ss-chat" ${st.chat_widget !== false ? 'checked' : ''}> Show web chat widget</label>
+    <div class="fg"><label>SEO title</label><input id="ss-seot" value="${esc(st.seo_title || '')}"></div>
+    <div class="fg"><label>SEO description</label><textarea id="ss-seod" rows="2">${esc(st.seo_description || '')}</textarea></div>
+    <button onclick="seSaveSite()">Save site settings</button>`;
+}
+async function seSaveSite() {
+  const body = { name: $('#ss-name').value, slug: $('#ss-slug').value, settings: { brand: $('#ss-brand').value, phone: $('#ss-phone').value, address: $('#ss-addr').value, form_key: $('#ss-form').value, callbar: $('#ss-callbar').checked, chat_widget: $('#ss-chat').checked, seo_title: $('#ss-seot').value, seo_description: $('#ss-seod').value } };
+  const r = await act(() => patch(`/sites/${SE.site.id}`, body), 'Site settings saved');
+  if (r) { SE.site = { ...r.site, pages: SE.site.pages.map((p) => ({ ...p, ...(r.site.pages.find((x) => x.id === p.id) || {}), blocks: p.blocks })) }; SE.settings = { ...r.site.settings }; $('#page-title').innerHTML = `<span class="link" onclick="location.hash='#/sites'">Sites</span> <span class="muted">/</span> ${esc(r.site.name)}`; renderSiteTop(); sePreview(); }
+}
+async function seSavePageMeta() {
+  const body = { title: $('#sp-title').value, seo_description: $('#sp-seo').value }; if ($('#sp-path')) body.path = $('#sp-path').value;
+  if (await act(() => patch(`/sites/${SE.site.id}/pages/${SE.pageId}`, body), 'Page saved')) { await seSave(true); siteEditor(SE.site.id); }
+}
+async function seAddPage() {
+  const title = prompt('Page name (e.g. Services, Gallery, Thank you)'); if (!title) return;
+  await seSave(true);
+  const r = await act(() => post(`/sites/${SE.site.id}/pages`, { title }), 'Page added'); if (r) { SE.pageId = r.id; SE.tab = 'sections'; siteEditor(SE.site.id); }
+}
+async function seDelPage() { if (!confirm('Delete this page?')) return; if (await act(() => del(`/sites/${SE.site.id}/pages/${SE.pageId}`), 'Page deleted')) { SE.pageId = null; siteEditor(SE.site.id); } }
+async function seSave(quiet) {
+  const ok = await act(() => Promise.all([patch(`/sites/${SE.site.id}/pages/${SE.pageId}`, { blocks: SE.blocks }), patch(`/sites/${SE.site.id}`, { theme: SE.theme })]), quiet ? undefined : 'Saved');
+  if (ok) { SE.dirty = false; sePage().blocks = JSON.parse(JSON.stringify(SE.blocks)); SE.site.theme = { ...SE.theme }; renderSiteTop(); }
+  return ok;
+}
+async function sePublish(status) {
+  if (SE.dirty && !(await seSave(true))) return;
+  const r = await act(() => patch(`/sites/${SE.site.id}`, { status }), status === 'published' ? '🎉 Your site is live!' : 'Site unpublished');
+  if (r) { SE.site.status = r.site.status; renderSiteTop(); if (status === 'published') window.open(SE.site.url, '_blank'); }
+}
+async function seSwitchPage(pid) {
+  if (SE.dirty && !(await seSave(true))) return;
+  SE.pageId = pid; SE.sel = null; SE.blocks = JSON.parse(JSON.stringify(sePage().blocks)); renderSELeft(); renderSiteTop(); sePreview(true);
+}
+let _seT = null;
+function seFit() {
+  const w = $('#se-wrap'), f = $('#se-frame'); if (!w || !f) return;
+  if (SE.device === 'mobile') { f.style.cssText = ''; return; }
+  const W = 1280, s = Math.min(1, w.clientWidth / W);
+  f.style.cssText = `width:${W}px;height:${w.clientHeight / s}px;transform:scale(${s});transform-origin:0 0;flex:none`;
+}
+window.addEventListener('resize', () => { if (SE && $('#se-frame')) seFit(); });
+function sePreview(now) {
+  clearTimeout(_seT);
+  _seT = setTimeout(async () => {
+    if (!SE) return;
+    const r = await fetch(`/api/sites/${SE.site.id}/render`, { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ page_id: SE.pageId, blocks: SE.blocks, theme: SE.theme }) });
+    let html = await r.text();
+    if (SE.scrollTo) { html = html.replace('</body>', `<script>document.getElementById(${JSON.stringify(SE.scrollTo)})?.scrollIntoView();<\/script></body>`); SE.scrollTo = null; }
+    const f = $('#se-frame'); if (!f) return;
+    seFit();
+    f.srcdoc = html.replace('</body>', `<script>addEventListener('click',e=>{const a=e.target.closest('a');if(a&&!a.getAttribute('href').startsWith('#')){e.preventDefault()}},true)<\/script></body>`);
+  }, now ? 0 : 350);
+}
+
+// =====================================================================
+// REPUTATION
+// =====================================================================
+async function pageReputation() {
+  const d = await api('/reputation');
+  const stars = (n) => '★'.repeat(n) + '<span style="opacity:.25">' + '★'.repeat(5 - n) + '</span>';
+  $('#topbar-right').innerHTML = `<button onclick="location.hash='#/contacts'">${ic('send')}Send review requests</button>`;
+  $('#page').innerHTML = `<div class="stats">
+      <div class="stat"><div class="stat-num">${d.sent}</div><div class="stat-label">Requests sent</div></div>
+      <div class="stat"><div class="stat-num">${d.opened}</div><div class="stat-label">Opened</div></div>
+      <div class="stat"><div class="stat-num" style="color:#f5b301">${d.avg_rating ? d.avg_rating.toFixed(1) + '★' : '—'}</div><div class="stat-label">Average rating (${d.rated})</div></div>
+      <div class="stat"><div class="stat-num" style="color:var(--ok)">${d.to_google}</div><div class="stat-label">Sent to Google</div></div>
+      <div class="stat"><div class="stat-num" style="color:var(--danger)">${d.private}</div><div class="stat-label">Private feedback</div></div></div>
+    <div class="card" style="max-width:900px"><h3>Review requests</h3><p class="muted small" style="margin-bottom:12px">Customers get a text with a personal link and tap 1–5 stars. Happy customers (at or above your threshold) go straight to your Google review page. Unhappy customers leave private feedback instead: it's saved to the contact, tagged <b>unhappy customer</b>, and emailed to you so you can make it right before it ever hits Google.</p>
+      <div class="fg"><label>Your Google review link</label><input id="rv-link" value="${esc(d.review_link)}" placeholder="https://g.page/r/…/review"><div class="hint">Google your business name → in your Business Profile click <b>Ask for reviews</b> (or "Get more reviews") → copy the link.</div></div>
+      <div class="fg"><label>Send to Google when rating is at least</label><select id="rv-th">${[5, 4, 3].map((n) => `<option value="${n}" ${d.review_threshold === n ? 'selected' : ''}>${n} stars</option>`).join('')}</select></div>
+      <div class="fg"><label>Message</label>${composer('rv-msg', d.review_message, { rows: 3, sms: true })}<div class="hint"><span class="mono">{{review_link}}</span> becomes the contact's personal rating link.</div></div>
+      <button onclick="saveSettings({review_link:$('#rv-link').value.trim(),review_threshold:+$('#rv-th').value,review_message:$('#rv-msg').value},'Saved').then(()=>pageReputation())">Save</button>
+      <div class="hint" style="margin-top:12px">To send: select contacts on <b>Contacts</b> → <b>Request review</b>. To automate it, add the <b>Send review request</b> step to a workflow (e.g. when an opportunity is marked Won). Use the <b>Review Rating Submitted</b> trigger to act on happy or unhappy customers.</div></div>
+    <div class="card"><h3>Recent</h3>${d.recent.length ? `<div class="table-wrap"><table><thead><tr><th>Contact</th><th>Sent</th><th>Status</th><th>Rating</th><th>Feedback</th></tr></thead><tbody>${d.recent.map((r) => `<tr><td><span class="link" onclick="openContact(${r.contact_id})">${esc(r.contact_name || r.phone || 'Contact')}</span></td><td class="small">${fmtDate(r.sent_at)}</td>
+      <td>${r.went_to_google ? '<span class="pill st-done">Sent to Google</span>' : r.feedback ? '<span class="pill st-failed">Private feedback</span>' : r.rating ? '<span class="pill">Rated</span>' : r.opened_at ? '<span class="pill">Opened</span>' : '<span class="pill">Sent</span>'}</td>
+      <td style="color:#f5b301;white-space:nowrap">${r.rating ? stars(r.rating) : ''}</td><td class="small">${esc(r.feedback || '')}</td></tr>`).join('')}</tbody></table></div>` : '<div class="empty">No review requests yet.</div>'}</div>`;
+}
+function bulkReview() {
+  openModal(`${modalHead(`Request reviews from ${selCount().toLocaleString()} contacts`)}<div class="fg"><label>Send by</label><select id="br-ch"><option value="sms">Text message</option><option value="email">Email</option></select></div><div class="hint">Uses the message from Reputation. Contacts on DND are skipped.</div>
+    <div class="modal-foot"><button class="btn-sec" onclick="closeModal(this)">Cancel</button><button id="br-go">${ic('star')}Send</button></div>`);
+  $('#br-go').onclick = async (e) => { if (await bulkRun({ action: 'send_review_request', channel: $('#br-ch').value }, (r) => `Sending ${r.queued.toLocaleString()} review requests`)) closeModal(e.target); };
+}
 
 // =====================================================================
 // FORMS
@@ -1217,6 +1501,11 @@ function setBusiness(s) {
   <button onclick="saveSettings({name:$('#sb-name').value,business_email:$('#sb-email').value,business_phone:$('#sb-phone').value,business_website:$('#sb-web').value,business_address:$('#sb-addr').value,timezone:$('#sb-tz').value})">Save</button></div>`;
 }
 const SMS_PROVIDERS = [['twilio', 'Twilio', 'sms'], ['sendivo', 'Sendivo', 'send'], ['webhook', 'Custom webhook', 'link']];
+async function saveMissedCall() {
+  const r = await saveSettings({ missed_call_enabled: $('#mc-on').checked ? 1 : 0, missed_call_forward: $('#mc-fwd').value.trim(), missed_call_message: $('#mc-msg').value }, 'Missed-call text back saved');
+  if (r !== undefined && $('#mc-on').checked && $('#mc-on').dataset.connected !== '1') toast('Now click "Connect my Twilio number" so calls reach KoldEmail');
+}
+async function connectVoice() { const r = await act(() => post('/settings/missed-call/connect'), 'Twilio number connected — missed calls will be texted back'); if (r) $('#mc-on').dataset.connected = '1'; }
 function setPhone(s) {
   const active = s.sms_provider || '';
   const pick = SP.view || s.sms_provider_choice || active || 'twilio';
@@ -1249,6 +1538,12 @@ function setPhone(s) {
     <div class="sms-provs">${SMS_PROVIDERS.map(card).join('')}</div>
     <div style="margin-top:16px">${body}</div>
     <div class="section-title">Send a test SMS</div><div class="row"><input id="sp-test" placeholder="Your cell, e.g. 555-123-4567" style="max-width:260px"><button class="btn-sec" onclick="testSms(this)">Send test</button>${active ? `<span class="small muted">sends with ${esc(SMS_PROVIDERS.find((p) => p[0] === active)?.[1] || active)}</span>` : ''}</div></div>
+  <div class="card" style="max-width:820px"><h3>📞 Missed-call text back</h3><p class="muted small" style="margin-bottom:10px">When someone calls your Twilio number and nobody answers, they automatically get a text so the lead doesn't go to a competitor. Calls ring your cell first if you add a forwarding number. ${s.twilio_phone ? '' : '<b>Needs a Twilio number</b> (Sendivo numbers are text-only).'}</p>
+    <label class="check" style="margin-bottom:10px"><input type="checkbox" id="mc-on" ${s.missed_call_enabled ? 'checked' : ''}> Text back missed calls</label>
+    <div class="fg"><label>Ring this phone first (optional)</label><input id="mc-fwd" value="${esc(s.missed_call_forward || '')}" placeholder="Your cell, e.g. (918) 555-0100"><div class="hint">Calls ring here for 20 seconds. If you don't pick up, the caller gets the text. Leave blank to text every caller right away.</div></div>
+    <div class="fg"><label>Text message</label>${composer('mc-msg', s.missed_call_message || '', { rows: 2, sms: true })}</div>
+    <div class="row" style="gap:8px"><button onclick="saveMissedCall()">Save</button>${s.twilio_phone ? `<button class="btn-sec" onclick="connectVoice()">${ic('plug')}Connect my Twilio number</button>` : ''}</div>
+    <div class="hint" style="margin-top:8px">"Connect" points your Twilio number's incoming calls at <span class="mono">${esc(s.voice_webhook)}</span>. Use the <b>Missed Call</b> workflow trigger to follow up automatically.</div></div>
   <div class="card" style="max-width:820px"><h3>Quiet hours</h3><p class="muted small" style="margin-bottom:10px">Campaign and workflow texts only go out inside this window (${esc(s.timezone || 'America/New_York')} time). Anything scheduled outside it waits and sends when the window opens. Your own manual texts and replies always send right away.</p>
     <label class="check" style="margin-bottom:10px"><input type="checkbox" id="qh-on" ${s.quiet_hours_enabled ? 'checked' : ''}> Only send automated texts during these hours</label>
     <div class="row" style="gap:10px;align-items:flex-end"><div class="fg" style="margin:0"><label>From</label><input id="qh-start" type="time" value="${esc(s.quiet_start || '09:00')}"></div><div class="fg" style="margin:0"><label>Until</label><input id="qh-end" type="time" value="${esc(s.quiet_end || '20:00')}"></div>

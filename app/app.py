@@ -18,6 +18,7 @@ import threading
 import time
 import traceback
 from pathlib import Path
+import html as _html
 from email.mime.text import MIMEText
 from email.utils import formataddr, formatdate, make_msgid
 from datetime import datetime, timezone, timedelta
@@ -183,6 +184,12 @@ CREATE TABLE IF NOT EXISTS appointments (id INTEGER PRIMARY KEY AUTOINCREMENT, a
 CREATE TABLE IF NOT EXISTS bulk_actions (id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL, user_email TEXT DEFAULT '', action TEXT NOT NULL, label TEXT DEFAULT '', detail TEXT DEFAULT '', total INTEGER DEFAULT 0, succeeded INTEGER DEFAULT 0, skipped INTEGER DEFAULT 0, status TEXT DEFAULT 'completed', created_at TEXT NOT NULL, FOREIGN KEY(account_id) REFERENCES accounts(id));
 CREATE TABLE IF NOT EXISTS google_connections (id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL, user_id INTEGER, google_email TEXT DEFAULT '', refresh_token TEXT DEFAULT '', access_token TEXT DEFAULT '', token_expires_at TEXT DEFAULT '', status TEXT DEFAULT 'active', error TEXT DEFAULT '', created_at TEXT NOT NULL, FOREIGN KEY(account_id) REFERENCES accounts(id));
 CREATE TABLE IF NOT EXISTS app_config (key TEXT PRIMARY KEY, value TEXT DEFAULT '');
+CREATE TABLE IF NOT EXISTS sites (id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL, name TEXT NOT NULL, slug TEXT UNIQUE NOT NULL, kind TEXT DEFAULT 'website', theme TEXT DEFAULT '{}', settings TEXT DEFAULT '{}', status TEXT DEFAULT 'draft', created_at TEXT NOT NULL, updated_at TEXT NOT NULL, FOREIGN KEY(account_id) REFERENCES accounts(id));
+CREATE TABLE IF NOT EXISTS site_pages (id INTEGER PRIMARY KEY AUTOINCREMENT, site_id INTEGER NOT NULL, title TEXT NOT NULL, path TEXT DEFAULT '', position INTEGER DEFAULT 0, blocks TEXT DEFAULT '[]', seo_description TEXT DEFAULT '', views INTEGER DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE(site_id, path));
+CREATE TABLE IF NOT EXISTS uploads (id TEXT PRIMARY KEY, account_id INTEGER NOT NULL, filename TEXT DEFAULT '', mime TEXT DEFAULT '', size INTEGER DEFAULT 0, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS review_requests (id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL, contact_id INTEGER NOT NULL, code TEXT UNIQUE NOT NULL, channel TEXT DEFAULT 'sms', sent_at TEXT NOT NULL, opened_at TEXT DEFAULT '', rating INTEGER DEFAULT 0, feedback TEXT DEFAULT '', rated_at TEXT DEFAULT '', went_to_google INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS ai_usage (id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER, kind TEXT DEFAULT '', platform_key INTEGER DEFAULT 0, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS calls (id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL, contact_id INTEGER, call_sid TEXT DEFAULT '', from_phone TEXT DEFAULT '', status TEXT DEFAULT '', duration INTEGER DEFAULT 0, texted_back INTEGER DEFAULT 0, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS trigger_links (id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL, name TEXT NOT NULL, slug TEXT NOT NULL, url TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE(account_id, slug), FOREIGN KEY(account_id) REFERENCES accounts(id));
 CREATE TABLE IF NOT EXISTS short_links (code TEXT PRIMARY KEY, account_id INTEGER NOT NULL, contact_id INTEGER, link_id INTEGER, campaign_id TEXT, channel TEXT DEFAULT '', url TEXT NOT NULL, clicks INTEGER DEFAULT 0, first_clicked_at TEXT DEFAULT '', created_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_short_links_campaign ON short_links(campaign_id);
@@ -209,6 +216,9 @@ MIGRATION_COLUMNS = {
         'imap_enabled': 'INTEGER DEFAULT 0', 'imap_host': "TEXT DEFAULT ''", 'imap_port': 'INTEGER DEFAULT 993', 'imap_user': "TEXT DEFAULT ''",
         'quiet_hours_enabled': 'INTEGER DEFAULT 0', 'quiet_start': "TEXT DEFAULT '09:00'", 'quiet_end': "TEXT DEFAULT '20:00'", 'quiet_days': "TEXT DEFAULT '0123456'",
         'track_email_clicks': 'INTEGER DEFAULT 1',
+        'review_link': "TEXT DEFAULT ''", 'review_message': "TEXT DEFAULT ''", 'review_threshold': 'INTEGER DEFAULT 4',
+        'missed_call_enabled': 'INTEGER DEFAULT 0', 'missed_call_forward': "TEXT DEFAULT ''", 'missed_call_message': "TEXT DEFAULT ''",
+        'widget_key': "TEXT DEFAULT ''", 'chat_widget_enabled': 'INTEGER DEFAULT 1', 'chat_widget_color': "TEXT DEFAULT ''", 'chat_widget_greeting': "TEXT DEFAULT ''", 'chat_widget_reply': "TEXT DEFAULT ''",
         'imap_pass': "TEXT DEFAULT ''", 'imap_last_uid': 'INTEGER DEFAULT 0', 'imap_uidvalidity': "TEXT DEFAULT ''", 'imap_status': "TEXT DEFAULT ''",
     },
     'users': {'last_login_at': "TEXT DEFAULT ''"},
@@ -910,6 +920,7 @@ def build_merge_context(c, account, contact=None, user=None):
     try:
         for l in c.execute('SELECT slug FROM trigger_links WHERE account_id=?', (account['id'],)):
             ctx[f"trigger_link.{l['slug']}"] = f"{BASE_URL or 'http://localhost:5000'}/l/abc1234"  # preview only; real sends get a per-contact link
+        ctx['review_link'] = f"{BASE_URL or 'http://localhost:5000'}/r/abc12345"
     except Exception:
         pass
     return ctx
@@ -1368,6 +1379,8 @@ def deliver_sms(account, contact_id, body, source='manual', render=True, user=No
         sms = get_sms_provider(account)
         if sms and body and 'trigger_link' in body:
             body = expand_trigger_links(c, account['id'], contact_id, body, campaign_id, 'sms')
+        if sms and body and 'review_link' in body:
+            body = expand_review_links(c, account['id'], contact_id, body, 'sms')
         text = render_merge(body, build_merge_context(c, account, contact, user)) if render else (body or '')
         text = text.strip()
         if not text:
@@ -1551,6 +1564,7 @@ def deliver_email(account, contact_id, subject, body, source='manual', user=None
         if contact['dnd'] or contact['email_dnd']:
             return {'ok': False, 'skipped': True, 'error': 'Contact is DND / unsubscribed from email'}
         body = expand_trigger_links(c, account['id'], contact_id, body, campaign_id, 'email') if body and 'trigger_link' in body else body
+        body = expand_review_links(c, account['id'], contact_id, body, 'email') if body and 'review_link' in body else body
         ctx = build_merge_context(c, account, contact, user) if render else {}
         subj = (render_merge(subject, ctx) if render else subject).strip() or '(no subject)'
         text = (render_merge(body, ctx) if render else body).strip()
@@ -1658,6 +1672,8 @@ WORKFLOW_TRIGGERS = {
     'tag_removed': 'Contact Tag Removed',
     'customer_replied': 'Customer Replied',
     'trigger_link_clicked': 'Trigger Link Clicked',
+    'missed_call': 'Missed Call',
+    'review_submitted': 'Review Rating Submitted',
     'opportunity_created': 'Opportunity Created',
     'opportunity_stage_changed': 'Pipeline Stage Changed',
     'opportunity_status_changed': 'Opportunity Status Changed (won/lost)',
@@ -1689,6 +1705,10 @@ def run_workflow_step(enrollment_id, step_index, step, contact_id, account):
             r = deliver_sms(account, contact_id, cfg.get('message', ''), source='workflow')
             status = 'done' if r['ok'] else ('skipped' if r.get('skipped') else 'error')
             detail = f"SMS sent: {r.get('body', '')[:150]}" if r['ok'] else r['error']
+        elif action == 'send_review_request':
+            r = send_review_request(account, contact_id, 'email' if cfg.get('channel') == 'email' else 'sms')
+            status = 'done' if r['ok'] else ('skipped' if r.get('skipped') else 'error')
+            detail = 'Review request sent' if r['ok'] else r['error']
         elif action == 'ai_reply':
             r = ai_reply_to_contact(account['id'], contact_id, source='workflow-ai')
             status = 'done' if r['ok'] else 'skipped'
@@ -1950,6 +1970,8 @@ def trigger_workflows(trigger_type, contact_id, account_id, trigger_data=None, k
                 if trigger_type == 'appointment_status_changed' and cfg.get('status') and cfg['status'] != trigger_data.get('status'):
                     continue
             if trigger_type == 'customer_replied' and cfg.get('channel') and cfg['channel'] != trigger_data.get('channel', 'sms'):
+                continue
+            if trigger_type == 'review_submitted' and cfg.get('sentiment') and cfg['sentiment'] != trigger_data.get('sentiment'):
                 continue
             if trigger_type == 'trigger_link_clicked' and cfg.get('link_id') and str(cfg['link_id']) != str(trigger_data.get('link_id')):
                 continue
@@ -2655,6 +2677,9 @@ def me():
 def get_settings():
     a = g.account
     provider = sms_provider_name(a)
+    c = db()
+    widget_key = ensure_widget_key(c, a)
+    c.close()
     return jsonify({
         'name': a['name'], 'business_email': a['business_email'], 'business_phone': a['business_phone'], 'business_address': a['business_address'],
         'business_website': a['business_website'], 'timezone': a['timezone'] or 'America/New_York',
@@ -2668,7 +2693,12 @@ def get_settings():
         'imap_port': a['imap_port'], 'imap_user': a['imap_user'], 'imap_pass_set': bool(a['imap_pass']), 'imap_status': a['imap_status'],
         'system_email_from': os.environ.get('SMTP_FROM', 'noreply@koldemail.com'),
         'quiet_hours_enabled': a['quiet_hours_enabled'], 'quiet_start': a['quiet_start'], 'quiet_end': a['quiet_end'], 'quiet_days': a['quiet_days'],
-        'track_email_clicks': a['track_email_clicks'], 'sendivo_reply_tags': a['sendivo_reply_tags'], 'sendivo_optout_sync': a['sendivo_optout_sync'],
+        'track_email_clicks': a['track_email_clicks'],
+        'review_link': a['review_link'], 'review_message': a['review_message'] or DEFAULT_REVIEW_MESSAGE, 'review_threshold': a['review_threshold'],
+        'missed_call_enabled': a['missed_call_enabled'], 'missed_call_forward': a['missed_call_forward'], 'missed_call_message': a['missed_call_message'] or DEFAULT_MISSED_CALL_MESSAGE,
+        'voice_webhook': f"{BASE_URL or request.host_url.rstrip('/')}/webhooks/voice/twilio",
+        'chat_widget_enabled': a['chat_widget_enabled'], 'chat_widget_color': a['chat_widget_color'] or '#2563eb', 'chat_widget_greeting': a['chat_widget_greeting'],
+        'chat_widget_reply': a['chat_widget_reply'] or DEFAULT_CHAT_REPLY, 'widget_key': widget_key, 'sendivo_reply_tags': a['sendivo_reply_tags'], 'sendivo_optout_sync': a['sendivo_optout_sync'],
         'sms_webhook_url': a['sms_webhook_url'],
         'auto_reply': a['auto_reply'], 'auto_reply_enabled': bool(a['auto_reply_enabled']),
         'ai_provider': a['ai_provider'] or 'openai', 'ai_key_set': bool(a['ai_key']), 'ai_key_masked': mask(a['ai_key']), 'ai_model': a['ai_model'],
@@ -2681,7 +2711,7 @@ def get_settings():
 SETTINGS_FIELDS = ['name', 'business_email', 'business_phone', 'business_address', 'business_website', 'timezone', 'twilio_sid', 'twilio_token', 'twilio_phone',
                    'sendivo_key', 'sendivo_base', 'sendivo_from', 'sms_provider', 'sendivo_webhook_secret', 'sendivo_reply_tags', 'sendivo_optout_sync', 'email_provider', 'email_preset', 'smtp_host', 'smtp_port',
                    'smtp_security', 'smtp_user', 'smtp_pass', 'email_from_name', 'email_from_address', 'email_daily_limit', 'imap_enabled', 'imap_host',
-                   'imap_port', 'imap_user', 'imap_pass', 'quiet_hours_enabled', 'quiet_start', 'quiet_end', 'quiet_days', 'track_email_clicks', 'sms_webhook_url', 'auto_reply', 'auto_reply_enabled', 'ai_provider', 'ai_key', 'ai_model', 'ai_prompt', 'ai_enabled']
+                   'imap_port', 'imap_user', 'imap_pass', 'quiet_hours_enabled', 'quiet_start', 'quiet_end', 'quiet_days', 'track_email_clicks', 'review_link', 'review_message', 'review_threshold', 'missed_call_enabled', 'missed_call_forward', 'missed_call_message', 'chat_widget_enabled', 'chat_widget_color', 'chat_widget_greeting', 'chat_widget_reply', 'sms_webhook_url', 'auto_reply', 'auto_reply_enabled', 'ai_provider', 'ai_key', 'ai_model', 'ai_prompt', 'ai_enabled']
 SECRET_FIELDS = {'twilio_token', 'sendivo_key', 'ai_key', 'sendivo_webhook_secret', 'smtp_pass', 'imap_pass'}
 
 
@@ -2697,7 +2727,7 @@ def save_settings(d):
                 continue  # blank = keep the stored secret
             if v == '__clear__':
                 v = ''
-        elif k in ('auto_reply_enabled', 'ai_enabled', 'sendivo_reply_tags', 'sendivo_optout_sync', 'imap_enabled', 'quiet_hours_enabled', 'track_email_clicks'):
+        elif k in ('auto_reply_enabled', 'ai_enabled', 'sendivo_reply_tags', 'sendivo_optout_sync', 'imap_enabled', 'quiet_hours_enabled', 'track_email_clicks', 'missed_call_enabled', 'chat_widget_enabled'):
             v = 1 if v in (1, True, '1', 'true', 'on') else 0
         else:
             v = str(v).strip()
@@ -2720,6 +2750,20 @@ def save_settings(d):
                 raise ValueError('Port must be between 1 and 65535')
             if k == 'email_daily_limit' and not 0 <= v <= 100000:
                 raise ValueError('Daily limit must be between 0 and 100000')
+        if k == 'review_link' and v and not re.match(r'^https?://\S+$', v):
+            raise ValueError('Paste your full review link, starting with https://')
+        if k == 'review_threshold':
+            try:
+                v = max(1, min(5, int(v)))
+            except (TypeError, ValueError):
+                raise ValueError('Rating threshold must be 1-5')
+        if k == 'missed_call_forward' and v:
+            p = normalize_phone(v)
+            if not p:
+                raise ValueError('Forward-to must be a valid phone number')
+            v = p
+        if k == 'chat_widget_color' and v and not re.fullmatch(r'#[0-9a-fA-F]{6}', v):
+            raise ValueError('Color must look like #2563eb')
         if k in ('quiet_start', 'quiet_end') and not re.fullmatch(r'([01]?\d|2[0-3]):[0-5]\d', v):
             raise ValueError('Times must look like 09:00 or 20:30')
         if k == 'quiet_days':
@@ -3229,6 +3273,18 @@ def bulk_contacts():
             for cid in ids:
                 update_contact_row(c, c.execute('SELECT * FROM contacts WHERE id=?', (cid,)).fetchone(), {}, custom)
         result['updated'] = len(ids)
+    elif action == 'send_review_request':
+        acct_now, channel = g.account, 'email' if d.get('channel') == 'email' else 'sms'
+
+        def _send_reviews(ids_):
+            for cid_ in ids_:
+                try:
+                    send_review_request(acct_now, cid_, channel)
+                except Exception as e:
+                    print(f'[REVIEWS] {e}', flush=True)
+        threading.Thread(target=_send_reviews, args=(list(ids),), daemon=True).start()
+        result['queued'] = len(ids)
+        result['_label'] = 'Sent review requests'
     elif action == 'add_to_workflow':
         wf = c.execute('SELECT * FROM workflows WHERE id=? AND account_id=?', (d.get('workflow_id', ''), aid)).fetchone()
         if not wf:
@@ -6439,6 +6495,1142 @@ def _set_imap(account_id, last_uid=None, uidvalidity=None, status=None):
         c.execute(f"UPDATE accounts SET {', '.join(sets)} WHERE id=?", vals + [account_id])
         c.commit()
     c.close()
+
+
+# =====================================================================
+# Sites & Funnels (website builder), Reputation, Missed-call text back,
+# Web chat widget, Uploads, Platform AI
+# =====================================================================
+
+UPLOAD_DIR = os.environ.get('UPLOAD_DIR') or os.path.join(DATA_DIR, 'uploads')
+os.makedirs(UPLOAD_DIR, exist_ok=True)
+IMAGE_TYPES = {b'\x89PNG': ('png', 'image/png'), b'\xff\xd8\xff': ('jpg', 'image/jpeg'), b'GIF8': ('gif', 'image/gif'), b'RIFF': ('webp', 'image/webp')}
+_public_hits = {}
+
+
+def public_rate_ok(bucket, limit=8, window=600):
+    """Simple in-memory per-IP limiter for public endpoints (single process)."""
+    ip = (request.headers.get('X-Forwarded-For', '') or request.remote_addr or '').split(',')[0].strip()
+    key = (bucket, ip)
+    now = time.time()
+    hits = [t for t in _public_hits.get(key, []) if now - t < window]
+    if len(hits) >= limit:
+        _public_hits[key] = hits
+        return False
+    hits.append(now)
+    _public_hits[key] = hits
+    if len(_public_hits) > 5000:
+        _public_hits.clear()
+    return True
+
+
+@app.post('/api/uploads')
+@require_auth
+def upload_file():
+    f = request.files.get('file')
+    if not f:
+        return err('Choose an image')
+    data = f.read(5 * 1024 * 1024 + 1)
+    if len(data) > 5 * 1024 * 1024:
+        return err('Images must be under 5 MB')
+    kind = next((v for k, v in IMAGE_TYPES.items() if data.startswith(k)), None)
+    if not kind or (kind[0] == 'webp' and data[8:12] != b'WEBP'):
+        return err('Upload a PNG, JPG, GIF or WebP image')
+    fid = f"{secrets.token_hex(10)}.{kind[0]}"
+    with open(os.path.join(UPLOAD_DIR, fid), 'wb') as fh:
+        fh.write(data)
+    c = db()
+    c.execute('INSERT INTO uploads(id, account_id, filename, mime, size, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+              (fid, g.account['id'], (f.filename or '')[:200], kind[1], len(data), now_iso()))
+    c.commit()
+    c.close()
+    return jsonify({'url': f"{BASE_URL or request.host_url.rstrip('/')}/media/{fid}"}), 201
+
+
+@app.get('/media/<fid>')
+def serve_media(fid):
+    if not re.fullmatch(r'[0-9a-f]{20}\.(png|jpg|gif|webp)', fid):
+        return ('Not found', 404)
+    path = os.path.join(UPLOAD_DIR, fid)
+    if not os.path.exists(path):
+        return ('Not found', 404)
+    mime = {'png': 'image/png', 'jpg': 'image/jpeg', 'gif': 'image/gif', 'webp': 'image/webp'}[fid.rsplit('.', 1)[1]]
+    with open(path, 'rb') as fh:
+        resp = Response(fh.read(), mimetype=mime)
+    resp.headers['Cache-Control'] = 'public, max-age=31536000, immutable'
+    resp.headers['X-Content-Type-Options'] = 'nosniff'
+    return resp
+
+
+# --- AI (sub-account key, or the agency's platform key) ---
+
+AI_PLATFORM_DAILY_LIMIT = int(os.environ.get('AI_PLATFORM_DAILY_LIMIT', '25'))
+
+
+def get_config(c, key, default=''):
+    r = c.execute('SELECT value FROM app_config WHERE key=?', (key,)).fetchone()
+    return r['value'] if r and r['value'] is not None else default
+
+
+def set_config(c, key, value):
+    c.execute('INSERT INTO app_config(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', (key, value))
+
+
+def _ai_http(provider, api_key, model, system, user, max_tokens, json_mode):
+    if provider == 'anthropic':
+        r = requests.post('https://api.anthropic.com/v1/messages', headers={'x-api-key': api_key, 'anthropic-version': '2023-06-01'},
+                          json={'model': model, 'max_tokens': max_tokens, 'system': system, 'messages': [{'role': 'user', 'content': user}]}, timeout=180)
+        if r.ok:
+            return ''.join(b.get('text', '') for b in r.json().get('content', [])), ''
+        return None, _resp_error(r)
+    body = {'model': model, 'messages': [{'role': 'system', 'content': system}, {'role': 'user', 'content': user}], 'max_tokens': max_tokens}
+    if json_mode:
+        body['response_format'] = {'type': 'json_object'}
+    r = requests.post('https://api.openai.com/v1/chat/completions', headers={'Authorization': f'Bearer {api_key}'}, json=body, timeout=180)
+    if r.ok:
+        return r.json()['choices'][0]['message']['content'], ''
+    return None, _resp_error(r)
+
+
+def ai_complete(account, system, user, kind='general', max_tokens=6000, json_mode=False):
+    """Run one AI completion. Uses the sub-account's own AI key when set, otherwise the agency platform key
+    (capped per sub-account per day). Returns (text, error)."""
+    c = db()
+    platform = 0
+    if account['ai_key']:
+        provider, key, model = account['ai_provider'] or 'openai', account['ai_key'], account['ai_model'] or ''
+    else:
+        provider, key = get_config(c, 'platform_ai_provider', 'anthropic'), get_config(c, 'platform_ai_key')
+        model, platform = get_config(c, 'platform_ai_model'), 1
+        if not key:
+            c.close()
+            return None, 'No AI key is set up. Add one in Settings → AI, or ask your agency admin to add a platform AI key.'
+        used = c.execute('SELECT COUNT(*) FROM ai_usage WHERE account_id=? AND platform_key=1 AND created_at>=?',
+                         (account['id'], to_iso(now_dt() - timedelta(days=1)))).fetchone()[0]
+        if used >= AI_PLATFORM_DAILY_LIMIT:
+            c.close()
+            return None, f'Daily AI limit reached ({AI_PLATFORM_DAILY_LIMIT}/day). Try again tomorrow or add your own AI key in Settings → AI.'
+    model = model or ('claude-haiku-4-5' if provider == 'anthropic' else 'gpt-4o-mini')
+    c.execute('INSERT INTO ai_usage(account_id, kind, platform_key, created_at) VALUES (?, ?, ?, ?)', (account['id'], kind, platform, now_iso()))
+    c.commit()
+    c.close()
+    try:
+        return _ai_http(provider, key, model, system, user, max_tokens, json_mode)
+    except Exception as e:
+        return None, f'AI request failed: {e}'
+
+
+def extract_json(text):
+    if not text:
+        return None
+    t = text.strip()
+    m = re.search(r'```(?:json)?\s*(.*?)```', t, re.S)
+    if m:
+        t = m.group(1)
+    i, j = t.find('{'), t.rfind('}')
+    if i < 0 or j < 0:
+        return None
+    try:
+        return json.loads(t[i:j + 1])
+    except Exception:
+        return None
+
+
+@app.get('/api/admin/ai')
+@require_auth
+def get_platform_ai():
+    if not is_agency_admin():
+        return err('Agency admins only', 403)
+    c = db()
+    out = {'provider': get_config(c, 'platform_ai_provider', 'anthropic'), 'model': get_config(c, 'platform_ai_model'),
+           'key_set': bool(get_config(c, 'platform_ai_key')), 'daily_limit': AI_PLATFORM_DAILY_LIMIT,
+           'used_30d': c.execute('SELECT COUNT(*) FROM ai_usage WHERE platform_key=1 AND created_at>=?', (to_iso(now_dt() - timedelta(days=30)),)).fetchone()[0]}
+    c.close()
+    return jsonify(out)
+
+
+@app.patch('/api/admin/ai')
+@require_auth
+def set_platform_ai():
+    if not is_agency_admin():
+        return err('Agency admins only', 403)
+    d = req_json()
+    c = db()
+    if 'provider' in d:
+        if d['provider'] not in ('openai', 'anthropic'):
+            c.close()
+            return err('Provider must be openai or anthropic')
+        set_config(c, 'platform_ai_provider', d['provider'])
+    if 'model' in d:
+        set_config(c, 'platform_ai_model', str(d['model'] or '').strip()[:80])
+    if d.get('key'):
+        set_config(c, 'platform_ai_key', str(d['key']).strip())
+    if d.get('clear_key'):
+        set_config(c, 'platform_ai_key', '')
+    c.commit()
+    c.close()
+    return jsonify({'ok': True})
+
+
+# --- Site blocks ---
+
+def _f(key, type_, label, **kw):
+    return dict(key=key, type=type_, label=label, **kw)
+
+
+BLOCK_TYPES = {
+    'hero': {'label': 'Hero banner', 'icon': '🏁', 'fields': [
+        _f('eyebrow', 'text', 'Small label above the headline'), _f('headline', 'text', 'Headline'), _f('subheadline', 'textarea', 'Subheadline'),
+        _f('button_text', 'text', 'Button text'), _f('button_link', 'link', 'Button link'),
+        _f('button2_text', 'text', 'Second button text'), _f('button2_link', 'link', 'Second button link'),
+        _f('image', 'image', 'Background / side image'), _f('style', 'select', 'Layout', options=['gradient', 'image', 'split', 'light'])]},
+    'features': {'label': 'Services / features', 'icon': '✨', 'fields': [
+        _f('title', 'text', 'Title'), _f('subtitle', 'textarea', 'Subtitle'),
+        _f('items', 'items', 'Items', item_fields=[_f('icon', 'text', 'Emoji icon'), _f('title', 'text', 'Title'), _f('text', 'textarea', 'Text')])]},
+    'text': {'label': 'Text section', 'icon': '📝', 'fields': [_f('title', 'text', 'Title'), _f('body', 'textarea', 'Text'), _f('image', 'image', 'Image (optional)')]},
+    'stats': {'label': 'Numbers / stats', 'icon': '📊', 'fields': [_f('items', 'items', 'Stats', item_fields=[_f('value', 'text', 'Number'), _f('label', 'text', 'Label')])]},
+    'testimonials': {'label': 'Testimonials', 'icon': '⭐', 'fields': [
+        _f('title', 'text', 'Title'), _f('items', 'items', 'Reviews', item_fields=[_f('quote', 'textarea', 'Quote'), _f('name', 'text', 'Name'), _f('detail', 'text', 'Detail (e.g. city)')])]},
+    'gallery': {'label': 'Photo gallery', 'icon': '🖼', 'fields': [_f('title', 'text', 'Title'), _f('items', 'items', 'Photos', item_fields=[_f('image', 'image', 'Photo'), _f('caption', 'text', 'Caption')])]},
+    'pricing': {'label': 'Pricing', 'icon': '💲', 'fields': [
+        _f('title', 'text', 'Title'), _f('subtitle', 'textarea', 'Subtitle'),
+        _f('items', 'items', 'Plans', item_fields=[_f('name', 'text', 'Plan name'), _f('price', 'text', 'Price'), _f('period', 'text', 'Per (e.g. /mo)'),
+                                                      _f('features', 'textarea', 'Features (one per line)'), _f('button_text', 'text', 'Button text'),
+                                                      _f('button_link', 'link', 'Button link'), _f('featured', 'checkbox', 'Highlight this plan')])]},
+    'faq': {'label': 'FAQ', 'icon': '❓', 'fields': [_f('title', 'text', 'Title'), _f('items', 'items', 'Questions', item_fields=[_f('q', 'text', 'Question'), _f('a', 'textarea', 'Answer')])]},
+    'cta': {'label': 'Call to action', 'icon': '📣', 'fields': [_f('headline', 'text', 'Headline'), _f('text', 'textarea', 'Text'), _f('button_text', 'text', 'Button text'), _f('button_link', 'link', 'Button link')]},
+    'form': {'label': 'Lead form', 'icon': '📋', 'fields': [
+        _f('title', 'text', 'Title'), _f('text', 'textarea', 'Text'), _f('form_key', 'form', 'Save leads to form'),
+        _f('show_email', 'checkbox', 'Ask for email'), _f('show_message', 'checkbox', 'Ask for a message'),
+        _f('button_text', 'text', 'Button text'), _f('success', 'text', 'Thank-you message'), _f('redirect', 'link', 'Or send them to page/URL after submit'), _f('tags', 'text', 'Tag new leads with')]},
+    'calendar': {'label': 'Booking calendar', 'icon': '📅', 'fields': [_f('title', 'text', 'Title'), _f('text', 'textarea', 'Text'), _f('calendar', 'calendar', 'Calendar')]},
+    'video': {'label': 'Video', 'icon': '▶', 'fields': [_f('title', 'text', 'Title'), _f('url', 'link', 'YouTube or Vimeo link'), _f('text', 'textarea', 'Text below')]},
+    'contact': {'label': 'Contact info + map', 'icon': '📍', 'fields': [
+        _f('title', 'text', 'Title'), _f('phone', 'text', 'Phone'), _f('email', 'text', 'Email'), _f('address', 'text', 'Address'),
+        _f('hours', 'textarea', 'Hours'), _f('show_map', 'checkbox', 'Show Google map')]},
+    'logos': {'label': 'Trust badges', 'icon': '🛡', 'fields': [_f('title', 'text', 'Title'), _f('items', 'items', 'Badges', item_fields=[_f('text', 'text', 'Badge text')])]},
+}
+SITE_FONTS = {'Inter': ('Inter', 'Inter'), 'Poppins': ('Poppins', 'Poppins'), 'Montserrat': ('Montserrat', 'Inter'), 'Playfair': ('Playfair Display', 'Inter'),
+              'Lora': ('Lora', 'Lora'), 'Oswald': ('Oswald', 'Roboto'), 'DM Sans': ('DM Sans', 'DM Sans'), 'Merriweather': ('Merriweather', 'Open Sans')}
+
+
+def clean_blocks(blocks):
+    out = []
+    for b in (blocks if isinstance(blocks, list) else [])[:40]:
+        if not isinstance(b, dict) or b.get('type') not in BLOCK_TYPES:
+            continue
+        nb = {'type': b['type'], 'id': str(b.get('id') or secrets.token_hex(4))[:12]}
+        for f in BLOCK_TYPES[b['type']]['fields']:
+            v = b.get(f['key'])
+            if f['type'] == 'items':
+                items = []
+                for it in (v if isinstance(v, list) else [])[:24]:
+                    if isinstance(it, dict):
+                        items.append({sf['key']: (bool(it.get(sf['key'])) if sf['type'] == 'checkbox' else str(it.get(sf['key']) or '')[:3000]) for sf in f['item_fields']})
+                nb['items'] = items
+            elif f['type'] == 'checkbox':
+                nb[f['key']] = bool(v)
+            elif v is not None:
+                nb[f['key']] = str(v)[:5000]
+        out.append(nb)
+    return out
+
+
+def clean_theme(t):
+    t = t if isinstance(t, dict) else {}
+    color = str(t.get('color') or '#2563eb')
+    return {'color': color if re.fullmatch(r'#[0-9a-fA-F]{6}', color) else '#2563eb',
+            'font': t.get('font') if t.get('font') in SITE_FONTS else 'Inter',
+            'logo': str(t.get('logo') or '')[:500], 'dark': bool(t.get('dark'))}
+
+
+def _e(s):
+    return _html.escape(str(s or ''), quote=True)
+
+
+def _nl(s):
+    return _e(s).replace('\n', '<br>')
+
+
+def site_link(v, base):
+    v = str(v or '').strip()
+    if not v:
+        return ''
+    if re.match(r'^(https?://|tel:|mailto:|sms:|#)', v, re.I):
+        return v
+    if v.startswith('/') and not v.startswith('//'):
+        return base + v
+    if re.fullmatch(r'\+?[\d\s().-]{7,}', v):
+        return 'tel:' + re.sub(r'[^\d+]', '', v)
+    if re.fullmatch(r'[\w.+-]+@[\w-]+\.[\w.]+', v):
+        return 'mailto:' + v
+    if re.match(r'^[\w-]+(\.[\w-]+)+(/.*)?$', v):
+        return 'https://' + v
+    return ''
+
+
+def site_img(v):
+    v = str(v or '').strip()
+    return v if re.match(r'^https?://', v, re.I) else ''
+
+
+def _p(b, key, tag='p', cls=''):
+    """Optional paragraph/heading for a block field."""
+    if not b.get(key):
+        return ''
+    c = f' class="{cls}"' if cls else ''
+    return f'<{tag}{c}>{_nl(b.get(key))}</{tag}>'
+
+
+def _btn(text, link, base, cls='btn'):
+    href = site_link(link, base)
+    return f'<a class="{cls}" href="{_e(href or "#")}">{_e(text)}</a>' if text else ''
+
+
+def video_embed(url):
+    u = str(url or '')
+    m = re.search(r'(?:youtube\.com/(?:watch\?v=|embed/|shorts/)|youtu\.be/)([\w-]{11})', u)
+    if m:
+        return f'https://www.youtube-nocookie.com/embed/{m.group(1)}'
+    m = re.search(r'vimeo\.com/(?:video/)?(\d+)', u)
+    if m:
+        return f'https://player.vimeo.com/video/{m.group(1)}'
+    return ''
+
+
+def render_block(b, ctx):
+    t, base = b['type'], ctx['base']
+    sec = f'<section class="blk blk-{t}" id="{_e(b.get("id"))}">'
+    h2 = lambda k='title': f'<h2>{_e(b.get(k))}</h2>' if b.get(k) else ''
+    sub = lambda k='subtitle': f'<p class="lead">{_nl(b.get(k))}</p>' if b.get(k) else ''
+    items = b.get('items') or []
+    if t == 'hero':
+        style = b.get('style') or 'gradient'
+        img = site_img(b.get('image'))
+        btns = _btn(b.get('button_text'), b.get('button_link'), base) + _btn(b.get('button2_text'), b.get('button2_link'), base, 'btn btn-ghost')
+        inner = (f'<div class="eyebrow">{_e(b.get("eyebrow"))}</div>' if b.get('eyebrow') else '') + f'<h1>{_e(b.get("headline"))}</h1>' + \
+                (f'<p class="lead">{_nl(b.get("subheadline"))}</p>' if b.get('subheadline') else '') + (f'<div class="btns">{btns}</div>' if btns else '')
+        if style == 'split' and img:
+            return f'<section class="blk hero hero-split" id="{_e(b.get("id"))}"><div class="wrap split"><div>{inner}</div><img src="{_e(img)}" alt=""></div></section>'
+        bg = f' style="background-image:linear-gradient(rgba(10,12,20,.62),rgba(10,12,20,.62)),url(\'{_e(img)}\')"' if style == 'image' and img else ''
+        return f'<section class="blk hero hero-{_e(style)}" id="{_e(b.get("id"))}"{bg}><div class="wrap narrow center">{inner}</div></section>'
+    if t == 'features':
+        cards = ''.join(f'<div class="card">{_p(i, "icon", "div", "icon")}<h3>{_e(i.get("title"))}</h3><p>{_nl(i.get("text"))}</p></div>' for i in items)
+        return f'{sec}<div class="wrap center">{h2()}{sub()}</div><div class="wrap grid">{cards}</div></section>'
+    if t == 'text':
+        img = site_img(b.get('image'))
+        if img:
+            return f'{sec}<div class="wrap split"><div>{h2()}<p>{_nl(b.get("body"))}</p></div><img src="{_e(img)}" alt=""></div></section>'
+        return f'{sec}<div class="wrap narrow">{h2()}<p>{_nl(b.get("body"))}</p></div></section>'
+    if t == 'stats':
+        return f'{sec}<div class="wrap stats">' + ''.join(f'<div><b>{_e(i.get("value"))}</b><span>{_e(i.get("label"))}</span></div>' for i in items) + '</div></section>'
+    if t == 'testimonials':
+        cards = ''.join(f'<figure class="card quote"><div class="stars">★★★★★</div><blockquote>“{_nl(i.get("quote"))}”</blockquote><figcaption><b>{_e(i.get("name"))}</b>{" · " + _e(i.get("detail")) if i.get("detail") else ""}</figcaption></figure>' for i in items)
+        return f'{sec}<div class="wrap center">{h2()}</div><div class="wrap grid">{cards}</div></section>'
+    if t == 'gallery':
+        pics = ''.join(f'<figure><img src="{_e(site_img(i.get("image")))}" alt="{_e(i.get("caption"))}" loading="lazy">{_p(i, "caption", "figcaption")}</figure>' for i in items if site_img(i.get('image')))
+        return f'{sec}<div class="wrap center">{h2()}</div><div class="wrap gallery">{pics}</div></section>'
+    if t == 'pricing':
+        cards = ''
+        for i in items:
+            feats = ''.join(f'<li>{_e(x)}</li>' for x in str(i.get('features') or '').split('\n') if x.strip())
+            cards += (f'<div class="card plan{" featured" if i.get("featured") else ""}"><h3>{_e(i.get("name"))}</h3><div class="price">{_e(i.get("price"))}<small>{_e(i.get("period"))}</small></div>'
+                      f'<ul>{feats}</ul>{_btn(i.get("button_text"), i.get("button_link"), base)}</div>')
+        return f'{sec}<div class="wrap center">{h2()}{sub()}</div><div class="wrap grid">{cards}</div></section>'
+    if t == 'faq':
+        qs = ''.join(f'<details><summary>{_e(i.get("q"))}</summary><p>{_nl(i.get("a"))}</p></details>' for i in items)
+        return f'{sec}<div class="wrap narrow">{h2()}{qs}</div></section>'
+    if t == 'cta':
+        return f'{sec}<div class="wrap narrow center"><h2>{_e(b.get("headline"))}</h2>{_p(b, "text", "p", "lead")}<div class="btns">{_btn(b.get("button_text"), b.get("button_link"), base, "btn btn-light")}</div></div></section>'
+    if t == 'form':
+        key = b.get('form_key') or ctx.get('default_form') or ''
+        redirect_to = site_link(b.get('redirect'), base)
+        fields = ('<div class="row2"><input name="first_name" placeholder="First name" required autocomplete="given-name"><input name="last_name" placeholder="Last name" autocomplete="family-name"></div>'
+                  '<input name="phone" type="tel" placeholder="Phone number" required autocomplete="tel">' +
+                  ('<input name="email" type="email" placeholder="Email" autocomplete="email">' if b.get('show_email', True) else '') +
+                  ('<textarea name="message" rows="3" placeholder="How can we help?"></textarea>' if b.get('show_message') else ''))
+        consent = f'<p class="fine">By submitting, you agree to receive texts from {_e(ctx["business"])}. Msg &amp; data rates may apply. Reply STOP to opt out.</p>'
+        return (f'{sec}<div class="wrap narrow center">{h2()}{_p(b, "text", "p", "lead")}</div>'
+                f'<div class="wrap formwrap"><form class="card leadform" data-key="{_e(key)}" data-tags="{_e(b.get("tags") or "website")}" data-redirect="{_e(redirect_to)}" data-success="{_e(b.get("success") or "Thanks! We got your info and will be in touch shortly.")}">'
+                f'{fields}<button class="btn" type="submit">{_e(b.get("button_text") or "Submit")}</button>{consent}<div class="formmsg"></div></form></div></section>')
+    if t == 'calendar':
+        slug = b.get('calendar') or ctx.get('default_calendar') or ''
+        frame = f'<iframe class="bookframe" src="{_e(ctx["root"])}/book/{_e(slug)}" loading="lazy" title="Book an appointment"></iframe>' if slug else '<p class="muted center">Choose a calendar for this section.</p>'
+        return f'{sec}<div class="wrap narrow center">{h2()}{_p(b, "text", "p", "lead")}</div><div class="wrap">{frame}</div></section>'
+    if t == 'video':
+        src = video_embed(b.get('url'))
+        v = f'<div class="video"><iframe src="{_e(src)}" allow="autoplay; encrypted-media; picture-in-picture" allowfullscreen loading="lazy" title="Video"></iframe></div>' if src else ''
+        return f'{sec}<div class="wrap narrow center">{h2()}{v}{_p(b, "text")}</div></section>'
+    if t == 'contact':
+        rows = ''
+        if b.get('phone'):
+            rows += f'<p>📞 <a href="{_e(site_link(b["phone"], base))}">{_e(b["phone"])}</a></p>'
+        if b.get('email'):
+            rows += f'<p>✉ <a href="mailto:{_e(b["email"])}">{_e(b["email"])}</a></p>'
+        if b.get('address'):
+            rows += f'<p>📍 {_e(b["address"])}</p>'
+        if b.get('hours'):
+            rows += f'<p>🕑 {_nl(b["hours"])}</p>'
+        m = f'<iframe class="map" src="https://maps.google.com/maps?q={_e(requests.utils.quote(b["address"]))}&amp;output=embed" loading="lazy" title="Map"></iframe>' if b.get('show_map') and b.get('address') else ''
+        return f'{sec}<div class="wrap split"><div>{h2()}{rows}</div>{m}</div></section>'
+    if t == 'logos':
+        return f'{sec}<div class="wrap center">{_p(b, "title", "div", "eyebrow")}<div class="badges">' + ''.join(f'<span>✔ {_e(i.get("text"))}</span>' for i in items) + '</div></div></section>'
+    return ''
+
+
+SITE_CSS = """*{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;font-family:var(--bf),system-ui,sans-serif;color:var(--tx);background:var(--bg);line-height:1.6;-webkit-font-smoothing:antialiased}
+h1,h2,h3{font-family:var(--hf),system-ui,sans-serif;line-height:1.15;margin:0 0 .5em;letter-spacing:-.01em}h1{font-size:clamp(2.1rem,5vw,3.6rem);font-weight:800}h2{font-size:clamp(1.6rem,3.4vw,2.4rem);font-weight:800}h3{font-size:1.15rem}
+a{color:var(--c)}img{max-width:100%;display:block}.wrap{max-width:1140px;margin:0 auto;padding:0 22px}.narrow{max-width:760px}.center{text-align:center}.lead{font-size:1.15rem;color:var(--mut);margin:0 auto 1.2em;max-width:680px}.muted{color:var(--mut)}
+.nav{position:sticky;top:0;z-index:20;background:color-mix(in srgb,var(--bg) 88%,transparent);backdrop-filter:blur(10px);border-bottom:1px solid var(--bd)}.nav .wrap{display:flex;align-items:center;gap:22px;height:66px}.brand{font-family:var(--hf);font-weight:800;font-size:1.2rem;color:var(--tx);text-decoration:none;display:flex;align-items:center;gap:10px}.brand img{height:38px;width:auto}
+.nav .links{display:flex;gap:18px;margin-left:auto;align-items:center}.nav .links a{color:var(--tx);text-decoration:none;font-weight:500;font-size:.95rem;opacity:.85}.nav .links a:hover{opacity:1}.nav .links a.btn{color:#fff;opacity:1}.menu-t{display:none;margin-left:auto;background:none;border:0;font-size:1.6rem;color:var(--tx)}
+.btn{display:inline-block;background:var(--c);color:#fff!important;padding:.85em 1.6em;border-radius:10px;font-weight:700;text-decoration:none;border:0;cursor:pointer;font-size:1rem;box-shadow:0 6px 18px color-mix(in srgb,var(--c) 35%,transparent);transition:transform .15s}.btn:hover{transform:translateY(-1px)}.btn-ghost{background:transparent;border:2px solid currentColor;color:inherit!important;box-shadow:none}.btn-light{background:#fff;color:var(--c)!important}.btns{display:flex;gap:12px;justify-content:center;flex-wrap:wrap;margin-top:1.4em}
+.blk{padding:78px 0;scroll-margin-top:66px}.blk:nth-of-type(even):not(.hero):not(.blk-cta){background:var(--alt)}.eyebrow{text-transform:uppercase;letter-spacing:.12em;font-size:.8rem;font-weight:700;color:var(--c);margin-bottom:.8em}
+.hero{padding:120px 0 110px;color:#fff;background:linear-gradient(135deg,var(--c),color-mix(in srgb,var(--c) 55%,#0b1020));background-size:cover;background-position:center}.hero .lead{color:rgba(255,255,255,.88)}.hero .eyebrow{color:rgba(255,255,255,.85)}.hero .btn{background:#fff;color:var(--c)!important}.hero .btn-ghost{background:transparent;color:#fff!important}
+.hero-light{background:var(--alt);color:var(--tx)}.hero-light .lead{color:var(--mut)}.hero-light .eyebrow{color:var(--c)}.hero-light .btn{background:var(--c);color:#fff!important}.hero-light .btn-ghost{color:var(--c)!important;background:transparent}
+.hero-split{background:var(--alt);color:var(--tx);text-align:left}.hero-split .lead{color:var(--mut);margin-left:0}.hero-split .btns{justify-content:flex-start}.hero-split .btn{background:var(--c);color:#fff!important}.hero-split .btn-ghost{color:var(--c)!important;background:transparent}.hero-split .eyebrow{color:var(--c)}
+.split{display:grid;grid-template-columns:1.1fr 1fr;gap:48px;align-items:center}.split img,.split .map{border-radius:16px;width:100%;box-shadow:0 20px 50px rgba(0,0,0,.12)}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:22px;margin-top:34px}.card{background:var(--card);border:1px solid var(--bd);border-radius:16px;padding:28px;box-shadow:0 4px 20px rgba(0,0,0,.04);text-align:left}.card .icon{font-size:2rem;margin-bottom:.4em}.card p{color:var(--mut);margin:0}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:20px;text-align:center}.stats b{display:block;font-size:2.6rem;font-family:var(--hf);color:var(--c);line-height:1.1}.stats span{color:var(--mut)}
+.quote blockquote{margin:.4em 0 1em;font-size:1.05rem}.stars{color:#f5b301;letter-spacing:2px}.quote figcaption{color:var(--mut);font-size:.92rem}
+.gallery{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:14px;margin-top:30px}.gallery figure{margin:0}.gallery img{border-radius:12px;aspect-ratio:4/3;object-fit:cover;width:100%}.gallery figcaption{color:var(--mut);font-size:.9rem;margin-top:6px}
+.plan{text-align:center}.plan.featured{border:2px solid var(--c);transform:scale(1.03)}.price{font-size:2.4rem;font-weight:800;font-family:var(--hf);margin:.2em 0}.price small{font-size:1rem;color:var(--mut);font-weight:500}.plan ul{list-style:none;padding:0;margin:1em 0 1.5em;text-align:left}.plan li{padding:6px 0 6px 26px;position:relative;color:var(--mut)}.plan li:before{content:'✓';position:absolute;left:0;color:var(--c);font-weight:800}
+details{border-bottom:1px solid var(--bd);padding:16px 0}summary{cursor:pointer;font-weight:600;font-size:1.05rem}details p{color:var(--mut);margin:.6em 0 0}
+.blk-cta{background:linear-gradient(135deg,var(--c),color-mix(in srgb,var(--c) 60%,#000));color:#fff}.blk-cta .lead{color:rgba(255,255,255,.9)}
+.formwrap{max-width:560px}.leadform{display:grid;gap:12px}.leadform input,.leadform textarea{width:100%;padding:13px 14px;border:1px solid var(--bd);border-radius:10px;font:inherit;background:var(--bg);color:var(--tx)}.leadform input:focus,.leadform textarea:focus{outline:2px solid var(--c);border-color:transparent}.row2{display:grid;grid-template-columns:1fr 1fr;gap:12px}.fine{font-size:.75rem;color:var(--mut);margin:0}.formmsg{font-weight:600}.formmsg.ok{color:#16a34a}.formmsg.err{color:#dc2626}
+.bookframe{width:100%;height:760px;border:1px solid var(--bd);border-radius:16px;background:#fff}.video{position:relative;padding-top:56.25%;border-radius:16px;overflow:hidden;margin:20px 0}.video iframe{position:absolute;inset:0;width:100%;height:100%;border:0}.map{height:340px;border:0}
+.badges{display:flex;flex-wrap:wrap;gap:12px 28px;justify-content:center;font-weight:600;color:var(--mut)}.blk-logos{padding:36px 0}
+footer{background:#0b1020;color:#cbd2e1;padding:46px 0;font-size:.92rem}footer .wrap{display:flex;flex-wrap:wrap;gap:20px;justify-content:space-between}footer a{color:#fff}
+.callbar{display:none}
+@media(max-width:820px){.split{grid-template-columns:1fr}.nav .links{display:none;position:absolute;top:66px;left:0;right:0;flex-direction:column;background:var(--bg);padding:16px;border-bottom:1px solid var(--bd)}.nav .links.open{display:flex}.menu-t{display:block}.blk{padding:56px 0}.hero{padding:84px 0}.row2{grid-template-columns:1fr}
+.callbar{display:flex;position:fixed;bottom:0;left:0;right:0;z-index:30}.callbar a{flex:1;text-align:center;padding:14px;font-weight:700;color:#fff;text-decoration:none;background:var(--c)}.callbar a+a{background:#111827}body.has-callbar{padding-bottom:50px}}"""
+
+SITE_JS = """document.querySelectorAll('.menu-t').forEach(b=>b.onclick=()=>document.querySelector('.nav .links').classList.toggle('open'));
+document.querySelectorAll('form.leadform').forEach(f=>f.addEventListener('submit',async e=>{e.preventDefault();const m=f.querySelector('.formmsg'),b=f.querySelector('button');if(!f.dataset.key){m.className='formmsg err';m.textContent='This form is not connected yet.';return}
+const d=Object.fromEntries(new FormData(f).entries());d.tags=f.dataset.tags;d.source='website';b.disabled=true;
+try{const r=await fetch(ROOT+'/api/forms/'+f.dataset.key+'/submit',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(d)});const j=await r.json();if(!r.ok)throw new Error(j.error||'Something went wrong');
+if(f.dataset.redirect){location.href=f.dataset.redirect;return}f.reset();m.className='formmsg ok';m.textContent=f.dataset.success}catch(x){m.className='formmsg err';m.textContent=x.message}b.disabled=false}));"""
+
+
+def render_site_page(c, site, page, pages, preview=False, blocks=None, theme=None):
+    acct = c.execute('SELECT * FROM accounts WHERE id=?', (site['account_id'],)).fetchone()
+    theme = clean_theme(theme if theme is not None else json.loads(site['theme'] or '{}'))
+    settings = json.loads(site['settings'] or '{}')
+    root = BASE_URL or request.host_url.rstrip('/')
+    base = f"{root}/s/{site['slug']}"
+    blocks = clean_blocks(blocks if blocks is not None else json.loads(page['blocks'] or '[]'))
+    cal = c.execute('SELECT slug FROM calendars WHERE account_id=? AND active=1 ORDER BY id LIMIT 1', (site['account_id'],)).fetchone()
+    ctx = {'base': base, 'root': root, 'business': settings.get('brand') or acct['name'], 'default_form': settings.get('form_key', ''), 'default_calendar': cal['slug'] if cal else ''}
+    hf, bf = SITE_FONTS[theme['font']]
+    dark = theme['dark']
+    pal = ('--bg:#0d1117;--alt:#131a24;--card:#161e2b;--tx:#e8edf5;--mut:#9aa6b8;--bd:#253041' if dark else
+           '--bg:#ffffff;--alt:#f5f7fb;--card:#ffffff;--tx:#0f172a;--mut:#5b6476;--bd:#e5e8ef')
+    nav_pages = [p for p in pages if p['path'] != '__thanks' and not p['path'].startswith('_')]
+    links = ''.join(f'<a href="{_e(base + ("/" + p["path"] if p["path"] else ""))}">{_e(p["title"])}</a>' for p in nav_pages) if len(nav_pages) > 1 else ''
+    phone = settings.get('phone') or ''
+    cta = f'<a class="btn" href="{_e(site_link(phone, base))}">Call {_e(phone)}</a>' if phone else ''
+    logo = site_img(theme.get('logo'))
+    brand_name = settings.get('brand') or site['name']
+    brand_inner = f'<img src="{_e(logo)}" alt="{_e(brand_name)}">' if logo else _e(brand_name)
+    brand = f'<a class="brand" href="{_e(base)}">{brand_inner}</a>'
+    body = ''.join(render_block(b, ctx) for b in blocks) or '<section class="blk"><div class="wrap center muted">This page is empty — add a section.</div></section>'
+    year = now_dt().year
+    phone_html = f'<a href="{_e(site_link(phone, base))}">{_e(phone)}</a><br>' if phone else ''
+    footer = (f'<footer><div class="wrap"><div><b style="color:#fff">{_e(brand_name)}</b><br>{_e(settings.get("address") or "")}</div>'
+              f'<div>{phone_html}© {year} {_e(acct["name"])}</div></div></footer>')
+    callbar = f'<div class="callbar"><a href="{_e(site_link(phone, base))}">📞 Call now</a><a href="sms:{_e(re.sub(r"[^0-9+]", "", phone))}">💬 Text us</a></div>' if phone and settings.get('callbar', True) else ''
+    widget = ''
+    if not preview and _acct(acct, 'chat_widget_enabled') not in (0, '0') and settings.get('chat_widget', True):
+        widget = f'<script src="{_e(root)}/widget/{_e(ensure_widget_key(c, acct))}.js" async></script>'
+    title = page['title'] if page['path'] else (settings.get('seo_title') or site['name'])
+    desc = page['seo_description'] or settings.get('seo_description') or ''
+    font_q = '&'.join('family=' + f.replace(' ', '+') + ':wght@400;500;600;700;800' for f in {hf, bf})
+    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{_e(title)}</title><meta name="description" content="{_e(desc)}"><meta property="og:title" content="{_e(title)}"><meta property="og:description" content="{_e(desc)}">
+{f'<meta property="og:image" content="{_e(logo)}">' if logo else ''}<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?{font_q}&display=swap" rel="stylesheet">
+<style>:root{{--c:{theme['color']};--hf:'{hf}';--bf:'{bf}';{pal}}}{SITE_CSS}</style></head>
+<body class="{'has-callbar' if callbar else ''}"><nav class="nav"><div class="wrap">{brand}<button class="menu-t" aria-label="Menu">☰</button><div class="links">{links}{cta}</div></div></nav>
+{body}{footer}{callbar}<script>const ROOT={json.dumps(root)};{SITE_JS}</script>{widget}</body></html>"""
+
+
+def site_row(c, s):
+    d = dict(s)
+    d['theme'] = clean_theme(json.loads(s['theme'] or '{}'))
+    d['settings'] = json.loads(s['settings'] or '{}')
+    d['url'] = f"{BASE_URL or request.host_url.rstrip('/')}/s/{s['slug']}"
+    d['pages'] = [dict(p, blocks=json.loads(p['blocks'] or '[]')) for p in c.execute('SELECT * FROM site_pages WHERE site_id=? ORDER BY position, id', (s['id'],))]
+    d['views'] = sum(p['views'] for p in d['pages'])
+    form = c.execute('SELECT name FROM forms WHERE form_key=? AND account_id=?', (d['settings'].get('form_key', ''), s['account_id'])).fetchone()
+    d['leads'] = c.execute("SELECT COUNT(*) FROM activity_log WHERE account_id=? AND type='form' AND detail=?", (s['account_id'], f"Submitted form: {form['name']}")).fetchone()[0] if form else 0
+    return d
+
+
+def unique_site_slug(c, name):
+    base = re.sub(r'[^a-z0-9]+', '-', name.lower()).strip('-')[:40] or 'site'
+    slug, n = base, 2
+    while c.execute('SELECT 1 FROM sites WHERE slug=?', (slug,)).fetchone():
+        slug = f'{base}-{n}'
+        n += 1
+    return slug
+
+
+def template_site(info, kind):
+    """Good-looking starter content without AI."""
+    biz = info.get('business') or 'Your Business'
+    city = info.get('city') or 'your area'
+    services = [s.strip() for s in re.split(r'[,\n]', info.get('services') or '') if s.strip()][:6] or ['Service one', 'Service two', 'Service three']
+    phone = info.get('phone') or ''
+    what = info.get('industry') or 'local service'
+    call = 'tel:' + re.sub(r'[^\d+]', '', phone) if phone else '#contact'
+    icons = ['⭐', '🛠', '✅', '⚡', '🏆', '🤝']
+    hero = {'type': 'hero', 'eyebrow': f'Trusted {what} in {city}', 'headline': f'{what.title()} in {city}, done right the first time' if info.get('city') else f'{what.title()} done right, the first time',
+            'subheadline': info.get('description') or f'Fast, friendly, fully insured {what} for homes and businesses across {city}. Get a free quote today.',
+            'button_text': 'Get a free quote', 'button_link': '#quote', 'button2_text': f'Call {phone}' if phone else '', 'button2_link': call, 'style': 'gradient'}
+    feats = {'type': 'features', 'title': 'What we do', 'subtitle': f'Everything you need from one local team you can trust.',
+             'items': [{'icon': icons[i % 6], 'title': s, 'text': f'Professional {s.lower()} with clear pricing and no surprises.'} for i, s in enumerate(services)]}
+    stats = {'type': 'stats', 'items': [{'value': '5★', 'label': 'Average rating'}, {'value': '24h', 'label': 'Response time'}, {'value': '100%', 'label': 'Satisfaction guarantee'}, {'value': 'Local', 'label': f'Proudly serving {city}'}]}
+    reviews = {'type': 'testimonials', 'title': 'What our customers say', 'items': [
+        {'quote': f'{biz} showed up on time, explained everything and did a fantastic job. Highly recommend!', 'name': 'Sarah M.', 'detail': city},
+        {'quote': 'Fair price, great communication and the work was spotless. We will be calling again.', 'name': 'James R.', 'detail': city},
+        {'quote': 'Booked online, got a text confirmation and they took care of everything. So easy.', 'name': 'Linda K.', 'detail': city}]}
+    form = {'type': 'form', 'id': 'quote', 'title': 'Get your free quote', 'text': 'Tell us what you need and we’ll text you back within minutes.', 'show_email': True, 'show_message': True,
+            'button_text': 'Get my free quote', 'tags': 'website lead'}
+    faq = {'type': 'faq', 'title': 'Frequently asked questions', 'items': [
+        {'q': 'Do you offer free estimates?', 'a': 'Yes — every quote is free with no obligation.'},
+        {'q': f'What areas do you serve?', 'a': f'We serve {city} and the surrounding areas.'},
+        {'q': 'Are you licensed and insured?', 'a': 'Yes, fully licensed and insured for your peace of mind.'},
+        {'q': 'How fast can you get here?', 'a': 'Most jobs are scheduled within a few days, and we offer priority service for urgent needs.'}]}
+    cta = {'type': 'cta', 'headline': 'Ready to get started?', 'text': f'Join hundreds of happy customers in {city}.', 'button_text': 'Get a free quote', 'button_link': '#quote'}
+    contact = {'type': 'contact', 'id': 'contact', 'title': 'Get in touch', 'phone': phone, 'email': info.get('email') or '', 'address': info.get('address') or '', 'hours': 'Mon–Sat: 8am – 6pm', 'show_map': bool(info.get('address'))}
+    badges = {'type': 'logos', 'title': 'Why customers choose us', 'items': [{'text': 'Licensed & insured'}, {'text': 'Free estimates'}, {'text': 'Locally owned'}, {'text': 'Satisfaction guaranteed'}]}
+    if kind == 'funnel':
+        return [{'title': 'Get a quote', 'path': '', 'blocks': [dict(hero, button_link='#quote', button2_text=''), badges, form, reviews, faq]},
+                {'title': 'Thank you', 'path': 'thank-you', 'blocks': [{'type': 'hero', 'style': 'light', 'headline': 'You’re all set! 🎉', 'subheadline': 'We got your request and will text you shortly. Want to skip the wait? Book a time below.'},
+                                                                       {'type': 'calendar', 'title': 'Pick a time that works', 'text': ''}]}]
+    return [{'title': 'Home', 'path': '', 'blocks': [hero, badges, feats, stats, reviews, form, faq, cta]},
+            {'title': 'Services', 'path': 'services', 'blocks': [{'type': 'hero', 'style': 'light', 'headline': 'Our services', 'subheadline': f'{what.title()} solutions for {city}.'}, feats, cta]},
+            {'title': 'About', 'path': 'about', 'blocks': [{'type': 'hero', 'style': 'light', 'headline': f'About {biz}', 'subheadline': 'Local, family-owned and proud of our work.'},
+                                                          {'type': 'text', 'title': 'Our story', 'body': f'{biz} was founded to give {city} a {what} company that actually shows up, communicates and does great work. Every job gets our full attention.'}, stats, reviews]},
+            {'title': 'Contact', 'path': 'contact', 'blocks': [contact, form]}]
+
+
+SITE_AI_SYSTEM = """You are an expert conversion copywriter and web designer for local service businesses.
+Return ONLY a JSON object, no commentary. Shape:
+{"theme":{"color":"#RRGGBB","font":"Inter|Poppins|Montserrat|Playfair|Lora|Oswald|DM Sans|Merriweather"},
+ "pages":[{"title":"Home","path":"","seo_description":"...","blocks":[ ...blocks... ]}]}
+Block types and their fields (use only these):
+hero{eyebrow,headline,subheadline,button_text,button_link,button2_text,button2_link,style:"gradient"|"light"}
+features{title,subtitle,items:[{icon(single emoji),title,text}]}
+text{title,body}
+stats{items:[{value,label}]}
+testimonials{title,items:[{quote,name,detail}]}
+pricing{title,subtitle,items:[{name,price,period,features(newline separated),button_text,button_link,featured(bool)}]}
+faq{title,items:[{q,a}]}
+cta{headline,text,button_text,button_link}
+form{id:"quote",title,text,show_email(bool),show_message(bool),button_text,success,tags}
+calendar{title,text}
+contact{id:"contact",title,phone,email,address,hours,show_map(bool)}
+logos{title,items:[{text}]}
+Rules: Specific, benefit-driven, plain-English copy for the business described; no lorem ipsum; no fake statistics beyond plausible soft claims
+(like "Free estimates", "Licensed & insured"); testimonials must be clearly generic first-name + initial. Buttons link to "#quote" (the form) or "tel:+1..." or "/contact".
+Every page that asks for action should include the form block. Keep each text under 60 words."""
+
+
+@app.get('/api/sites')
+@require_auth
+def list_sites():
+    c = db()
+    rows = [site_row(c, s) for s in c.execute('SELECT * FROM sites WHERE account_id=? ORDER BY updated_at DESC', (g.account['id'],))]
+    forms = [dict(form_key=r['form_key'], name=r['name']) for r in c.execute('SELECT form_key, name FROM forms WHERE account_id=? ORDER BY name', (g.account['id'],))]
+    cals = [dict(slug=r['slug'], name=r['name']) for r in c.execute('SELECT slug, name FROM calendars WHERE account_id=? ORDER BY name', (g.account['id'],))]
+    ai_ready = bool(g.account['ai_key']) or bool(get_config(c, 'platform_ai_key'))
+    c.close()
+    return jsonify({'sites': [dict(s, pages=[{k: p[k] for k in ('id', 'title', 'path', 'views')} for p in s['pages']]) for s in rows],
+                    'block_types': BLOCK_TYPES, 'fonts': list(SITE_FONTS), 'forms': forms, 'calendars': cals, 'ai_ready': ai_ready, 'is_admin': is_agency_admin()})
+
+
+@app.post('/api/sites')
+@require_auth
+def create_site():
+    d = req_json()
+    name = str(d.get('name') or '').strip()[:100]
+    if not name:
+        return err('Name your site')
+    kind = 'funnel' if d.get('kind') == 'funnel' else 'website'
+    info = {k: str(d.get(k) or '').strip()[:1500] for k in ('business', 'industry', 'city', 'services', 'phone', 'email', 'address', 'description', 'style')}
+    info['business'] = info['business'] or g.account['name']
+    pages, theme, ai_note = None, {'color': d.get('color') or '#2563eb', 'font': 'Inter'}, ''
+    if d.get('use_ai'):
+        prompt = (f"Build a {'single landing page funnel (an opt-in page plus a thank-you page with path thank-you that has a calendar block)' if kind == 'funnel' else 'website with pages Home, Services, About, Contact (paths: \"\", services, about, contact)'}"
+                  f" for this business:\n" + '\n'.join(f'{k}: {v}' for k, v in info.items() if v) +
+                  (f"\nBrand color preference: {d.get('color')}" if d.get('color') else ''))
+        text, e = ai_complete(g.account, SITE_AI_SYSTEM, prompt, kind='site', max_tokens=8000, json_mode=True)
+        data = extract_json(text) if text else None
+        if data and isinstance(data.get('pages'), list) and data['pages']:
+            pages = data['pages'][:8]
+            theme = clean_theme(dict(data.get('theme') or {}, color=d.get('color') or (data.get('theme') or {}).get('color')))
+        else:
+            ai_note = e or 'The AI response could not be read, so a starter template was used.'
+    if not pages:
+        pages = template_site(info, kind)
+    c = db()
+    slug = unique_site_slug(c, d.get('slug') or name)
+    fkey = 'site_' + secrets.token_hex(5)
+    c.execute('INSERT INTO forms(account_id, form_key, name, created_at) VALUES (?, ?, ?, ?)', (g.account['id'], fkey, f'{name} (website)', now_iso()))
+    settings = {'form_key': fkey, 'phone': info['phone'], 'address': info['address'], 'brand': info['business'], 'callbar': True, 'chat_widget': True,
+                'seo_title': f"{info['business']}" + (f" | {info['industry'].title()} in {info['city']}" if info['industry'] and info['city'] else ''), 'seo_description': info['description'][:300]}
+    sid = c.execute('INSERT INTO sites(account_id, name, slug, kind, theme, settings, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                    (g.account['id'], name, slug, kind, json.dumps(clean_theme(theme)), json.dumps(settings), 'draft', now_iso(), now_iso())).lastrowid
+    used = set()
+    for i, p in enumerate(pages):
+        path = re.sub(r'[^a-z0-9-]+', '-', str(p.get('path') or '').lower()).strip('-')[:60] if i else ''
+        while path in used:
+            path = (path or 'page') + '-2'
+        used.add(path)
+        c.execute('INSERT INTO site_pages(site_id, title, path, position, blocks, seo_description, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+                  (sid, str(p.get('title') or 'Page')[:80], path, i, json.dumps(clean_blocks(p.get('blocks'))), str(p.get('seo_description') or '')[:300], now_iso(), now_iso()))
+    c.commit()
+    out = site_row(c, c.execute('SELECT * FROM sites WHERE id=?', (sid,)).fetchone())
+    c.close()
+    return jsonify({'site': out, 'ai_note': ai_note, 'used_ai': bool(d.get('use_ai')) and not ai_note}), 201
+
+
+def _my_site(c, site_id):
+    return c.execute('SELECT * FROM sites WHERE id=? AND account_id=?', (site_id, g.account['id'])).fetchone()
+
+
+@app.get('/api/sites/<int:site_id>')
+@require_auth
+def get_site(site_id):
+    c = db()
+    s = _my_site(c, site_id)
+    out = site_row(c, s) if s else None
+    c.close()
+    return jsonify({'site': out}) if out else err('Not found', 404)
+
+
+@app.patch('/api/sites/<int:site_id>')
+@require_auth
+def update_site(site_id):
+    d = req_json()
+    c = db()
+    s = _my_site(c, site_id)
+    if not s:
+        c.close()
+        return err('Not found', 404)
+    sets, vals = [], []
+    if 'name' in d and str(d['name']).strip():
+        sets.append('name=?'), vals.append(str(d['name']).strip()[:100])
+    if 'slug' in d:
+        slug = re.sub(r'[^a-z0-9-]+', '-', str(d['slug']).lower()).strip('-')[:60]
+        if not slug:
+            c.close()
+            return err('Enter a web address')
+        if slug != s['slug'] and c.execute('SELECT 1 FROM sites WHERE slug=?', (slug,)).fetchone():
+            c.close()
+            return err('That address is taken — try another')
+        sets.append('slug=?'), vals.append(slug)
+    if 'theme' in d:
+        sets.append('theme=?'), vals.append(json.dumps(clean_theme(d['theme'])))
+    if 'settings' in d and isinstance(d['settings'], dict):
+        cur = json.loads(s['settings'] or '{}')
+        for k in ('form_key', 'phone', 'address', 'brand', 'seo_title', 'seo_description'):
+            if k in d['settings']:
+                cur[k] = str(d['settings'][k] or '')[:500]
+        for k in ('callbar', 'chat_widget'):
+            if k in d['settings']:
+                cur[k] = bool(d['settings'][k])
+        sets.append('settings=?'), vals.append(json.dumps(cur))
+    if d.get('status') in ('draft', 'published'):
+        sets.append('status=?'), vals.append(d['status'])
+    if sets:
+        c.execute(f"UPDATE sites SET {', '.join(sets)}, updated_at=? WHERE id=?", vals + [now_iso(), site_id])
+        c.commit()
+    out = site_row(c, c.execute('SELECT * FROM sites WHERE id=?', (site_id,)).fetchone())
+    c.close()
+    return jsonify({'site': out})
+
+
+@app.delete('/api/sites/<int:site_id>')
+@require_auth
+def delete_site(site_id):
+    c = db()
+    if not _my_site(c, site_id):
+        c.close()
+        return err('Not found', 404)
+    c.execute('DELETE FROM site_pages WHERE site_id=?', (site_id,))
+    c.execute('DELETE FROM sites WHERE id=?', (site_id,))
+    c.commit()
+    c.close()
+    return jsonify({'ok': True})
+
+
+@app.post('/api/sites/<int:site_id>/pages')
+@require_auth
+def add_site_page(site_id):
+    d = req_json()
+    c = db()
+    if not _my_site(c, site_id):
+        c.close()
+        return err('Not found', 404)
+    title = str(d.get('title') or '').strip()[:80] or 'New page'
+    path = re.sub(r'[^a-z0-9-]+', '-', str(d.get('path') or title).lower()).strip('-')[:60] or 'page'
+    base, n = path, 2
+    while c.execute('SELECT 1 FROM site_pages WHERE site_id=? AND path=?', (site_id, path)).fetchone():
+        path = f'{base}-{n}'
+        n += 1
+    pos = c.execute('SELECT COALESCE(MAX(position), 0) + 1 FROM site_pages WHERE site_id=?', (site_id,)).fetchone()[0]
+    blocks = d.get('blocks') or [{'type': 'hero', 'style': 'light', 'headline': title}]
+    pid = c.execute('INSERT INTO site_pages(site_id, title, path, position, blocks, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+                    (site_id, title, path, pos, json.dumps(clean_blocks(blocks)), now_iso(), now_iso())).lastrowid
+    c.execute('UPDATE sites SET updated_at=? WHERE id=?', (now_iso(), site_id))
+    c.commit()
+    c.close()
+    return jsonify({'id': pid, 'path': path}), 201
+
+
+@app.patch('/api/sites/<int:site_id>/pages/<int:page_id>')
+@require_auth
+def update_site_page(site_id, page_id):
+    d = req_json()
+    c = db()
+    if not _my_site(c, site_id):
+        c.close()
+        return err('Not found', 404)
+    p = c.execute('SELECT * FROM site_pages WHERE id=? AND site_id=?', (page_id, site_id)).fetchone()
+    if not p:
+        c.close()
+        return err('Page not found', 404)
+    sets, vals = [], []
+    if 'blocks' in d:
+        sets.append('blocks=?'), vals.append(json.dumps(clean_blocks(d['blocks'])))
+    if 'title' in d and str(d['title']).strip():
+        sets.append('title=?'), vals.append(str(d['title']).strip()[:80])
+    if 'seo_description' in d:
+        sets.append('seo_description=?'), vals.append(str(d['seo_description'] or '')[:300])
+    if 'path' in d and p['path'] != '':
+        path = re.sub(r'[^a-z0-9-]+', '-', str(d['path']).lower()).strip('-')[:60]
+        if not path:
+            c.close()
+            return err('Enter a page address')
+        if path != p['path'] and c.execute('SELECT 1 FROM site_pages WHERE site_id=? AND path=?', (site_id, path)).fetchone():
+            c.close()
+            return err('Another page already uses that address')
+        sets.append('path=?'), vals.append(path)
+    if sets:
+        c.execute(f"UPDATE site_pages SET {', '.join(sets)}, updated_at=? WHERE id=?", vals + [now_iso(), page_id])
+        c.execute('UPDATE sites SET updated_at=? WHERE id=?', (now_iso(), site_id))
+        c.commit()
+    c.close()
+    return jsonify({'ok': True})
+
+
+@app.delete('/api/sites/<int:site_id>/pages/<int:page_id>')
+@require_auth
+def delete_site_page(site_id, page_id):
+    c = db()
+    if not _my_site(c, site_id):
+        c.close()
+        return err('Not found', 404)
+    p = c.execute('SELECT * FROM site_pages WHERE id=? AND site_id=?', (page_id, site_id)).fetchone()
+    if not p:
+        c.close()
+        return err('Page not found', 404)
+    if p['path'] == '':
+        c.close()
+        return err("The home page can't be deleted")
+    c.execute('DELETE FROM site_pages WHERE id=?', (page_id,))
+    c.commit()
+    c.close()
+    return jsonify({'ok': True})
+
+
+@app.post('/api/sites/<int:site_id>/render')
+@require_auth
+def render_site_preview(site_id):
+    """Live preview of unsaved edits (HTML for the editor's iframe)."""
+    d = req_json()
+    c = db()
+    s = _my_site(c, site_id)
+    if not s:
+        c.close()
+        return err('Not found', 404)
+    pages = c.execute('SELECT * FROM site_pages WHERE site_id=? ORDER BY position, id', (site_id,)).fetchall()
+    page = next((p for p in pages if p['id'] == d.get('page_id')), pages[0] if pages else None)
+    html = render_site_page(c, s, page, pages, preview=True, blocks=d.get('blocks'), theme=d.get('theme'))
+    c.close()
+    return Response(html, mimetype='text/html')
+
+
+@app.post('/api/sites/<int:site_id>/ai-block')
+@require_auth
+def ai_rewrite_block(site_id):
+    """Rewrite one section with AI from a short instruction."""
+    d = req_json()
+    c = db()
+    s = _my_site(c, site_id)
+    c.close()
+    if not s:
+        return err('Not found', 404)
+    blk = clean_blocks([d.get('block')])
+    if not blk:
+        return err('Unknown section')
+    instr = str(d.get('instruction') or 'Make it more compelling and specific.')[:500]
+    settings = json.loads(s['settings'] or '{}')
+    text, e = ai_complete(g.account, SITE_AI_SYSTEM.replace('Return ONLY a JSON object, no commentary. Shape:', 'Return ONLY the rewritten block as a JSON object with the same "type". Reference shape of a full site:'),
+                          f"Business: {settings.get('brand') or s['name']}\nInstruction: {instr}\nBlock to rewrite:\n{json.dumps(blk[0])}", kind='site-block', max_tokens=2500, json_mode=True)
+    out = extract_json(text) if text else None
+    nb = clean_blocks([dict(out, type=blk[0]['type'], id=blk[0]['id'])]) if isinstance(out, dict) else []
+    if not nb:
+        return err(e or 'The AI response could not be read — try again', 502)
+    return jsonify({'block': nb[0]})
+
+
+def _public_site_page(slug, path):
+    c = db()
+    s = c.execute("SELECT s.* FROM sites s JOIN accounts a ON a.id=s.account_id WHERE s.slug=? AND a.active=1", (slug,)).fetchone()
+    if not s or s['status'] != 'published':
+        c.close()
+        return Response('<h2 style="font-family:sans-serif;text-align:center;margin-top:60px">This site is not published yet.</h2>', 404, mimetype='text/html')
+    pages = c.execute('SELECT * FROM site_pages WHERE site_id=? ORDER BY position, id', (s['id'],)).fetchall()
+    page = next((p for p in pages if p['path'] == path), None)
+    if not page:
+        c.close()
+        return Response('<h2 style="font-family:sans-serif;text-align:center;margin-top:60px">Page not found.</h2>', 404, mimetype='text/html')
+    if not BOT_UA_RE.search(request.headers.get('User-Agent', '')):
+        c.execute('UPDATE site_pages SET views=views+1 WHERE id=?', (page['id'],))
+        c.commit()
+    html = render_site_page(c, s, page, pages)
+    c.close()
+    resp = Response(html, mimetype='text/html')
+    resp.headers['Content-Security-Policy'] = "default-src 'self'; img-src * data:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; script-src 'self' 'unsafe-inline'; frame-src *; connect-src 'self'; form-action 'self'; base-uri 'none'"
+    return resp
+
+
+@app.get('/s/<slug>')
+def public_site_home(slug):
+    return _public_site_page(slug, '')
+
+
+@app.get('/s/<slug>/<path:path>')
+def public_site_path(slug, path):
+    return _public_site_page(slug, path.strip('/'))
+
+
+# --- Web chat widget ---
+
+def ensure_widget_key(c, acct):
+    k = _acct(acct, 'widget_key')
+    if not k:
+        k = secrets.token_urlsafe(9).replace('-', 'x').replace('_', 'z')
+        c.execute('UPDATE accounts SET widget_key=? WHERE id=?', (k, acct['id']))
+        c.commit()
+    return k
+
+
+WIDGET_JS = r"""(function(){if(window.__koldChat)return;window.__koldChat=1;var R=%(root)s,K=%(key)s,C=%(color)s,G=%(greet)s,B=%(biz)s;
+var s=document.createElement('style');s.textContent='.kc-b{position:fixed;right:20px;bottom:20px;z-index:2147483000;width:60px;height:60px;border-radius:50%%;background:'+C+';color:#fff;border:0;box-shadow:0 8px 24px rgba(0,0,0,.25);cursor:pointer;font-size:28px;display:flex;align-items:center;justify-content:center}.kc-p{position:fixed;right:20px;bottom:92px;z-index:2147483000;width:340px;max-width:calc(100vw - 40px);background:#fff;border-radius:16px;box-shadow:0 18px 50px rgba(0,0,0,.25);overflow:hidden;font:14px/1.45 system-ui,-apple-system,Segoe UI,sans-serif;color:#111;display:none}.kc-p.o{display:block}.kc-h{background:'+C+';color:#fff;padding:16px 18px}.kc-h b{display:block;font-size:16px}.kc-f{padding:14px 18px;display:grid;gap:8px}.kc-f input,.kc-f textarea{width:100%%;box-sizing:border-box;padding:10px 12px;border:1px solid #d6d9e0;border-radius:10px;font:inherit}.kc-f button{background:'+C+';color:#fff;border:0;border-radius:10px;padding:11px;font-weight:700;cursor:pointer;font:inherit;font-weight:700}.kc-s{font-size:11px;color:#777}.kc-ok{padding:28px 18px;text-align:center}';document.head.appendChild(s);
+var b=document.createElement('button');b.className='kc-b';b.setAttribute('aria-label','Text us');b.innerHTML='&#128172;';var p=document.createElement('div');p.className='kc-p';
+p.innerHTML='<div class="kc-h"><b></b><span></span></div><form class="kc-f"><input name="name" placeholder="Name" required><input name="phone" type="tel" placeholder="Mobile phone" required><textarea name="message" rows="3" placeholder="Message" required></textarea><button type="submit">Send</button><div class="kc-s"></div></form>';
+p.querySelector('b').textContent=B;p.querySelector('.kc-h span').textContent=G;p.querySelector('.kc-s').textContent='By submitting, you agree to receive text messages from '+B+'. Msg & data rates may apply. Reply STOP to opt out.';
+b.onclick=function(){p.classList.toggle('o')};document.body.appendChild(p);document.body.appendChild(b);
+p.querySelector('form').onsubmit=function(e){e.preventDefault();var f=e.target,btn=f.querySelector('button');btn.disabled=true;var d={};new FormData(f).forEach(function(v,k){d[k]=v});d.page=location.href;
+fetch(R+'/api/public/chat/'+K,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(d)}).then(function(r){return r.json().then(function(j){if(!r.ok)throw new Error(j.error||'Error');
+p.innerHTML='<div class="kc-h"><b></b></div><div class="kc-ok">&#9989; Thanks! We just got your message and will text you back at <b></b> shortly.</div>';p.querySelector('.kc-h b').textContent=B;p.querySelector('.kc-ok b').textContent=d.phone})}).catch(function(x){btn.disabled=false;f.querySelector('.kc-s').textContent=x.message})}})();"""
+
+
+@app.get('/widget/<key>.js')
+def widget_js(key):
+    c = db()
+    acct = c.execute('SELECT * FROM accounts WHERE widget_key=? AND active=1', (key,)).fetchone()
+    c.close()
+    if not acct or _acct(acct, 'chat_widget_enabled') in (0, '0'):
+        return Response('/* chat widget disabled */', mimetype='application/javascript')
+    color = _acct(acct, 'chat_widget_color') or '#2563eb'
+    if not re.fullmatch(r'#[0-9a-fA-F]{6}', color):
+        color = '#2563eb'
+    js_ = WIDGET_JS % {'root': json.dumps(BASE_URL or request.host_url.rstrip('/')), 'key': json.dumps(key), 'color': json.dumps(color),
+                       'greet': json.dumps(_acct(acct, 'chat_widget_greeting') or 'Hi there! Have a question? Text us here.'), 'biz': json.dumps(acct['name'])}
+    resp = Response(js_, mimetype='application/javascript')
+    resp.headers['Cache-Control'] = 'public, max-age=300'
+    return resp
+
+
+DEFAULT_CHAT_REPLY = 'Hi {{contact.first_name|there}}, thanks for reaching out to {{location.name}}! We got your message and will reply right here by text shortly.'
+
+
+@app.route('/api/public/chat/<key>', methods=['POST', 'OPTIONS'])
+def public_chat(key):
+    if request.method == 'OPTIONS':
+        return _cors(Response('', 204))
+    if not public_rate_ok('chat', 6, 600):
+        return _cors(jsonify({'error': 'Too many messages — please try again in a few minutes.'})), 429
+    c = db()
+    acct = c.execute('SELECT * FROM accounts WHERE widget_key=? AND active=1', (key,)).fetchone()
+    if not acct or _acct(acct, 'chat_widget_enabled') in (0, '0'):
+        c.close()
+        return _cors(jsonify({'error': 'Chat is not available'})), 404
+    d = req_json()
+    name, message = str(d.get('name') or '').strip()[:120], str(d.get('message') or '').strip()[:2000]
+    phone = normalize_phone(str(d.get('phone') or ''))
+    if not phone or not message:
+        c.close()
+        return _cors(jsonify({'error': 'Enter your mobile number and a message'})), 400
+    aid = acct['id']
+    parts = name.split(' ', 1)
+    existing = find_duplicate(c, aid, phone, None)
+    created = False
+    if existing:
+        cid = existing['id']
+        if name and not existing['first_name']:
+            c.execute('UPDATE contacts SET first_name=?, last_name=?, name=? WHERE id=?', (parts[0], parts[1] if len(parts) > 1 else '', name, cid))
+    else:
+        cols, _ = contact_columns({'first_name': parts[0], 'last_name': parts[1] if len(parts) > 1 else '', 'phone': phone}, strict=False)
+        cols['source'] = 'web chat'
+        cid, created = insert_contact(c, aid, cols), True
+    page = str(d.get('page') or '')[:300]
+    log_activity(c, cid, aid, 'webchat', f'Web chat: {message[:250]}' + (f' (from {page})' if page else ''))
+    conv = get_or_create_conversation(c, aid, cid)
+    now = now_iso()
+    c.execute("INSERT INTO messages(conversation_id, direction, body, sent_at, status, channel) VALUES (?, 'inbound', ?, ?, 'received', 'webchat')", (conv['id'], message, now))
+    c.execute('UPDATE conversations SET last_message=?, last_direction=?, last_at=?, unread=unread+1 WHERE id=?', (message, 'inbound', now, conv['id']))
+    c.execute('UPDATE contacts SET last_activity_at=? WHERE id=?', (now, cid))
+    added = add_tags(c, aid, cid, ['web chat'])
+    c.commit()
+    c.close()
+    reply = _acct(acct, 'chat_widget_reply') or DEFAULT_CHAT_REPLY
+    threading.Thread(target=deliver_sms, args=(acct, cid, reply), kwargs={'source': 'web chat auto-reply'}, daemon=True).start()
+    if created:
+        trigger_workflows('contact_created', cid, aid)
+    trigger_workflows('customer_replied', cid, aid, {'body': message, 'channel': 'webchat'})
+    for t in added:
+        trigger_workflows('tag_added', cid, aid, {'tag': t})
+    return _cors(jsonify({'ok': True}))
+
+
+# --- Reputation management (review requests) ---
+
+DEFAULT_REVIEW_MESSAGE = 'Hi {{contact.first_name|there}}, thanks for choosing {{location.name}}! Would you take 30 seconds to tell us how we did? {{review_link}}'
+REVIEW_TOKEN_RE = re.compile(r'\{\{\s*review_link\s*\}\}', re.I)
+
+
+def expand_review_links(c, account_id, contact_id, text, channel='sms'):
+    if not text or 'review_link' not in text:
+        return text
+    def rep(_m):
+        code = secrets.token_urlsafe(6).replace('-', 'x').replace('_', 'z')
+        c.execute('INSERT INTO review_requests(account_id, contact_id, code, channel, sent_at) VALUES (?, ?, ?, ?, ?)', (account_id, contact_id, code, channel, now_iso()))
+        return f"{BASE_URL or 'http://localhost:5000'}/r/{code}"
+    return REVIEW_TOKEN_RE.sub(rep, text)
+
+
+def send_review_request(account, contact_id, channel='sms'):
+    msg = _acct(account, 'review_message') or DEFAULT_REVIEW_MESSAGE
+    if 'review_link' not in msg:
+        msg += ' {{review_link}}'
+    if channel == 'email':
+        return deliver_email(account, contact_id, f"How did we do, {{{{contact.first_name|there}}}}?", msg, source='review request')
+    return deliver_sms(account, contact_id, msg, source='review request')
+
+
+REVIEW_HTML = """<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{{ business }}</title>
+<style>body{margin:0;font-family:system-ui,-apple-system,Segoe UI,sans-serif;background:#f4f6fb;color:#111;display:flex;min-height:100vh;align-items:center;justify-content:center}
+.c{background:#fff;max-width:440px;width:calc(100% - 32px);border-radius:18px;padding:34px 28px;box-shadow:0 12px 40px rgba(0,0,0,.08);text-align:center}h1{font-size:22px;margin:0 0 6px}p{color:#5b6476}
+.stars{display:flex;justify-content:center;gap:6px;margin:22px 0}.stars button{font-size:44px;background:none;border:0;cursor:pointer;color:#d3d7df;padding:0;transition:transform .1s}.stars button.on{color:#f5b301}.stars button:hover{transform:scale(1.12)}
+textarea{width:100%;box-sizing:border-box;border:1px solid #d6d9e0;border-radius:12px;padding:12px;font:inherit;min-height:110px}.btn{background:{{ color }};color:#fff;border:0;border-radius:10px;padding:13px 20px;font-weight:700;font-size:15px;cursor:pointer;width:100%;margin-top:12px}.hide{display:none}</style></head>
+<body><div class="c"><div id="s1"><h1>How was your experience with {{ business }}?</h1><p>Tap a star to rate us.</p><div class="stars">{% for i in range(1,6) %}<button data-r="{{ i }}" aria-label="{{ i }} stars">★</button>{% endfor %}</div></div>
+<div id="s2" class="hide"><h1>We’re sorry we missed the mark</h1><p>Tell us what happened — this goes straight to the owner, and we’d like to make it right.</p><textarea id="fb" placeholder="What could we have done better?"></textarea><button class="btn" id="send">Send feedback</button></div>
+<div id="s3" class="hide"><h1>Thank you! 🙏</h1><p id="s3t">Your feedback was sent to the owner.</p></div></div>
+<script>let rating=0;const go=(b)=>fetch(location.pathname,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)}).then(r=>r.json());
+document.querySelectorAll('.stars button').forEach(b=>{b.onmouseenter=()=>document.querySelectorAll('.stars button').forEach(x=>x.classList.toggle('on',+x.dataset.r<=+b.dataset.r));
+b.onclick=async()=>{rating=+b.dataset.r;const j=await go({rating});if(j.redirect){document.getElementById('s1').innerHTML='<h1>Thank you! 🙌</h1><p>Taking you to leave a quick public review…</p>';location.href=j.redirect}else if(j.ask_feedback){s1.classList.add('hide');s2.classList.remove('hide')}else{s1.classList.add('hide');s3.classList.remove('hide');s3t.textContent='We really appreciate it!'}}});
+document.getElementById('send').onclick=async()=>{await go({rating,feedback:fb.value});s2.classList.add('hide');s3.classList.remove('hide')};</script></body></html>"""
+
+
+@app.route('/r/<code>', methods=['GET', 'POST'])
+def review_page(code):
+    c = db()
+    rr = c.execute('SELECT * FROM review_requests WHERE code=?', (code,)).fetchone()
+    if not rr:
+        c.close()
+        return ('Link not found', 404)
+    acct = c.execute('SELECT * FROM accounts WHERE id=?', (rr['account_id'],)).fetchone()
+    if request.method == 'GET':
+        if not rr['opened_at'] and not BOT_UA_RE.search(request.headers.get('User-Agent', '')) and request.headers.get('User-Agent'):
+            c.execute('UPDATE review_requests SET opened_at=? WHERE id=?', (now_iso(), rr['id']))
+            c.commit()
+        c.close()
+        return render_template_string(REVIEW_HTML, business=acct['name'], color=_acct(acct, 'chat_widget_color') or '#2563eb')
+    d = req_json()
+    try:
+        rating = max(1, min(5, int(d.get('rating') or 0)))
+    except (TypeError, ValueError):
+        c.close()
+        return jsonify({'error': 'Pick a rating'}), 400
+    threshold = int(_acct(acct, 'review_threshold') or 4)
+    link = _acct(acct, 'review_link')
+    feedback = str(d.get('feedback') or '').strip()[:3000]
+    now = now_iso()
+    first_rating = not rr['rating']
+    c.execute('UPDATE review_requests SET rating=?, rated_at=?, opened_at=CASE WHEN opened_at=\'\' THEN ? ELSE opened_at END WHERE id=?', (rating, now, now, rr['id']))
+    fire, out = None, {'ok': True}
+    if rating >= threshold and link:
+        c.execute('UPDATE review_requests SET went_to_google=1 WHERE id=?', (rr['id'],))
+        if first_rating:
+            log_activity(c, rr['contact_id'], acct['id'], 'review', f'Rated {rating}★ and was sent to leave a public review')
+            fire = 'positive'
+        out['redirect'] = link
+    elif rating < threshold:
+        if feedback:
+            c.execute('UPDATE review_requests SET feedback=? WHERE id=?', (feedback, rr['id']))
+            c.execute('INSERT INTO notes(contact_id, account_id, body, created_at) VALUES (?, ?, ?, ?)', (rr['contact_id'], acct['id'], f'Private review feedback ({rating}★):\n{feedback}', now))
+            log_activity(c, rr['contact_id'], acct['id'], 'review', f'Left {rating}★ private feedback: {feedback[:200]}')
+            fire = 'negative'
+        else:
+            out['ask_feedback'] = True
+    elif first_rating:
+        log_activity(c, rr['contact_id'], acct['id'], 'review', f'Rated {rating}★')
+        fire = 'positive'
+    c.commit()
+    c.close()
+    if fire:
+        if fire == 'negative':
+            add = db()
+            added = add_tags(add, acct['id'], rr['contact_id'], ['unhappy customer'])
+            add.commit()
+            add.close()
+            if acct['business_email']:
+                threading.Thread(target=send_email, args=(acct['business_email'], f'⚠ {rating}★ private feedback from a customer', f'A customer left {rating}★ feedback:\n\n{feedback}\n\nOpen KoldEmail CRM → Reputation to follow up.'), daemon=True).start()
+            for t in added:
+                trigger_workflows('tag_added', rr['contact_id'], acct['id'], {'tag': t})
+        threading.Thread(target=trigger_workflows, args=('review_submitted', rr['contact_id'], acct['id'], {'rating': rating, 'sentiment': fire}), daemon=True).start()
+    return jsonify(out)
+
+
+@app.get('/api/reputation')
+@require_auth
+def reputation_overview():
+    aid = g.account['id']
+    c = db()
+    one = lambda q, a=(): c.execute(q, a).fetchone()[0] or 0
+    out = {
+        'sent': one('SELECT COUNT(*) FROM review_requests WHERE account_id=?', (aid,)),
+        'opened': one("SELECT COUNT(*) FROM review_requests WHERE account_id=? AND opened_at<>''", (aid,)),
+        'rated': one('SELECT COUNT(*) FROM review_requests WHERE account_id=? AND rating>0', (aid,)),
+        'avg_rating': round(c.execute('SELECT AVG(rating) FROM review_requests WHERE account_id=? AND rating>0', (aid,)).fetchone()[0] or 0, 2),
+        'to_google': one('SELECT COUNT(*) FROM review_requests WHERE account_id=? AND went_to_google=1', (aid,)),
+        'private': one("SELECT COUNT(*) FROM review_requests WHERE account_id=? AND feedback<>''", (aid,)),
+        'review_link': _acct(g.account, 'review_link'), 'review_message': _acct(g.account, 'review_message') or DEFAULT_REVIEW_MESSAGE,
+        'review_threshold': int(_acct(g.account, 'review_threshold') or 4),
+        'recent': [dict(r) for r in c.execute("""SELECT rr.*, ct.name AS contact_name, ct.phone FROM review_requests rr LEFT JOIN contacts ct ON ct.id=rr.contact_id
+                                                  WHERE rr.account_id=? ORDER BY rr.id DESC LIMIT 100""", (aid,))],
+    }
+    c.close()
+    return jsonify(out)
+
+
+# --- Missed-call text back (Twilio Voice) ---
+
+DEFAULT_MISSED_CALL_MESSAGE = 'Hi, this is {{location.name}} — sorry we missed your call! How can we help? You can reply right here by text.'
+TWIML = lambda inner: ('<?xml version="1.0" encoding="UTF-8"?><Response>' + inner + '</Response>', 200, {'Content-Type': 'text/xml'})
+
+
+def missed_call_text_back(acct, from_phone, call_sid):
+    c = db()
+    aid = acct['id']
+    recent = c.execute('SELECT 1 FROM calls WHERE account_id=? AND from_phone=? AND texted_back=1 AND created_at>=?',
+                       (aid, from_phone, to_iso(now_dt() - timedelta(minutes=30)))).fetchone()
+    contact = c.execute('SELECT * FROM contacts WHERE account_id=? AND phone=? ORDER BY id LIMIT 1', (aid, from_phone)).fetchone()
+    created = False
+    if not contact:
+        cid = insert_contact(c, aid, {'phone': from_phone, 'source': 'missed call'})
+        created = True
+    else:
+        cid = contact['id']
+    log_activity(c, cid, aid, 'call', 'Missed call')
+    c.execute("UPDATE calls SET status='missed', contact_id=?, texted_back=? WHERE call_sid=?", (cid, 0 if recent else 1, call_sid))
+    c.commit()
+    c.close()
+    if not recent:
+        deliver_sms(acct, cid, _acct(acct, 'missed_call_message') or DEFAULT_MISSED_CALL_MESSAGE, source='missed-call text back')
+    if created:
+        trigger_workflows('contact_created', cid, aid)
+    trigger_workflows('missed_call', cid, aid, {'from': from_phone})
+
+
+def _voice_account():
+    to_phone = normalize_phone(request.form.get('To', '') or request.form.get('Called', ''))
+    c = db()
+    acct = c.execute('SELECT * FROM accounts WHERE twilio_phone=? AND active=1 ORDER BY id LIMIT 1', (to_phone,)).fetchone() if to_phone else None
+    c.close()
+    return acct
+
+
+@app.post('/webhooks/voice/twilio')
+def twilio_voice():
+    acct = _voice_account()
+    if not acct:
+        return TWIML('<Say>This number is not in service.</Say><Hangup/>')
+    if not twilio_signature_ok(acct['twilio_token']):
+        return ('Invalid signature', 403)
+    from_phone = normalize_phone(request.form.get('From', ''))
+    sid = request.form.get('CallSid', '')[:64]
+    c = db()
+    c.execute("INSERT INTO calls(account_id, call_sid, from_phone, status, created_at) VALUES (?, ?, ?, 'ringing', ?)", (acct['id'], sid, from_phone, now_iso()))
+    c.commit()
+    c.close()
+    fwd = normalize_phone(_acct(acct, 'missed_call_forward') or '')
+    if fwd:
+        action = (BASE_URL or request.host_url.rstrip('/')) + '/webhooks/voice/twilio/after'
+        return TWIML(f'<Dial timeout="20" action="{_e(action)}" method="POST" callerId="{_e(acct["twilio_phone"])}"><Number>{_e(fwd)}</Number></Dial>')
+    if from_phone and _acct(acct, 'missed_call_enabled'):
+        threading.Thread(target=missed_call_text_back, args=(acct, from_phone, sid), daemon=True).start()
+    return TWIML(f'<Say>Thanks for calling {_e(acct["name"])}. Sorry we can\'t pick up right now. We\'ll text you right back.</Say><Hangup/>')
+
+
+@app.post('/webhooks/voice/twilio/after')
+def twilio_voice_after():
+    acct = _voice_account()
+    if not acct:
+        return TWIML('<Hangup/>')
+    if not twilio_signature_ok(acct['twilio_token']):
+        return ('Invalid signature', 403)
+    status = request.form.get('DialCallStatus', '')
+    sid = request.form.get('CallSid', '')[:64]
+    from_phone = normalize_phone(request.form.get('From', ''))
+    if status == 'completed':
+        c = db()
+        c.execute("UPDATE calls SET status='answered', duration=? WHERE call_sid=?", (int(request.form.get('DialCallDuration') or 0), sid))
+        c.commit()
+        c.close()
+        return TWIML('<Hangup/>')
+    if from_phone and _acct(acct, 'missed_call_enabled'):
+        threading.Thread(target=missed_call_text_back, args=(acct, from_phone, sid), daemon=True).start()
+    return TWIML(f'<Say>Sorry we missed you. We\'ll text you right back.</Say><Hangup/>')
+
+
+@app.post('/api/settings/missed-call/connect')
+@require_auth
+def connect_missed_call():
+    """Point the sub-account's Twilio number's Voice webhook at KoldEmail."""
+    a = g.account
+    if not (a['twilio_sid'] and a['twilio_token'] and a['twilio_phone']):
+        return err('Missed-call text back needs a Twilio number — connect Twilio in Settings → Phone & SMS first.')
+    url = (BASE_URL or request.host_url.rstrip('/')) + '/webhooks/voice/twilio'
+    try:
+        r = requests.get(f"https://api.twilio.com/2010-04-01/Accounts/{a['twilio_sid']}/IncomingPhoneNumbers.json", auth=(a['twilio_sid'], a['twilio_token']),
+                         params={'PhoneNumber': a['twilio_phone']}, timeout=20)
+        if not r.ok:
+            return err(f'Twilio: {_resp_error(r)}', 502)
+        nums = r.json().get('incoming_phone_numbers') or []
+        if not nums:
+            return err(f"{a['twilio_phone']} isn't in this Twilio account")
+        u = requests.post(f"https://api.twilio.com/2010-04-01/Accounts/{a['twilio_sid']}/IncomingPhoneNumbers/{nums[0]['sid']}.json",
+                          auth=(a['twilio_sid'], a['twilio_token']), data={'VoiceUrl': url, 'VoiceMethod': 'POST'}, timeout=20)
+        if not u.ok:
+            return err(f'Twilio: {_resp_error(u)}', 502)
+    except requests.RequestException as e:
+        return err(f'Could not reach Twilio: {e}', 502)
+    return jsonify({'ok': True, 'voice_url': url})
 
 
 def email_reply_worker():

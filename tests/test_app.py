@@ -1094,7 +1094,11 @@ def test_growth_features():
     drain_workflows()
     assert 'email-replier' not in json.dumps(client.get(f'/api/contacts/{cid}').json['contact'])
     A.trigger_workflows('customer_replied', cid, acct_row['id'], {'body': 'email reply', 'channel': 'email'})
-    drain_workflows()
+    for _ in range(50):  # the new enrollment runs on a background thread
+        drain_workflows()
+        if 'email-replier' in json.dumps(client.get(f'/api/contacts/{cid}').json['contact']):
+            break
+        time.sleep(0.1)
     assert 'email-replier' in json.dumps(client.get(f'/api/contacts/{cid}').json['contact'])
     # --- quiet hours hold campaigns and workflow texts ---
     try:
@@ -1142,6 +1146,189 @@ def test_growth_features():
     print('GROWTH FEATURE TESTS PASSED')
 
 
+def test_v4_features():
+    import re as _re
+    client = A.app.test_client()
+    login(client, 'owner@example.com')
+    client.post('/api/accounts/switch-back')
+    aid = A.db().execute("SELECT account_id FROM users WHERE email='owner@example.com'").fetchone()[0]
+    pub = A.app.test_client()
+    BR = {'User-Agent': 'Mozilla/5.0 (iPhone) AppleWebKit Mobile Safari'}
+    # --- Sites: template site (no AI) ---
+    r = client.post('/api/sites', json={'name': 'Waters Tree', 'business': 'Waters Tree Service', 'industry': 'tree service', 'city': 'Tulsa',
+                                        'services': 'Tree removal, Trimming, Stump grinding', 'phone': '(918) 555-0100'})
+    assert r.status_code == 201, r.json
+    site = r.json['site']
+    assert [p['path'] for p in site['pages']] == ['', 'services', 'about', 'contact'] and site['status'] == 'draft'
+    assert pub.get(f"/s/{site['slug']}").status_code == 404, 'drafts are private'
+    lst = client.get('/api/sites').json
+    assert 'hero' in lst['block_types'] and lst['sites'][0]['id'] == site['id']
+    client.patch(f"/api/sites/{site['id']}", json={'status': 'published'})
+    h = pub.get(f"/s/{site['slug']}", headers=BR)
+    html = h.get_data(as_text=True)
+    assert h.status_code == 200 and 'Waters Tree Service' in html and 'Tree removal' in html and 'tel:9185550100' in html, html[:500]
+    assert "default-src 'self'" in h.headers['Content-Security-Policy']
+    assert f'data-key="{site["settings"]["form_key"]}"' in html and '/widget/' in html
+    assert pub.get(f"/s/{site['slug']}/services", headers=BR).status_code == 200
+    assert pub.get(f"/s/{site['slug']}/nope").status_code == 404
+    home = site['pages'][0]
+    # XSS-proofing: text escaped, javascript: links dropped
+    client.patch(f"/api/sites/{site['id']}/pages/{home['id']}", json={'blocks': [
+        {'type': 'hero', 'headline': '<script>alert(1)</script>', 'button_text': 'Go', 'button_link': 'javascript:alert(1)', 'image': 'javascript:x'},
+        {'type': 'bogus', 'x': 1}, {'type': 'cta', 'headline': 'Call', 'button_text': 'Call', 'button_link': '/contact'}]})
+    html = pub.get(f"/s/{site['slug']}", headers=BR).get_data(as_text=True)
+    assert '<script>alert(1)' not in html and '&lt;script&gt;' in html and 'javascript:' not in html
+    assert f"/s/{site['slug']}/contact" in html, 'relative links resolve inside the site'
+    g2 = client.get(f"/api/sites/{site['id']}").json['site']
+    assert [b['type'] for b in g2['pages'][0]['blocks']] == ['hero', 'cta'] and g2['views'] >= 3
+    # live preview of unsaved edits
+    pv = client.post(f"/api/sites/{site['id']}/render", json={'page_id': home['id'], 'blocks': [{'type': 'text', 'title': 'Preview me', 'body': 'x'}], 'theme': {'color': '#ff0000', 'font': 'Poppins'}})
+    assert pv.status_code == 200 and 'Preview me' in pv.get_data(as_text=True) and '#ff0000' in pv.get_data(as_text=True)
+    # pages + slug
+    np_ = client.post(f"/api/sites/{site['id']}/pages", json={'title': 'Gallery'}).json
+    assert np_['path'] == 'gallery'
+    assert client.delete(f"/api/sites/{site['id']}/pages/{home['id']}").status_code == 400
+    assert client.delete(f"/api/sites/{site['id']}/pages/{np_['id']}").status_code == 200
+    other = client.post('/api/sites', json={'name': 'Other', 'kind': 'funnel'}).json['site']
+    assert [p['path'] for p in other['pages']] == ['', 'thank-you']
+    assert client.patch(f"/api/sites/{other['id']}", json={'slug': site['slug']}).status_code == 400
+    # lead from the site's form lands in the CRM and counts on the site
+    fr = pub.post(f"/api/forms/{site['settings']['form_key']}/submit", json={'first_name': 'Web', 'phone': '5554440000', 'tags': 'website lead', 'source': 'website'})
+    assert fr.status_code == 200, fr.json
+    assert client.get(f"/api/sites/{site['id']}").json['site']['leads'] == 1
+    # --- AI site generation (platform key, faked HTTP) ---
+    calls = []
+    def fake_ai(provider, key, model, system, user, max_tokens, json_mode):
+        calls.append((provider, key, model))
+        if 'rewritten block' in system:
+            return '{"type":"hero","headline":"Rewritten headline"}', ''
+        return '```json\n{"theme":{"color":"#16a34a","font":"Poppins"},"pages":[{"title":"Home","path":"","blocks":[{"type":"hero","headline":"AI Headline","button_text":"Quote","button_link":"#quote"},{"type":"form","id":"quote","title":"Free quote"}]},{"title":"About Us","path":"about","blocks":[{"type":"text","title":"Story","body":"..."}]}]}\n```', ''
+    o_ai = A._ai_http
+    A._ai_http = fake_ai
+    try:
+        assert client.post('/api/sites', json={'name': 'NoKey', 'use_ai': True}).json['ai_note'].startswith('No AI key')
+        assert client.patch('/api/admin/ai', json={'provider': 'anthropic', 'key': 'sk-ant-test'}).status_code == 200
+        assert client.get('/api/admin/ai').json['key_set'] is True
+        r = client.post('/api/sites', json={'name': 'AI Site', 'use_ai': True, 'business': 'Acme Roofing'})
+        s3 = r.json['site']
+        assert r.json['used_ai'] and s3['theme'] == {'color': '#16a34a', 'font': 'Poppins', 'logo': '', 'dark': False}, r.json
+        assert s3['pages'][0]['blocks'][0]['headline'] == 'AI Headline' and s3['pages'][1]['path'] == 'about'
+        assert calls[-1][:2] == ('anthropic', 'sk-ant-test')
+        rb = client.post(f"/api/sites/{s3['id']}/ai-block", json={'block': s3['pages'][0]['blocks'][0], 'instruction': 'punchier'}).json
+        assert rb['block']['headline'] == 'Rewritten headline' and rb['block']['id'] == s3['pages'][0]['blocks'][0]['id']
+        assert A.db().execute('SELECT COUNT(*) FROM ai_usage WHERE account_id=? AND platform_key=1', (aid,)).fetchone()[0] >= 2
+    finally:
+        A._ai_http = o_ai
+        client.patch('/api/admin/ai', json={'clear_key': True})
+    # --- uploads ---
+    import io as _io
+    png = b'\x89PNG\r\n\x1a\n' + b'0' * 100
+    up = client.post('/api/uploads', data={'file': (_io.BytesIO(png), 'logo.png')}, content_type='multipart/form-data')
+    assert up.status_code == 201, up.json
+    m = pub.get('/media/' + up.json['url'].rsplit('/', 1)[1])
+    assert m.status_code == 200 and m.mimetype == 'image/png' and m.data == png
+    bad = client.post('/api/uploads', data={'file': (_io.BytesIO(b'<svg onload=alert(1)>'), 'x.svg')}, content_type='multipart/form-data')
+    assert bad.status_code == 400
+    # --- web chat widget ---
+    key = _re.search(r'/widget/([\w-]+)\.js', pub.get(f"/s/{site['slug']}", headers=BR).get_data(as_text=True)).group(1)
+    wj = pub.get(f'/widget/{key}.js')
+    assert wj.status_code == 200 and 'kc-b' in wj.get_data(as_text=True) and '/api/public/chat/' in wj.get_data(as_text=True)
+    SENT.clear()
+    A._public_hits.clear()
+    r = pub.post(f'/api/public/chat/{key}', json={'name': 'Chat Person', 'phone': '555-777-1212', 'message': 'Do you do stump grinding?'})
+    assert r.status_code == 200, r.json
+    for _ in range(30):
+        if SENT: break
+        time.sleep(0.1)
+    assert SENT and SENT[-1][0] == '+15557771212' and 'thanks for reaching out' in SENT[-1][1], SENT
+    ccid = A.db().execute("SELECT id FROM contacts WHERE account_id=? AND phone='+15557771212'", (aid,)).fetchone()[0]
+    conv = [cv for cv in client.get('/api/conversations').json['conversations'] if cv['contact_id'] == ccid][0]
+    msgs = client.get(f"/api/conversations/{conv['id']}").json['messages']
+    assert any(m['channel'] == 'webchat' and m['body'] == 'Do you do stump grinding?' for m in msgs)
+    assert pub.post('/api/public/chat/nope', json={'phone': '5551112222', 'message': 'x'}).status_code == 404
+    for _ in range(6):
+        pub.post(f'/api/public/chat/{key}', json={'phone': '5551112222', 'message': 'spam'})
+    assert pub.post(f'/api/public/chat/{key}', json={'phone': '5551112222', 'message': 'spam'}).status_code == 429
+    A._public_hits.clear()
+    # --- reputation ---
+    assert client.patch('/api/settings', json={'review_link': 'not-a-url'}).status_code == 400
+    client.patch('/api/settings', json={'review_link': 'https://g.page/r/waters/review', 'review_threshold': 4})
+    wf = client.post('/api/workflows', json={'name': 'Unhappy', 'trigger_type': 'review_submitted', 'trigger_config': {'sentiment': 'negative'}, 'status': 'published',
+                                               'steps': [{'action': 'add_tag', 'config': {'tag': 'call-them-now'}}]}).json
+    if client.get(f"/api/workflows/{wf['id']}").json['workflow']['status'] != 'published':
+        client.patch(f"/api/workflows/{wf['id']}", json={'status': 'published'})
+    SENT.clear()
+    assert client.post('/api/contacts/bulk', json={'action': 'send_review_request', 'contact_ids': [ccid]}).status_code == 200
+    for _ in range(30):
+        if SENT: break
+        time.sleep(0.1)
+    code = _re.search(r'/r/([\w-]+)', SENT[-1][1]).group(1)
+    assert 'Chat' in SENT[-1][1] or 'there' in SENT[-1][1]
+    assert pub.get(f'/r/{code}', headers=BR).status_code == 200
+    rr = pub.post(f'/r/{code}', json={'rating': 5}).json
+    assert rr['redirect'] == 'https://g.page/r/waters/review'
+    # unhappy path via workflow action
+    wf2 = client.post('/api/workflows', json={'name': 'Ask review', 'trigger_type': 'manual', 'status': 'published', 'steps': [{'action': 'send_review_request', 'config': {}}]}).json
+    if client.get(f"/api/workflows/{wf2['id']}").json['workflow']['status'] != 'published':
+        client.patch(f"/api/workflows/{wf2['id']}", json={'status': 'published'})
+    SENT.clear()
+    client.post('/api/contacts/bulk', json={'action': 'add_to_workflow', 'workflow_id': wf2['id'], 'contact_ids': [ccid]})
+    drain_workflows()
+    code2 = _re.search(r'/r/([\w-]+)', SENT[-1][1]).group(1)
+    assert pub.post(f'/r/{code2}', json={'rating': 2}).json.get('ask_feedback') is True
+    pub.post(f'/r/{code2}', json={'rating': 2, 'feedback': 'Left a mess in the yard'})
+    for _ in range(30):
+        drain_workflows()
+        cj = json.dumps(client.get(f'/api/contacts/{ccid}').json)
+        if 'call-them-now' in cj: break
+        time.sleep(0.1)
+    assert 'unhappy customer' in cj and 'call-them-now' in cj and 'Left a mess in the yard' in cj
+    rep_ = client.get('/api/reputation').json
+    assert rep_['sent'] == 2 and rep_['rated'] == 2 and rep_['to_google'] == 1 and rep_['private'] == 1 and rep_['avg_rating'] == 3.5, rep_
+    # --- missed-call text back ---
+    c = A.db(); c.execute("UPDATE accounts SET twilio_sid='ACtest', twilio_token='tok', twilio_phone='+15550009999' WHERE id=?", (aid,)); c.commit(); c.close()
+    client.patch('/api/settings', json={'missed_call_enabled': 1, 'missed_call_forward': ''})
+    old_v = os.environ.get('TWILIO_VALIDATE')
+    os.environ['TWILIO_VALIDATE'] = 'false'
+    try:
+        SENT.clear()
+        x = pub.post('/webhooks/voice/twilio', data={'To': '+15550009999', 'From': '+15553017777', 'CallSid': 'CA1'})
+        assert x.status_code == 200 and b'<Say>' in x.data and b'<Dial' not in x.data
+        for _ in range(30):
+            if SENT: break
+            time.sleep(0.1)
+        assert SENT and SENT[-1][0] == '+15553017777' and 'missed your call' in SENT[-1][1], SENT
+        row = A.db().execute("SELECT * FROM calls WHERE call_sid='CA1'").fetchone()
+        assert row['status'] == 'missed' and row['texted_back'] == 1
+        client.patch('/api/settings', json={'missed_call_forward': '(555) 222-0000'})
+        x = pub.post('/webhooks/voice/twilio', data={'To': '+15550009999', 'From': '+15556667777', 'CallSid': 'CA2'})
+        assert b'<Dial' in x.data and b'+15552220000' in x.data
+        SENT.clear()
+        pub.post('/webhooks/voice/twilio/after', data={'To': '+15550009999', 'From': '+15556667777', 'CallSid': 'CA2', 'DialCallStatus': 'completed', 'DialCallDuration': '40'})
+        time.sleep(0.3)
+        assert SENT == [] and A.db().execute("SELECT status FROM calls WHERE call_sid='CA2'").fetchone()[0] == 'answered'
+        pub.post('/webhooks/voice/twilio', data={'To': '+15550009999', 'From': '+15558889999', 'CallSid': 'CA3'})
+        pub.post('/webhooks/voice/twilio/after', data={'To': '+15550009999', 'From': '+15558889999', 'CallSid': 'CA3', 'DialCallStatus': 'no-answer'})
+        for _ in range(30):
+            if SENT: break
+            time.sleep(0.1)
+        assert SENT and SENT[-1][0] == '+15558889999', SENT
+        # same caller again within 30 min -> no duplicate text
+        SENT.clear()
+        pub.post('/webhooks/voice/twilio', data={'To': '+15550009999', 'From': '+15558889999', 'CallSid': 'CA4'})
+        pub.post('/webhooks/voice/twilio/after', data={'To': '+15550009999', 'From': '+15558889999', 'CallSid': 'CA4', 'DialCallStatus': 'busy'})
+        time.sleep(0.5)
+        assert SENT == [], SENT
+    finally:
+        if old_v is None:
+            os.environ.pop('TWILIO_VALIDATE', None)
+        else:
+            os.environ['TWILIO_VALIDATE'] = old_v
+        client.patch('/api/settings', json={'missed_call_enabled': 0, 'missed_call_forward': ''})
+        c = A.db(); c.execute("UPDATE accounts SET twilio_sid='', twilio_token='', twilio_phone='' WHERE id=?", (aid,)); c.commit(); c.close()
+    print('V4 FEATURE TESTS PASSED')
+
+
 if __name__ == '__main__':
     try:
         test_everything()
@@ -1150,6 +1337,7 @@ if __name__ == '__main__':
         test_sendivo()
         test_email_connect()
         test_growth_features()
+        test_v4_features()
         test_legacy_db_migration()
     finally:
         shutil.rmtree(TMP, ignore_errors=True)
