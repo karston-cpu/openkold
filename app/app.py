@@ -3,7 +3,9 @@ import re
 import sqlite3
 import secrets
 import requests
-from datetime import datetime, timezone
+import smtplib
+from email.mime.text import MIMEText
+from datetime import datetime, timezone, timedelta
 from functools import wraps
 from flask import Flask, request, jsonify, render_template_string, redirect, g, session
 
@@ -104,6 +106,26 @@ def init_db():
     CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages(conversation_id, sent_at);
     CREATE INDEX IF NOT EXISTS idx_forms_key ON forms(form_key);
     CREATE INDEX IF NOT EXISTS idx_accounts_key ON accounts(api_key);
+    CREATE TABLE IF NOT EXISTS users (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      account_id INTEGER NOT NULL,
+      email TEXT UNIQUE NOT NULL,
+      name TEXT DEFAULT '',
+      is_admin INTEGER DEFAULT 0,
+      active INTEGER DEFAULT 1,
+      created_at TEXT NOT NULL,
+      FOREIGN KEY(account_id) REFERENCES accounts(id)
+    );
+    CREATE TABLE IF NOT EXISTS login_codes (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      email TEXT NOT NULL,
+      code TEXT NOT NULL,
+      expires_at TEXT NOT NULL,
+      used INTEGER DEFAULT 0,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_users_email ON users(email);
+    CREATE INDEX IF NOT EXISTS idx_login_codes ON login_codes(email, code, used);
     ''')
     c.commit()
     c.close()
@@ -221,6 +243,248 @@ def get_or_create_conversation(c, account_id, contact_id):
         return row
     c.execute('INSERT INTO conversations(account_id, contact_id, last_at) VALUES (?, ?, ?)', (account_id, contact_id, now_iso()))
     return c.execute('SELECT * FROM conversations WHERE id=last_insert_rowid()').fetchone()
+
+# --- Email ---
+
+def send_email(to, subject, body):
+    """Send email via SMTP."""
+    host = os.environ.get('SMTP_HOST', '')
+    port = int(os.environ.get('SMTP_PORT', 587))
+    user = os.environ.get('SMTP_USER', '')
+    password = os.environ.get('SMTP_PASS', '')
+    from_addr = os.environ.get('SMTP_FROM', user)
+    if not all([host, user, password]):
+        print(f'[EMAIL] Would send to {to}: {subject}')
+        print(f'[EMAIL] Body: {body}')
+        return True  # Dev mode: just log
+    msg = MIMEText(body)
+    msg['Subject'] = subject
+    msg['From'] = from_addr
+    msg['To'] = to
+    with smtplib.SMTP(host, port) as s:
+        s.starttls()
+        s.login(user, password)
+        s.send_message(msg)
+    return True
+
+def generate_code():
+    return ''.join([str(secrets.randbelow(10)) for _ in range(6)])
+
+# --- Email Auth ---
+
+@app.post('/api/auth/register')
+def auth_register():
+    d = request.json or {}
+    email = d.get('email', '').strip().lower()
+    name = d.get('name', '').strip()
+    if not email or '@' not in email:
+        return jsonify({'error': 'Valid email required'}), 400
+    c = db()
+    # Check if user exists
+    user = c.execute('SELECT * FROM users WHERE email=?', (email,)).fetchone()
+    if user:
+        c.close()
+        return jsonify({'error': 'Email already registered. Try logging in.'}), 409
+    # Create account for this user
+    api_key = 'ok_' + secrets.token_urlsafe(24)
+    c.execute('INSERT INTO accounts(name, api_key, created_at) VALUES (?, ?, ?)',
+              (name or email.split('@')[0], api_key, now_iso()))
+    account_id = c.execute('SELECT last_insert_rowid()').fetchone()[0]
+    # Create user
+    c.execute('INSERT INTO users(account_id, email, name, is_admin, created_at) VALUES (?, ?, ?, 1, ?)',
+              (account_id, email, name, now_iso()))
+    c.commit()
+    # Send login code
+    code = generate_code()
+    expires = (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat()
+    c.execute('INSERT INTO login_codes(email, code, expires_at, created_at) VALUES (?, ?, ?, ?)',
+              (email, code, expires, now_iso()))
+    c.commit()
+    c.close()
+    send_email(email, 'Your KoldEmail CRM login code', f'Your code is: {code}\n\nExpires in 10 minutes.')
+    return jsonify({'ok': True, 'message': 'Check your email for a login code'}), 201
+
+@app.post('/api/auth/login')
+def auth_login():
+    d = request.json or {}
+    email = d.get('email', '').strip().lower()
+    if not email or '@' not in email:
+        return jsonify({'error': 'Valid email required'}), 400
+    c = db()
+    user = c.execute('SELECT * FROM users WHERE email=? AND active=1', (email,)).fetchone()
+    if not user:
+        c.close()
+        return jsonify({'error': 'Email not found. Register first.'}), 404
+    code = generate_code()
+    expires = (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat()
+    c.execute('INSERT INTO login_codes(email, code, expires_at, created_at) VALUES (?, ?, ?, ?)',
+              (email, code, expires, now_iso()))
+    c.commit()
+    c.close()
+    send_email(email, 'Your KoldEmail CRM login code', f'Your code is: {code}\n\nExpires in 10 minutes.')
+    return jsonify({'ok': True, 'message': 'Check your email for a login code'})
+
+@app.post('/api/auth/verify')
+def auth_verify():
+    d = request.json or {}
+    email = d.get('email', '').strip().lower()
+    code = d.get('code', '').strip()
+    if not email or not code:
+        return jsonify({'error': 'Email and code required'}), 400
+    c = db()
+    # Find valid code
+    row = c.execute('''SELECT * FROM login_codes WHERE email=? AND code=? AND used=0 AND expires_at > ?
+                       ORDER BY created_at DESC LIMIT 1''', (email, code, now_iso())).fetchone()
+    if not row:
+        c.close()
+        return jsonify({'error': 'Invalid or expired code'}), 401
+    # Mark code as used
+    c.execute('UPDATE login_codes SET used=1 WHERE id=?', (row['id'],))
+    # Get user and account
+    user = c.execute('SELECT u.*, a.api_key FROM users u JOIN accounts a ON a.id=u.account_id WHERE u.email=? AND u.active=1', (email,)).fetchone()
+    c.commit()
+    c.close()
+    if not user:
+        return jsonify({'error': 'User not found'}), 404
+    session['api_key'] = user['api_key']
+    session['user_email'] = email
+    return jsonify({'ok': True, 'api_key': user['api_key'], 'email': email})
+
+# --- Login Page ---
+
+LOGIN_HTML = '''<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>KoldEmail CRM — Login</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: system-ui, -apple-system, sans-serif; background: #0a0c12; color: #e4e7ef; min-height: 100vh; display: flex; align-items: center; justify-content: center; }
+    .login { max-width: 400px; width: 100%; padding: 20px; }
+    .logo { text-align: center; margin-bottom: 30px; }
+    .logo h1 { color: #8c72f5; font-size: 32px; }
+    .logo p { color: #a5aec0; margin-top: 5px; }
+    .card { background: #121622; border: 1px solid #ffffff17; border-radius: 16px; padding: 30px; }
+    .card h2 { color: #8c72f5; margin-bottom: 20px; font-size: 20px; }
+    .form-group { margin-bottom: 16px; }
+    label { display: block; margin-bottom: 6px; color: #a5aec0; font-size: 14px; }
+    input { width: 100%; padding: 12px; background: #0b0e17; border: 1px solid #ffffff20; border-radius: 8px; color: #fff; font-size: 15px; }
+    input:focus { outline: none; border-color: #8c72f5; }
+    button { width: 100%; padding: 14px; background: #8c72f5; color: white; border: 0; border-radius: 8px; font-size: 16px; font-weight: 600; cursor: pointer; margin-top: 10px; }
+    button:hover { background: #7a62e5; }
+    .hint { font-size: 13px; color: #a5aec0; margin-top: 15px; text-align: center; }
+    .hint a { color: #8c72f5; }
+    .error { background: #ef444420; border: 1px solid #ef4444; color: #ef4444; padding: 10px; border-radius: 8px; margin-bottom: 15px; display: none; }
+    .success { background: #39ff1420; border: 1px solid #39ff14; color: #39ff14; padding: 10px; border-radius: 8px; margin-bottom: 15px; display: none; }
+    .code-input { letter-spacing: 8px; text-align: center; font-size: 24px; font-family: monospace; }
+  </style>
+</head>
+<body>
+  <div class="login">
+    <div class="logo">
+      <h1>KoldEmail CRM</h1>
+      <p id="subtitle">Sign in to your account</p>
+    </div>
+    <div class="card">
+      <div class="error" id="error"></div>
+      <div class="success" id="success"></div>
+      <div id="email-step">
+        <h2>Enter your email</h2>
+        <div class="form-group">
+          <label>Email address</label>
+          <input id="email" type="email" placeholder="you@example.com" autofocus>
+        </div>
+        <button onclick="sendCode()">Send Login Code</button>
+        <p class="hint">No password needed. We'll email you a code.</p>
+      </div>
+      <div id="code-step" style="display:none">
+        <h2>Enter the code</h2>
+        <div class="form-group">
+          <label>6-digit code from your email</label>
+          <input id="code" class="code-input" maxlength="6" placeholder="000000" autofocus>
+        </div>
+        <button onclick="verifyCode()">Verify & Sign In</button>
+        <p class="hint"><a href="#" onclick="showEmailStep(); return false">Use a different email</a></p>
+      </div>
+      <p class="hint" style="margin-top:20px">Don't have an account? <a href="#" onclick="showRegister(); return false">Create one</a></p>
+    </div>
+  </div>
+  <script>
+    let currentEmail = '';
+    function showError(msg) {
+      document.getElementById('error').textContent = msg;
+      document.getElementById('error').style.display = 'block';
+      document.getElementById('success').style.display = 'none';
+    }
+    function showSuccess(msg) {
+      document.getElementById('success').textContent = msg;
+      document.getElementById('success').style.display = 'block';
+      document.getElementById('error').style.display = 'none';
+    }
+    function showEmailStep() {
+      document.getElementById('email-step').style.display = 'block';
+      document.getElementById('code-step').style.display = 'none';
+    }
+    function showRegister() {
+      document.getElementById('subtitle').textContent = 'Create your account';
+      document.querySelector('#email-step h2').textContent = 'Enter your email';
+      document.querySelector('#email-step button').textContent = 'Create Account';
+      document.querySelector('#email-step button').onclick = register;
+      document.querySelector('.hint:last-child').innerHTML = 'Already have an account? <a href="#" onclick="showLogin(); return false">Sign in</a>';
+    }
+    function showLogin() {
+      location.reload();
+    }
+    async function sendCode() {
+      const email = document.getElementById('email').value.trim();
+      if (!email) { showError('Enter your email'); return; }
+      currentEmail = email;
+      const r = await fetch('/api/auth/login', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({email})});
+      const d = await r.json();
+      if (d.ok) {
+        showSuccess('Check your email for a 6-digit code');
+        document.getElementById('email-step').style.display = 'none';
+        document.getElementById('code-step').style.display = 'block';
+      } else {
+        showError(d.error || 'Failed to send code');
+      }
+    }
+    async function register() {
+      const email = document.getElementById('email').value.trim();
+      if (!email) { showError('Enter your email'); return; }
+      currentEmail = email;
+      const r = await fetch('/api/auth/register', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({email, name: email.split('@')[0]})});
+      const d = await r.json();
+      if (d.ok) {
+        showSuccess('Account created! Check your email for a login code');
+        document.getElementById('email-step').style.display = 'none';
+        document.getElementById('code-step').style.display = 'block';
+      } else {
+        showError(d.error || 'Registration failed');
+      }
+    }
+    async function verifyCode() {
+      const code = document.getElementById('code').value.trim();
+      if (!code) { showError('Enter the code'); return; }
+      const r = await fetch('/api/auth/verify', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({email: currentEmail, code})});
+      const d = await r.json();
+      if (d.ok) {
+        sessionStorage.setItem('koldemail_api_key', d.api_key);
+        location.href = '/dashboard';
+      } else {
+        showError(d.error || 'Invalid code');
+      }
+    }
+    document.getElementById('email').addEventListener('keydown', e => { if (e.key === 'Enter') sendCode(); });
+    document.getElementById('code').addEventListener('keydown', e => { if (e.key === 'Enter') verifyCode(); });
+  </script>
+</body>
+</html>'''
+
+@app.get('/login')
+def login_page():
+    return render_template_string(LOGIN_HTML)
 
 # --- Setup Wizard ---
 
@@ -895,6 +1159,8 @@ def health():
 def index():
     if needs_setup():
         return redirect('/setup')
+    if not get_account():
+        return redirect('/login')
     return redirect('/dashboard')
 
 if __name__ == '__main__':
