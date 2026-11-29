@@ -1,87 +1,936 @@
+"""KoldEmail CRM — self-hosted outreach CRM (GoHighLevel-style).
+
+Single-process Flask app. Background threads run workflows, campaigns and CSV
+imports, so run exactly ONE process (python app/app.py, or gunicorn -w 1).
+"""
 import os
 import re
+import io
+import csv
 import json
+import hmac
 import sqlite3
 import secrets
 import smtplib
 import requests
 import threading
 import time
+import traceback
+from pathlib import Path
 from email.mime.text import MIMEText
+from email.utils import formataddr, formatdate, make_msgid
 from datetime import datetime, timezone, timedelta
 from functools import wraps
-from flask import Flask, request, jsonify, render_template_string, redirect, g, session
+from flask import Flask, request, jsonify, render_template_string, redirect, g, session, Response
 
-app = Flask(__name__)
-app.secret_key = os.environ.get('SECRET_KEY', secrets.token_hex(32))
+BASE_DIR = Path(__file__).resolve().parent
+ROOT_DIR = BASE_DIR.parent
 
-DB_PATH = os.environ.get('DATABASE_URL', 'sqlite:///data/koldemail.db').replace('sqlite:///', '')
-os.makedirs(os.path.dirname(DB_PATH) if os.path.dirname(DB_PATH) else 'data', exist_ok=True)
+try:
+    from dotenv import load_dotenv
+    load_dotenv(ROOT_DIR / '.env')
+except Exception:
+    pass
+
+app = Flask(__name__, static_folder=str(BASE_DIR / 'static'), static_url_path='/static')
+
+try:
+    from werkzeug.middleware.proxy_fix import ProxyFix
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
+except Exception:
+    pass
+
+# --- Paths / config ---
+
+_db_url = os.environ.get('DATABASE_URL', 'sqlite:///data/koldemail.db').replace('sqlite:///', '')
+DB_PATH = _db_url if os.path.isabs(_db_url) else str((Path.cwd() / _db_url).resolve())
+DATA_DIR = os.path.dirname(DB_PATH) or 'data'
+os.makedirs(DATA_DIR, exist_ok=True)
+IMPORT_DIR = os.path.join(DATA_DIR, 'imports')
+os.makedirs(IMPORT_DIR, exist_ok=True)
+
+
+def _load_secret_key():
+    key = os.environ.get('SECRET_KEY', '').strip()
+    if key and key != 'change-me-to-a-random-string':
+        return key
+    path = os.path.join(DATA_DIR, '.secret_key')
+    try:
+        with open(path) as f:
+            key = f.read().strip()
+        if key:
+            return key
+    except FileNotFoundError:
+        pass
+    key = secrets.token_hex(32)
+    with open(path, 'w') as f:
+        f.write(key)
+    return key
+
+
+BASE_URL = os.environ.get('BASE_URL', '').rstrip('/')
+app.secret_key = _load_secret_key()
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE='Lax',
+    SESSION_COOKIE_SECURE=BASE_URL.startswith('https://'),
+    PERMANENT_SESSION_LIFETIME=timedelta(days=30),
+    MAX_CONTENT_LENGTH=50 * 1024 * 1024,
+)
+ALLOW_SIGNUP = os.environ.get('ALLOW_SIGNUP', 'true').lower() in ('1', 'true', 'yes')
+
+
+def base_url():
+    return BASE_URL or request.host_url.rstrip('/')
+
+# --- Time helpers ---
+
+
+def now_dt():
+    return datetime.now(timezone.utc)
+
+
+def now_iso():
+    return now_dt().isoformat(timespec='seconds')
+
+
+def parse_iso(s):
+    if not s:
+        return None
+    try:
+        s = str(s).strip().replace('Z', '+00:00')
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except Exception:
+        return None
+
+
+def to_iso(dt):
+    return dt.astimezone(timezone.utc).isoformat(timespec='seconds')
+
+
+DATE_FORMATS = ['%Y-%m-%d', '%m/%d/%Y', '%m/%d/%y', '%m-%d-%Y', '%d.%m.%Y', '%Y/%m/%d', '%b %d %Y', '%B %d %Y', '%b %d, %Y', '%B %d, %Y']
+
+
+def normalize_date(v):
+    """Return YYYY-MM-DD, or the original string if it can't be parsed."""
+    s = str(v or '').strip()
+    if not s:
+        return ''
+    if 'T' in s and len(s) > 10:
+        s = s[:10]
+    for fmt in DATE_FORMATS:
+        try:
+            return datetime.strptime(s, fmt).date().isoformat()
+        except ValueError:
+            continue
+    return s
+
+
+def tz_for(account):
+    name = ''
+    try:
+        name = account['timezone'] or ''
+    except Exception:
+        pass
+    try:
+        from zoneinfo import ZoneInfo
+        return ZoneInfo(name or 'America/New_York')
+    except Exception:
+        return timezone.utc
+
+# --- Database ---
+
 
 def db():
-    c = sqlite3.connect(DB_PATH)
+    c = sqlite3.connect(DB_PATH, timeout=30)
     c.row_factory = sqlite3.Row
     c.execute('PRAGMA foreign_keys=ON')
-    c.execute('PRAGMA journal_mode=WAL')
+    c.execute('PRAGMA busy_timeout=30000')
     return c
+
+
+SCHEMA = '''
+CREATE TABLE IF NOT EXISTS accounts (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, api_key TEXT UNIQUE NOT NULL, twilio_sid TEXT DEFAULT '', twilio_token TEXT DEFAULT '', twilio_phone TEXT DEFAULT '', sendivo_key TEXT DEFAULT '', sendivo_base TEXT DEFAULT '', sms_webhook_url TEXT DEFAULT '', auto_reply TEXT DEFAULT '', auto_reply_enabled INTEGER DEFAULT 0, ai_provider TEXT DEFAULT '', ai_key TEXT DEFAULT '', ai_model TEXT DEFAULT '', ai_prompt TEXT DEFAULT '', ai_enabled INTEGER DEFAULT 0, active INTEGER DEFAULT 1, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL, email TEXT UNIQUE NOT NULL, name TEXT DEFAULT '', is_admin INTEGER DEFAULT 0, active INTEGER DEFAULT 1, created_at TEXT NOT NULL, FOREIGN KEY(account_id) REFERENCES accounts(id));
+CREATE TABLE IF NOT EXISTS login_codes (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL, code TEXT NOT NULL, expires_at TEXT NOT NULL, used INTEGER DEFAULT 0, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS contacts (id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL, name TEXT DEFAULT '', phone TEXT DEFAULT '', email TEXT DEFAULT '', source TEXT DEFAULT '', tags TEXT DEFAULT '', notes TEXT DEFAULT '', custom_fields TEXT DEFAULT '{}', dnd INTEGER DEFAULT 0, created_at TEXT NOT NULL, FOREIGN KEY(account_id) REFERENCES accounts(id));
+CREATE TABLE IF NOT EXISTS campaigns (id TEXT PRIMARY KEY, account_id INTEGER NOT NULL, name TEXT NOT NULL, message TEXT NOT NULL, status TEXT DEFAULT 'draft', sent_count INTEGER DEFAULT 0, drip_size INTEGER DEFAULT 0, drip_interval INTEGER DEFAULT 0, created_at TEXT NOT NULL, FOREIGN KEY(account_id) REFERENCES accounts(id));
+CREATE TABLE IF NOT EXISTS campaign_contacts (id INTEGER PRIMARY KEY AUTOINCREMENT, campaign_id TEXT NOT NULL, contact_id INTEGER NOT NULL, status TEXT DEFAULT 'pending', sent_at TEXT, FOREIGN KEY(campaign_id) REFERENCES campaigns(id), FOREIGN KEY(contact_id) REFERENCES contacts(id));
+CREATE TABLE IF NOT EXISTS conversations (id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL, contact_id INTEGER NOT NULL, last_message TEXT DEFAULT '', last_direction TEXT DEFAULT '', last_at TEXT, unread INTEGER DEFAULT 0, FOREIGN KEY(account_id) REFERENCES accounts(id), FOREIGN KEY(contact_id) REFERENCES contacts(id));
+CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY AUTOINCREMENT, conversation_id INTEGER NOT NULL, direction TEXT NOT NULL, body TEXT NOT NULL, sent_at TEXT NOT NULL, FOREIGN KEY(conversation_id) REFERENCES conversations(id));
+CREATE TABLE IF NOT EXISTS forms (id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL, form_key TEXT UNIQUE NOT NULL, name TEXT NOT NULL, auto_reply TEXT DEFAULT '', auto_reply_enabled INTEGER DEFAULT 0, created_at TEXT NOT NULL, FOREIGN KEY(account_id) REFERENCES accounts(id));
+CREATE TABLE IF NOT EXISTS tags (id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL, name TEXT NOT NULL, color TEXT DEFAULT '#8c72f5', created_at TEXT NOT NULL, FOREIGN KEY(account_id) REFERENCES accounts(id));
+CREATE TABLE IF NOT EXISTS contact_tags (contact_id INTEGER NOT NULL, tag_id INTEGER NOT NULL, PRIMARY KEY(contact_id, tag_id), FOREIGN KEY(contact_id) REFERENCES contacts(id), FOREIGN KEY(tag_id) REFERENCES tags(id));
+CREATE TABLE IF NOT EXISTS workflows (id TEXT PRIMARY KEY, account_id INTEGER NOT NULL, name TEXT NOT NULL, trigger_type TEXT NOT NULL, trigger_config TEXT DEFAULT '{}', steps TEXT DEFAULT '[]', status TEXT DEFAULT 'draft', created_at TEXT NOT NULL, FOREIGN KEY(account_id) REFERENCES accounts(id));
+CREATE TABLE IF NOT EXISTS workflow_enrollments (id INTEGER PRIMARY KEY AUTOINCREMENT, workflow_id TEXT NOT NULL, contact_id INTEGER NOT NULL, current_step INTEGER DEFAULT 0, status TEXT DEFAULT 'active', enrolled_at TEXT NOT NULL, completed_at TEXT, FOREIGN KEY(workflow_id) REFERENCES workflows(id), FOREIGN KEY(contact_id) REFERENCES contacts(id));
+CREATE TABLE IF NOT EXISTS workflow_logs (id INTEGER PRIMARY KEY AUTOINCREMENT, enrollment_id INTEGER NOT NULL, step_index INTEGER NOT NULL, action_type TEXT NOT NULL, status TEXT NOT NULL, detail TEXT DEFAULT '', executed_at TEXT NOT NULL, FOREIGN KEY(enrollment_id) REFERENCES workflow_enrollments(id));
+CREATE TABLE IF NOT EXISTS smart_lists (id TEXT PRIMARY KEY, account_id INTEGER NOT NULL, name TEXT NOT NULL, filters TEXT DEFAULT '{}', contact_count INTEGER DEFAULT 0, created_at TEXT NOT NULL, FOREIGN KEY(account_id) REFERENCES accounts(id));
+CREATE TABLE IF NOT EXISTS templates (id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL, name TEXT NOT NULL, body TEXT NOT NULL, created_at TEXT NOT NULL, FOREIGN KEY(account_id) REFERENCES accounts(id));
+CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY AUTOINCREMENT, contact_id INTEGER NOT NULL, account_id INTEGER NOT NULL, body TEXT NOT NULL, created_at TEXT NOT NULL, FOREIGN KEY(contact_id) REFERENCES contacts(id), FOREIGN KEY(account_id) REFERENCES accounts(id));
+CREATE TABLE IF NOT EXISTS tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, contact_id INTEGER NOT NULL, account_id INTEGER NOT NULL, title TEXT NOT NULL, due_at TEXT DEFAULT '', done INTEGER DEFAULT 0, created_at TEXT NOT NULL, FOREIGN KEY(contact_id) REFERENCES contacts(id), FOREIGN KEY(account_id) REFERENCES accounts(id));
+CREATE TABLE IF NOT EXISTS activity_log (id INTEGER PRIMARY KEY AUTOINCREMENT, contact_id INTEGER NOT NULL, account_id INTEGER NOT NULL, type TEXT NOT NULL, detail TEXT DEFAULT '', created_at TEXT NOT NULL, FOREIGN KEY(contact_id) REFERENCES contacts(id), FOREIGN KEY(account_id) REFERENCES accounts(id));
+CREATE TABLE IF NOT EXISTS blocked_numbers (id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL, phone TEXT NOT NULL, reason TEXT DEFAULT 'STOP', created_at TEXT NOT NULL, FOREIGN KEY(account_id) REFERENCES accounts(id));
+CREATE TABLE IF NOT EXISTS custom_field_defs (id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL, field_key TEXT NOT NULL, label TEXT NOT NULL, field_type TEXT DEFAULT 'text', options TEXT DEFAULT '[]', position INTEGER DEFAULT 0, created_at TEXT NOT NULL, UNIQUE(account_id, field_key), FOREIGN KEY(account_id) REFERENCES accounts(id));
+CREATE TABLE IF NOT EXISTS import_jobs (id TEXT PRIMARY KEY, account_id INTEGER NOT NULL, filename TEXT DEFAULT '', delimiter TEXT DEFAULT ',', headers TEXT DEFAULT '[]', total_rows INTEGER DEFAULT 0, status TEXT DEFAULT 'uploaded', options TEXT DEFAULT '{}', processed INTEGER DEFAULT 0, created INTEGER DEFAULT 0, updated INTEGER DEFAULT 0, skipped INTEGER DEFAULT 0, errors TEXT DEFAULT '[]', created_at TEXT NOT NULL, finished_at TEXT DEFAULT '', FOREIGN KEY(account_id) REFERENCES accounts(id));
+'''
+
+# Columns added after the first release. ensure_columns() adds any that are missing,
+# so existing databases upgrade in place without losing data.
+MIGRATION_COLUMNS = {
+    'accounts': {
+        'parent_account_id': 'INTEGER DEFAULT NULL',
+        'business_email': "TEXT DEFAULT ''",
+        'business_phone': "TEXT DEFAULT ''",
+        'business_address': "TEXT DEFAULT ''",
+        'business_website': "TEXT DEFAULT ''",
+        'timezone': "TEXT DEFAULT 'America/New_York'",
+    },
+    'users': {'last_login_at': "TEXT DEFAULT ''"},
+    'login_codes': {'attempts': 'INTEGER DEFAULT 0'},
+    'contacts': {
+        'first_name': "TEXT DEFAULT ''", 'last_name': "TEXT DEFAULT ''", 'company_name': "TEXT DEFAULT ''",
+        'address1': "TEXT DEFAULT ''", 'city': "TEXT DEFAULT ''", 'state': "TEXT DEFAULT ''",
+        'postal_code': "TEXT DEFAULT ''", 'country': "TEXT DEFAULT ''", 'website': "TEXT DEFAULT ''",
+        'date_of_birth': "TEXT DEFAULT ''", 'timezone': "TEXT DEFAULT ''",
+        'updated_at': "TEXT DEFAULT ''", 'last_activity_at': "TEXT DEFAULT ''",
+    },
+    'campaigns': {
+        'scheduled_at': "TEXT DEFAULT ''", 'started_at': "TEXT DEFAULT ''", 'completed_at': "TEXT DEFAULT ''",
+        'next_batch_at': "TEXT DEFAULT ''", 'failed_count': 'INTEGER DEFAULT 0', 'total_count': 'INTEGER DEFAULT 0',
+    },
+    'campaign_contacts': {'error': "TEXT DEFAULT ''"},
+    'workflow_enrollments': {'next_run_at': "TEXT DEFAULT ''"},
+    'messages': {'status': "TEXT DEFAULT ''", 'error': "TEXT DEFAULT ''"},
+    'templates': {'updated_at': "TEXT DEFAULT ''"},
+}
+
+INDEXES = '''
+CREATE INDEX IF NOT EXISTS idx_contacts_account ON contacts(account_id);
+CREATE INDEX IF NOT EXISTS idx_contacts_phone ON contacts(phone);
+CREATE INDEX IF NOT EXISTS idx_contacts_acct_phone ON contacts(account_id, phone);
+CREATE INDEX IF NOT EXISTS idx_contacts_acct_email ON contacts(account_id, email);
+CREATE INDEX IF NOT EXISTS idx_contacts_acct_created ON contacts(account_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_conversations_account ON conversations(account_id);
+CREATE INDEX IF NOT EXISTS idx_conversations_contact ON conversations(contact_id);
+CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages(conversation_id, sent_at);
+CREATE INDEX IF NOT EXISTS idx_forms_key ON forms(form_key);
+CREATE INDEX IF NOT EXISTS idx_accounts_key ON accounts(api_key);
+CREATE INDEX IF NOT EXISTS idx_users_email ON users(email);
+CREATE INDEX IF NOT EXISTS idx_login_codes ON login_codes(email, code, used);
+CREATE INDEX IF NOT EXISTS idx_tags_account ON tags(account_id, name);
+CREATE INDEX IF NOT EXISTS idx_contact_tags_tag ON contact_tags(tag_id);
+CREATE INDEX IF NOT EXISTS idx_workflows_account ON workflows(account_id);
+CREATE INDEX IF NOT EXISTS idx_enrollments_workflow ON workflow_enrollments(workflow_id, status);
+CREATE INDEX IF NOT EXISTS idx_enrollments_contact ON workflow_enrollments(contact_id);
+CREATE INDEX IF NOT EXISTS idx_campaign_contacts ON campaign_contacts(campaign_id, status);
+CREATE INDEX IF NOT EXISTS idx_campaign_contacts_contact ON campaign_contacts(contact_id);
+CREATE INDEX IF NOT EXISTS idx_smart_lists ON smart_lists(account_id);
+CREATE INDEX IF NOT EXISTS idx_templates ON templates(account_id);
+CREATE INDEX IF NOT EXISTS idx_notes ON notes(contact_id);
+CREATE INDEX IF NOT EXISTS idx_tasks ON tasks(contact_id, done);
+CREATE INDEX IF NOT EXISTS idx_activity ON activity_log(contact_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_blocked ON blocked_numbers(account_id, phone);
+CREATE INDEX IF NOT EXISTS idx_cf_defs ON custom_field_defs(account_id);
+'''
+
+
+def ensure_columns(c):
+    for table, cols in MIGRATION_COLUMNS.items():
+        existing = {r[1] for r in c.execute(f'PRAGMA table_info({table})')}
+        for col, ddl in cols.items():
+            if col not in existing:
+                c.execute(f'ALTER TABLE {table} ADD COLUMN {col} {ddl}')
+
 
 def init_db():
     c = db()
-    c.executescript('''
-    CREATE TABLE IF NOT EXISTS accounts (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, api_key TEXT UNIQUE NOT NULL, parent_account_id INTEGER DEFAULT NULL, twilio_sid TEXT DEFAULT '', twilio_token TEXT DEFAULT '', twilio_phone TEXT DEFAULT '', sendivo_key TEXT DEFAULT '', sendivo_base TEXT DEFAULT '', sms_webhook_url TEXT DEFAULT '', auto_reply TEXT DEFAULT '', auto_reply_enabled INTEGER DEFAULT 0, ai_provider TEXT DEFAULT '', ai_key TEXT DEFAULT '', ai_model TEXT DEFAULT '', ai_prompt TEXT DEFAULT '', ai_enabled INTEGER DEFAULT 0, active INTEGER DEFAULT 1, created_at TEXT NOT NULL, FOREIGN KEY(parent_account_id) REFERENCES accounts(id));
-    CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL, email TEXT UNIQUE NOT NULL, name TEXT DEFAULT '', is_admin INTEGER DEFAULT 0, active INTEGER DEFAULT 1, created_at TEXT NOT NULL, FOREIGN KEY(account_id) REFERENCES accounts(id));
-    CREATE TABLE IF NOT EXISTS login_codes (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL, code TEXT NOT NULL, expires_at TEXT NOT NULL, used INTEGER DEFAULT 0, created_at TEXT NOT NULL);
-    CREATE TABLE IF NOT EXISTS contacts (id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL, name TEXT DEFAULT '', phone TEXT DEFAULT '', email TEXT DEFAULT '', source TEXT DEFAULT '', tags TEXT DEFAULT '', notes TEXT DEFAULT '', custom_fields TEXT DEFAULT '{}', dnd INTEGER DEFAULT 0, created_at TEXT NOT NULL, FOREIGN KEY(account_id) REFERENCES accounts(id));
-    CREATE TABLE IF NOT EXISTS campaigns (id TEXT PRIMARY KEY, account_id INTEGER NOT NULL, name TEXT NOT NULL, message TEXT NOT NULL, status TEXT DEFAULT 'draft', sent_count INTEGER DEFAULT 0, drip_size INTEGER DEFAULT 0, drip_interval INTEGER DEFAULT 0, created_at TEXT NOT NULL, FOREIGN KEY(account_id) REFERENCES accounts(id));
-    CREATE TABLE IF NOT EXISTS campaign_contacts (id INTEGER PRIMARY KEY AUTOINCREMENT, campaign_id TEXT NOT NULL, contact_id INTEGER NOT NULL, status TEXT DEFAULT 'pending', sent_at TEXT, FOREIGN KEY(campaign_id) REFERENCES campaigns(id), FOREIGN KEY(contact_id) REFERENCES contacts(id));
-    CREATE TABLE IF NOT EXISTS conversations (id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL, contact_id INTEGER NOT NULL, last_message TEXT DEFAULT '', last_direction TEXT DEFAULT '', last_at TEXT, unread INTEGER DEFAULT 0, FOREIGN KEY(account_id) REFERENCES accounts(id), FOREIGN KEY(contact_id) REFERENCES contacts(id));
-    CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY AUTOINCREMENT, conversation_id INTEGER NOT NULL, direction TEXT NOT NULL, body TEXT NOT NULL, sent_at TEXT NOT NULL, FOREIGN KEY(conversation_id) REFERENCES conversations(id));
-    CREATE TABLE IF NOT EXISTS forms (id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL, form_key TEXT UNIQUE NOT NULL, name TEXT NOT NULL, auto_reply TEXT DEFAULT '', auto_reply_enabled INTEGER DEFAULT 0, created_at TEXT NOT NULL, FOREIGN KEY(account_id) REFERENCES accounts(id));
-    CREATE TABLE IF NOT EXISTS tags (id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL, name TEXT NOT NULL, color TEXT DEFAULT '#8c72f5', created_at TEXT NOT NULL, FOREIGN KEY(account_id) REFERENCES accounts(id));
-    CREATE TABLE IF NOT EXISTS contact_tags (contact_id INTEGER NOT NULL, tag_id INTEGER NOT NULL, PRIMARY KEY(contact_id, tag_id), FOREIGN KEY(contact_id) REFERENCES contacts(id), FOREIGN KEY(tag_id) REFERENCES tags(id));
-    CREATE TABLE IF NOT EXISTS workflows (id TEXT PRIMARY KEY, account_id INTEGER NOT NULL, name TEXT NOT NULL, trigger_type TEXT NOT NULL, trigger_config TEXT DEFAULT '{}', steps TEXT DEFAULT '[]', status TEXT DEFAULT 'draft', created_at TEXT NOT NULL, FOREIGN KEY(account_id) REFERENCES accounts(id));
-    CREATE TABLE IF NOT EXISTS workflow_enrollments (id INTEGER PRIMARY KEY AUTOINCREMENT, workflow_id TEXT NOT NULL, contact_id INTEGER NOT NULL, current_step INTEGER DEFAULT 0, status TEXT DEFAULT 'active', enrolled_at TEXT NOT NULL, completed_at TEXT, FOREIGN KEY(workflow_id) REFERENCES workflows(id), FOREIGN KEY(contact_id) REFERENCES contacts(id));
-    CREATE TABLE IF NOT EXISTS workflow_logs (id INTEGER PRIMARY KEY AUTOINCREMENT, enrollment_id INTEGER NOT NULL, step_index INTEGER NOT NULL, action_type TEXT NOT NULL, status TEXT NOT NULL, detail TEXT DEFAULT '', executed_at TEXT NOT NULL, FOREIGN KEY(enrollment_id) REFERENCES workflow_enrollments(id));
-    CREATE INDEX IF NOT EXISTS idx_contacts_account ON contacts(account_id);
-    CREATE INDEX IF NOT EXISTS idx_contacts_phone ON contacts(phone);
-    CREATE INDEX IF NOT EXISTS idx_contacts_tags ON contacts(tags);
-    CREATE INDEX IF NOT EXISTS idx_conversations_account ON conversations(account_id);
-    CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages(conversation_id, sent_at);
-    CREATE INDEX IF NOT EXISTS idx_forms_key ON forms(form_key);
-    CREATE INDEX IF NOT EXISTS idx_accounts_key ON accounts(api_key);
-    CREATE INDEX IF NOT EXISTS idx_users_email ON users(email);
-    CREATE INDEX IF NOT EXISTS idx_login_codes ON login_codes(email, code, used);
-    CREATE INDEX IF NOT EXISTS idx_tags_account ON tags(account_id);
-    CREATE INDEX IF NOT EXISTS idx_workflows_account ON workflows(account_id);
-    CREATE INDEX IF NOT EXISTS idx_enrollments_workflow ON workflow_enrollments(workflow_id, status);
-    CREATE TABLE IF NOT EXISTS smart_lists (id TEXT PRIMARY KEY, account_id INTEGER NOT NULL, name TEXT NOT NULL, filters TEXT DEFAULT '{}', contact_count INTEGER DEFAULT 0, created_at TEXT NOT NULL, FOREIGN KEY(account_id) REFERENCES accounts(id));
-    CREATE TABLE IF NOT EXISTS templates (id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL, name TEXT NOT NULL, body TEXT NOT NULL, created_at TEXT NOT NULL, FOREIGN KEY(account_id) REFERENCES accounts(id));
-    CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY AUTOINCREMENT, contact_id INTEGER NOT NULL, account_id INTEGER NOT NULL, body TEXT NOT NULL, created_at TEXT NOT NULL, FOREIGN KEY(contact_id) REFERENCES contacts(id), FOREIGN KEY(account_id) REFERENCES accounts(id));
-    CREATE TABLE IF NOT EXISTS tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, contact_id INTEGER NOT NULL, account_id INTEGER NOT NULL, title TEXT NOT NULL, due_at TEXT DEFAULT '', done INTEGER DEFAULT 0, created_at TEXT NOT NULL, FOREIGN KEY(contact_id) REFERENCES contacts(id), FOREIGN KEY(account_id) REFERENCES accounts(id));
-    CREATE TABLE IF NOT EXISTS activity_log (id INTEGER PRIMARY KEY AUTOINCREMENT, contact_id INTEGER NOT NULL, account_id INTEGER NOT NULL, type TEXT NOT NULL, detail TEXT DEFAULT '', created_at TEXT NOT NULL, FOREIGN KEY(contact_id) REFERENCES contacts(id), FOREIGN KEY(account_id) REFERENCES accounts(id));
-    CREATE TABLE IF NOT EXISTS blocked_numbers (id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL, phone TEXT NOT NULL, reason TEXT DEFAULT 'STOP', created_at TEXT NOT NULL, FOREIGN KEY(account_id) REFERENCES accounts(id));
-    CREATE INDEX IF NOT EXISTS idx_smart_lists ON smart_lists(account_id);
-    CREATE INDEX IF NOT EXISTS idx_templates ON templates(account_id);
-    CREATE INDEX IF NOT EXISTS idx_notes ON notes(contact_id);
-    CREATE INDEX IF NOT EXISTS idx_tasks ON tasks(contact_id, done);
-    CREATE INDEX IF NOT EXISTS idx_activity ON activity_log(contact_id, created_at);
-    CREATE INDEX IF NOT EXISTS idx_blocked ON blocked_numbers(account_id, phone);
-    ''')
+    c.execute('PRAGMA journal_mode=WAL')
+    c.executescript(SCHEMA)
+    ensure_columns(c)
+    c.executescript(INDEXES)
+    version = c.execute('PRAGMA user_version').fetchone()[0]
+    if version < 2:
+        # Split legacy full names into first/last.
+        for r in c.execute("SELECT id, name FROM contacts WHERE COALESCE(first_name,'')='' AND COALESCE(last_name,'')='' AND COALESCE(name,'')!=''").fetchall():
+            parts = r['name'].strip().split(None, 1)
+            c.execute('UPDATE contacts SET first_name=?, last_name=? WHERE id=?', (parts[0], parts[1] if len(parts) > 1 else '', r['id']))
+        # Move legacy comma-separated tags into the tags tables.
+        for r in c.execute("SELECT id, account_id, tags FROM contacts WHERE COALESCE(tags,'')!=''").fetchall():
+            for name in split_tags(r['tags']):
+                tag_id = get_or_create_tag(c, r['account_id'], name)
+                c.execute('INSERT OR IGNORE INTO contact_tags(contact_id, tag_id) VALUES (?, ?)', (r['id'], tag_id))
+        c.execute("UPDATE contacts SET custom_fields='{}' WHERE custom_fields IS NULL OR custom_fields='' OR json_valid(custom_fields)=0")
+        c.execute("UPDATE contacts SET updated_at=created_at WHERE COALESCE(updated_at,'')=''")
+        # Legacy schedule format "scheduled:<iso>".
+        for r in c.execute("SELECT id, status FROM campaigns WHERE status LIKE 'scheduled:%'").fetchall():
+            dt = parse_iso(r['status'].split(':', 1)[1])
+            c.execute("UPDATE campaigns SET status='scheduled', scheduled_at=? WHERE id=?", (to_iso(dt) if dt else now_iso(), r['id']))
+        c.execute("UPDATE campaigns SET status='completed' WHERE status='sent'")
+        c.execute('PRAGMA user_version=2')
+    # Recipients that were mid-send when the process stopped: never resend (could double-text).
+    c.execute("UPDATE campaign_contacts SET status='failed', error='Interrupted by restart' WHERE status='processing'")
+    c.execute("UPDATE import_jobs SET status='failed', finished_at=? WHERE status='running'", (now_iso(),))
     c.commit()
     c.close()
 
-init_db()
+# --- Generic helpers ---
+
+
+def normalize_phone(p):
+    s = str(p or '').strip()
+    if not s:
+        return ''
+    if re.fullmatch(r'[\d\s().+-]+\.0', s):  # Excel numeric export: 5551234567.0
+        s = s[:-2]
+    plus = s.startswith('+')
+    d = re.sub(r'\D', '', s)
+    if not d:
+        return ''
+    if d.startswith('00') and not plus:
+        d = d[2:]
+        plus = True
+    if plus:
+        return '+' + d if 8 <= len(d) <= 15 else ''
+    if len(d) == 10:
+        return '+1' + d
+    if len(d) == 11 and d.startswith('1'):
+        return '+' + d
+    return ''
+
+
+EMAIL_RE = re.compile(r'^[^@\s]+@[^@\s]+\.[^@\s]+$')
+CF_KEY_RE = re.compile(r'^[a-z][a-z0-9_]{0,49}$')
+TRUE_WORDS = ('1', 'true', 'yes', 'on', 'y', 'x')
+
+
+def split_tags(v):
+    if isinstance(v, (list, tuple)):
+        items = v
+    else:
+        items = re.split(r'[,;|]', str(v or ''))
+    out, seen = [], set()
+    for t in items:
+        t = str(t).strip()
+        if t and t.lower() not in seen:
+            seen.add(t.lower())
+            out.append(t[:100])
+    return out
+
+
+def jloads(s, default):
+    try:
+        v = json.loads(s) if s else default
+        return v if isinstance(v, type(default)) else default
+    except Exception:
+        return default
+
+
+def req_json():
+    d = request.get_json(silent=True)
+    return d if isinstance(d, dict) else {}
+
+
+def err(msg, code=400):
+    return jsonify({'error': msg}), code
+
+
+def generate_code():
+    return ''.join(str(secrets.randbelow(10)) for _ in range(6))
+
+
+def log_activity(c, contact_id, account_id, type_, detail=''):
+    c.execute('INSERT INTO activity_log(contact_id, account_id, type, detail, created_at) VALUES (?, ?, ?, ?, ?)',
+              (contact_id, account_id, type_, str(detail)[:500], now_iso()))
+
+# --- Contact fields ---
+
+STD_FIELDS = [
+    ('first_name', 'First Name', 'text'),
+    ('last_name', 'Last Name', 'text'),
+    ('name', 'Full Name', 'text'),
+    ('phone', 'Phone', 'phone'),
+    ('email', 'Email', 'email'),
+    ('company_name', 'Company Name', 'text'),
+    ('address1', 'Street Address', 'text'),
+    ('city', 'City', 'text'),
+    ('state', 'State', 'text'),
+    ('postal_code', 'Postal Code', 'text'),
+    ('country', 'Country', 'text'),
+    ('website', 'Website', 'url'),
+    ('date_of_birth', 'Date of Birth', 'date'),
+    ('timezone', 'Timezone', 'text'),
+    ('source', 'Source', 'text'),
+]
+STD_KEYS = [k for k, _, _ in STD_FIELDS]
+STD_LABELS = {k: l for k, l, _ in STD_FIELDS}
+SYSTEM_DATE_FIELDS = {'created_at': 'Date Created', 'updated_at': 'Date Updated', 'last_activity_at': 'Last Activity'}
+RESERVED_CF_KEYS = set(STD_KEYS) | set(SYSTEM_DATE_FIELDS) | {'id', 'full_name', 'full_address', 'tags', 'dnd', 'notes', 'custom_fields', 'account_id', 'replied'}
+CF_TYPES = ['text', 'textarea', 'number', 'date', 'dropdown', 'checkbox', 'phone', 'email', 'url']
+
+
+def contact_columns(d, existing=None, strict=True):
+    """Validate/normalize standard fields from payload d. Returns (updates, warnings).
+
+    strict=True raises ValueError for an invalid phone/email; otherwise the bad value is dropped
+    and a warning is returned (CSV import, forms, workflows).
+    """
+    upd, warnings = {}, []
+    for k in STD_KEYS:
+        if k not in d or d[k] is None:
+            continue
+        v = str(d[k]).strip()
+        if k == 'phone' and v:
+            p = normalize_phone(v)
+            if not p:
+                if strict:
+                    raise ValueError(f'Invalid phone number: {v}')
+                warnings.append(f'invalid phone "{v}"')
+                continue
+            v = p
+        elif k == 'email' and v:
+            v = v.lower()
+            if not EMAIL_RE.match(v):
+                if strict:
+                    raise ValueError(f'Invalid email: {v}')
+                warnings.append(f'invalid email "{v}"')
+                continue
+        elif k == 'date_of_birth':
+            v = normalize_date(v)
+        elif k == 'state' and len(v) == 2:
+            v = v.upper()
+        upd[k] = v[:500]
+    ex = dict(existing) if existing is not None else {}
+    if ('first_name' in upd or 'last_name' in upd) and 'name' not in upd:
+        first = upd.get('first_name', ex.get('first_name') or '')
+        last = upd.get('last_name', ex.get('last_name') or '')
+        upd['name'] = f'{first} {last}'.strip()
+    elif 'name' in upd and 'first_name' not in upd and 'last_name' not in upd:
+        parts = upd['name'].split(None, 1)
+        upd['first_name'] = parts[0] if parts else ''
+        upd['last_name'] = parts[1] if len(parts) > 1 else ''
+    return upd, warnings
+
+
+def get_cf_defs(c, account_id):
+    return c.execute('SELECT * FROM custom_field_defs WHERE account_id=? ORDER BY position, id', (account_id,)).fetchall()
+
+
+def clean_custom_values(c, account_id, values):
+    if not isinstance(values, dict):
+        return {}
+    defs = {r['field_key']: r for r in get_cf_defs(c, account_id)}
+    out = {}
+    for k, v in values.items():
+        k = str(k).strip().lower()
+        if k not in defs:
+            continue
+        t = defs[k]['field_type']
+        if t == 'checkbox':
+            v = 1 if str(v).strip().lower() in TRUE_WORDS else 0
+        elif t == 'number':
+            s = str(v if v is not None else '').strip().replace(',', '').replace('$', '')
+            if s == '':
+                v = ''
+            else:
+                try:
+                    f = float(s)
+                    v = int(f) if f.is_integer() else f
+                except ValueError:
+                    v = str(v).strip()
+        elif t == 'date':
+            v = normalize_date(v)
+        else:
+            v = '' if v is None else str(v).strip()[:5000]
+        out[k] = v
+    return out
+
+
+def get_or_create_tag(c, account_id, name):
+    name = str(name).strip()[:100]
+    row = c.execute('SELECT id FROM tags WHERE account_id=? AND lower(name)=lower(?) ORDER BY id LIMIT 1', (account_id, name)).fetchone()
+    if row:
+        return row['id']
+    return c.execute('INSERT INTO tags(account_id, name, created_at) VALUES (?, ?, ?)', (account_id, name, now_iso())).lastrowid
+
+
+def sync_tag_text(c, account_id, contact_ids=None):
+    """Keep the legacy contacts.tags text column in sync with contact_tags."""
+    sql = ("UPDATE contacts SET tags=COALESCE((SELECT group_concat(name, ', ') FROM (SELECT t.name AS name FROM contact_tags ct "
+           "JOIN tags t ON t.id=ct.tag_id WHERE ct.contact_id=contacts.id ORDER BY t.name)), '') WHERE account_id=?")
+    if contact_ids is None:
+        c.execute(sql, (account_id,))
+        return
+    ids = list(contact_ids)
+    for i in range(0, len(ids), 500):
+        chunk = ids[i:i + 500]
+        c.execute(sql + f" AND id IN ({','.join('?' * len(chunk))})", [account_id] + chunk)
+
+
+def add_tags(c, account_id, contact_id, names):
+    """Returns the tag names that were newly added (for tag_added triggers)."""
+    added = []
+    for n in split_tags(names):
+        tid = get_or_create_tag(c, account_id, n)
+        if c.execute('INSERT OR IGNORE INTO contact_tags(contact_id, tag_id) VALUES (?, ?)', (contact_id, tid)).rowcount:
+            added.append(n)
+    if added:
+        sync_tag_text(c, account_id, [contact_id])
+        log_activity(c, contact_id, account_id, 'tag', 'Tag added: ' + ', '.join(added))
+    return added
+
+
+def remove_tags(c, account_id, contact_id, names):
+    removed = []
+    for n in split_tags(names):
+        for t in c.execute('SELECT id, name FROM tags WHERE account_id=? AND lower(name)=lower(?)', (account_id, n)).fetchall():
+            if c.execute('DELETE FROM contact_tags WHERE contact_id=? AND tag_id=?', (contact_id, t['id'])).rowcount:
+                removed.append(t['name'])
+    if removed:
+        sync_tag_text(c, account_id, [contact_id])
+        log_activity(c, contact_id, account_id, 'tag', 'Tag removed: ' + ', '.join(removed))
+    return removed
+
+
+def contact_tag_map(c, contact_ids):
+    out = {cid: [] for cid in contact_ids}
+    ids = list(contact_ids)
+    for i in range(0, len(ids), 500):
+        chunk = ids[i:i + 500]
+        rows = c.execute(f"SELECT ct.contact_id, t.id, t.name, t.color FROM contact_tags ct JOIN tags t ON t.id=ct.tag_id WHERE ct.contact_id IN ({','.join('?' * len(chunk))}) ORDER BY t.name", chunk).fetchall()
+        for r in rows:
+            out[r['contact_id']].append({'id': r['id'], 'name': r['name'], 'color': r['color']})
+    return out
+
+
+def contact_dict(row, tags=None):
+    d = dict(row)
+    d['custom_fields'] = jloads(d.get('custom_fields'), {})
+    if tags is not None:
+        d['tag_list'] = tags
+    return d
+
+
+def delete_contacts(c, account_id, ids):
+    ids = [int(i) for i in ids]
+    deleted = 0
+    for i in range(0, len(ids), 400):
+        chunk = ids[i:i + 400]
+        own = [r['id'] for r in c.execute(f"SELECT id FROM contacts WHERE account_id=? AND id IN ({','.join('?' * len(chunk))})", [account_id] + chunk)]
+        if not own:
+            continue
+        ph = ','.join('?' * len(own))
+        c.execute(f'DELETE FROM contact_tags WHERE contact_id IN ({ph})', own)
+        c.execute(f'DELETE FROM notes WHERE contact_id IN ({ph})', own)
+        c.execute(f'DELETE FROM tasks WHERE contact_id IN ({ph})', own)
+        c.execute(f'DELETE FROM activity_log WHERE contact_id IN ({ph})', own)
+        c.execute(f'DELETE FROM campaign_contacts WHERE contact_id IN ({ph})', own)
+        c.execute(f'DELETE FROM workflow_logs WHERE enrollment_id IN (SELECT id FROM workflow_enrollments WHERE contact_id IN ({ph}))', own)
+        c.execute(f'DELETE FROM workflow_enrollments WHERE contact_id IN ({ph})', own)
+        c.execute(f'DELETE FROM messages WHERE conversation_id IN (SELECT id FROM conversations WHERE contact_id IN ({ph}))', own)
+        c.execute(f'DELETE FROM conversations WHERE contact_id IN ({ph})', own)
+        deleted += c.execute(f'DELETE FROM contacts WHERE id IN ({ph})', own).rowcount
+    return deleted
+
+
+def find_duplicate(c, account_id, phone, email):
+    if phone:
+        r = c.execute('SELECT * FROM contacts WHERE account_id=? AND phone=? ORDER BY id LIMIT 1', (account_id, phone)).fetchone()
+        if r:
+            return r
+    if email:
+        r = c.execute('SELECT * FROM contacts WHERE account_id=? AND email=? ORDER BY id LIMIT 1', (account_id, email.lower())).fetchone()
+        if r:
+            return r
+    return None
+
+
+def insert_contact(c, account_id, cols, custom=None):
+    cols = dict(cols)
+    if not cols.get('source'):
+        cols['source'] = 'manual'
+    now = now_iso()
+    cols['custom_fields'] = json.dumps(custom or {})
+    cols['account_id'] = account_id
+    cols['created_at'] = now
+    cols['updated_at'] = now
+    keys = list(cols)
+    return c.execute(f"INSERT INTO contacts({','.join(keys)}) VALUES ({','.join('?' * len(keys))})", [cols[k] for k in keys]).lastrowid
+
+
+def update_contact_row(c, contact, cols, custom=None, only_fill=False):
+    """Update a contact. only_fill=True never overwrites with blanks (imports/forms)."""
+    sets, vals = [], []
+    for k, v in cols.items():
+        if only_fill and v == '':
+            continue
+        sets.append(f'{k}=?')
+        vals.append(v)
+    if custom:
+        merged = jloads(contact['custom_fields'], {})
+        changed = False
+        for k, v in custom.items():
+            if only_fill and v == '':
+                continue
+            merged[k] = v
+            changed = True
+        if changed:
+            sets.append('custom_fields=?')
+            vals.append(json.dumps(merged))
+    if not sets:
+        return False
+    sets.append('updated_at=?')
+    vals.append(now_iso())
+    c.execute(f"UPDATE contacts SET {','.join(sets)} WHERE id=?", vals + [contact['id']])
+    return True
+
+# --- Contact filter engine (GHL-style smart list filters) ---
+
+FILTER_OPERATORS = {
+    'is': 'Is', 'is_not': 'Is not', 'contains': 'Contains', 'not_contains': 'Does not contain',
+    'starts_with': 'Starts with', 'ends_with': 'Ends with', 'is_empty': 'Is empty', 'is_not_empty': 'Is not empty',
+    'gt': 'Greater than', 'lt': 'Less than', 'before': 'Before (date)', 'after': 'After (date)',
+    'in_last_days': 'In the last N days', 'more_than_days_ago': 'More than N days ago',
+    'has_tag': 'Has tag', 'not_has_tag': "Doesn't have tag",
+}
+LEGACY_OPS = {'equals': 'is', 'not_equals': 'is_not'}
+
+
+def _like(v):
+    return v.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
+
+
+def field_sql(field):
+    if field in STD_KEYS or field in SYSTEM_DATE_FIELDS:
+        return f"COALESCE(contacts.{field},'')"
+    if field.startswith('cf.') or field.startswith('contact.'):
+        key = field.split('.', 1)[1]
+        if key in STD_KEYS or key in SYSTEM_DATE_FIELDS:
+            return f"COALESCE(contacts.{key},'')"
+        if not CF_KEY_RE.match(key):
+            raise ValueError(f'Bad field: {field}')
+        return f"COALESCE(CASE WHEN json_valid(contacts.custom_fields) THEN json_extract(contacts.custom_fields, '$.\"{key}\"') END,'')"
+    raise ValueError(f'Unknown filter field: {field}')
+
+
+def compile_condition(cond):
+    field = str(cond.get('field', '')).strip()
+    op = str(cond.get('operator') or cond.get('op') or 'is').strip()
+    op = LEGACY_OPS.get(op, op)
+    val = cond.get('value', '')
+    val = '' if val is None else str(val).strip()
+    if field in ('tags', 'tag'):
+        sub = 'EXISTS (SELECT 1 FROM contact_tags ct JOIN tags t ON t.id=ct.tag_id WHERE ct.contact_id=contacts.id AND lower(t.name)=lower(?))'
+        if op in ('has_tag', 'is', 'contains'):
+            return sub, [val]
+        if op in ('not_has_tag', 'is_not', 'not_contains'):
+            return 'NOT ' + sub, [val]
+        if op == 'is_empty':
+            return 'NOT EXISTS (SELECT 1 FROM contact_tags ct WHERE ct.contact_id=contacts.id)', []
+        if op == 'is_not_empty':
+            return 'EXISTS (SELECT 1 FROM contact_tags ct WHERE ct.contact_id=contacts.id)', []
+        raise ValueError(f'Operator "{op}" is not valid for tags')
+    if field == 'dnd':
+        want = 1 if val.lower() in TRUE_WORDS else 0
+        if op == 'is_not':
+            want = 1 - want
+        return 'COALESCE(contacts.dnd,0)=?', [want]
+    if field == 'replied':
+        sub = ("EXISTS (SELECT 1 FROM conversations cv JOIN messages m ON m.conversation_id=cv.id "
+               "WHERE cv.contact_id=contacts.id AND m.direction='inbound')")
+        want = val.lower() in TRUE_WORDS
+        if op == 'is_not':
+            want = not want
+        return (sub if want else 'NOT ' + sub), []
+    expr = field_sql(field)
+    if field == 'phone' and op in ('is', 'is_not') and normalize_phone(val):
+        val = normalize_phone(val)
+    if op == 'is':
+        return f'lower({expr})=lower(?)', [val]
+    if op == 'is_not':
+        return f'lower({expr})!=lower(?)', [val]
+    if op == 'contains':
+        return f"{expr} LIKE ? ESCAPE '\\'", [f'%{_like(val)}%']
+    if op == 'not_contains':
+        return f"{expr} NOT LIKE ? ESCAPE '\\'", [f'%{_like(val)}%']
+    if op == 'starts_with':
+        return f"{expr} LIKE ? ESCAPE '\\'", [f'{_like(val)}%']
+    if op == 'ends_with':
+        return f"{expr} LIKE ? ESCAPE '\\'", [f'%{_like(val)}']
+    if op == 'is_empty':
+        return f"{expr}=''", []
+    if op == 'is_not_empty':
+        return f"{expr}!=''", []
+    if op in ('gt', 'lt'):
+        try:
+            num = float(val.replace(',', '').replace('$', ''))
+        except ValueError:
+            raise ValueError(f'"{val}" is not a number')
+        return f"({expr}!='' AND CAST({expr} AS REAL) {'>' if op == 'gt' else '<'} ?)", [num]
+    if op in ('before', 'after'):
+        d = normalize_date(val)
+        if not re.fullmatch(r'\d{4}-\d{2}-\d{2}', d):
+            raise ValueError(f'"{val}" is not a date')
+        return f"({expr}!='' AND substr({expr},1,10) {'<' if op == 'before' else '>'} ?)", [d]
+    if op in ('in_last_days', 'more_than_days_ago'):
+        try:
+            n = int(float(val))
+        except ValueError:
+            raise ValueError(f'"{val}" is not a number of days')
+        cutoff = (now_dt() - timedelta(days=n)).date().isoformat()
+        return f"({expr}!='' AND substr({expr},1,10) {'>=' if op == 'in_last_days' else '<'} ?)", [cutoff]
+    raise ValueError(f'Unknown operator: {op}')
+
+
+def build_contact_where(account_id, conditions=None, match='all', q=''):
+    where, params = ['contacts.account_id=?'], [account_id]
+    q = str(q or '').strip()
+    if q:
+        like = f'%{_like(q)}%'
+        parts = ["contacts.name LIKE ? ESCAPE '\\'", "contacts.email LIKE ? ESCAPE '\\'", "contacts.phone LIKE ? ESCAPE '\\'",
+                 "contacts.company_name LIKE ? ESCAPE '\\'", "(COALESCE(contacts.first_name,'') || ' ' || COALESCE(contacts.last_name,'')) LIKE ? ESCAPE '\\'"]
+        p = [like] * 5
+        digits = re.sub(r'\D', '', q)
+        if len(digits) >= 3:
+            parts.append('contacts.phone LIKE ?')
+            p.append(f'%{digits}%')
+        where.append('(' + ' OR '.join(parts) + ')')
+        params += p
+    compiled = []
+    for cond in conditions or []:
+        if not isinstance(cond, dict) or not cond.get('field'):
+            continue
+        sql, p = compile_condition(cond)
+        compiled.append(sql)
+        params += p
+    if compiled:
+        where.append('(' + (' OR ' if match == 'any' else ' AND ').join(compiled) + ')')
+    return ' AND '.join(where), params
+
+
+def legacy_conditions(src):
+    """Translate old ?tag=&source=&dnd= params / smart list format into conditions."""
+    conds = []
+    if src.get('tag'):
+        conds.append({'field': 'tags', 'operator': 'has_tag', 'value': src.get('tag')})
+    if src.get('source'):
+        conds.append({'field': 'source', 'operator': 'is', 'value': src.get('source')})
+    dnd = src.get('dnd')
+    if dnd is not None and str(dnd) != '':
+        conds.append({'field': 'dnd', 'operator': 'is', 'value': str(dnd)})
+    return conds
+
+
+def parse_filter_spec(src):
+    """src: dict-like (request.args or JSON). Returns (conditions, match, q)."""
+    raw = src.get('filters')
+    if isinstance(raw, str) and raw.strip():
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            raise ValueError('filters must be JSON')
+    if isinstance(raw, dict):  # smart-list object form
+        conds = list(raw.get('conditions') or []) + legacy_conditions(raw)
+        return conds, (raw.get('match') or src.get('match') or 'all'), (raw.get('q') or src.get('q') or '')
+    conds = list(raw) if isinstance(raw, list) else []
+    return conds + legacy_conditions(src), (src.get('match') or 'all'), (src.get('q') or '')
+
+
+def resolve_contact_ids(c, account_id, d):
+    """Bulk target: explicit contact_ids, or select_all + filter spec."""
+    if d.get('select_all'):
+        conds, match, q = parse_filter_spec(d)
+        where, params = build_contact_where(account_id, conds, match, q)
+        return [r[0] for r in c.execute(f'SELECT contacts.id FROM contacts WHERE {where} ORDER BY contacts.id', params)]
+    ids = []
+    for i in d.get('contact_ids') or []:
+        try:
+            ids.append(int(i))
+        except (TypeError, ValueError):
+            pass
+    own = []
+    for i in range(0, len(ids), 500):
+        chunk = ids[i:i + 500]
+        own += [r[0] for r in c.execute(f"SELECT id FROM contacts WHERE account_id=? AND id IN ({','.join('?' * len(chunk))}) ORDER BY id", [account_id] + chunk)]
+    return own
+
+
+def contact_matches(c, account_id, contact_id, conditions, match='all'):
+    where, params = build_contact_where(account_id, conditions, match)
+    return c.execute(f'SELECT 1 FROM contacts WHERE {where} AND contacts.id=?', params + [contact_id]).fetchone() is not None
+
+# --- Merge fields (GHL-style {{contact.first_name}}) ---
+
+MERGE_RE = re.compile(r'\{\{\s*([a-zA-Z_]\w*)\.(\w+)\s*(?:\|\s*(?:default\s*:\s*)?(?:"([^"]*)"|\'([^\']*)\'|([^}]*?)))?\s*\}\}')
+LEGACY_MERGE_RE = re.compile(r'(?<!\{)\{(name|first_name|last_name|full_name|phone|email|company_name|city|state)\}(?!\})')
+
+
+def account_owner(c, account_id):
+    return c.execute('SELECT * FROM users WHERE account_id=? AND active=1 ORDER BY is_admin DESC, id LIMIT 1', (account_id,)).fetchone()
+
+
+def build_merge_context(c, account, contact=None, user=None):
+    ctx = {}
+    if contact is not None:
+        cd = dict(contact)
+        for k in STD_KEYS:
+            ctx['contact.' + k] = cd.get(k) or ''
+        ctx['contact.id'] = cd.get('id', '')
+        ctx['contact.full_name'] = cd.get('name') or f"{cd.get('first_name') or ''} {cd.get('last_name') or ''}".strip()
+        ctx['contact.name'] = ctx['contact.full_name']
+        state_zip = f"{cd.get('state') or ''} {cd.get('postal_code') or ''}".strip()
+        ctx['contact.full_address'] = ', '.join(x for x in [cd.get('address1'), cd.get('city'), state_zip, cd.get('country')] if x)
+        ctx['contact.created_at'] = (cd.get('created_at') or '')[:10]
+        if cd.get('id'):
+            tags = c.execute('SELECT t.name FROM contact_tags ct JOIN tags t ON t.id=ct.tag_id WHERE ct.contact_id=? ORDER BY t.name', (cd['id'],)).fetchall()
+            ctx['contact.tags'] = ', '.join(t['name'] for t in tags)
+        for k, v in jloads(cd.get('custom_fields'), {}).items():
+            ctx['contact.' + str(k).lower()] = '' if v is None else v
+    if account is not None:
+        a = dict(account)
+        ctx['location.name'] = a.get('name') or ''
+        ctx['location.phone'] = a.get('business_phone') or a.get('twilio_phone') or ''
+        ctx['location.email'] = a.get('business_email') or ''
+        ctx['location.address'] = a.get('business_address') or ''
+        ctx['location.full_address'] = a.get('business_address') or ''
+        ctx['location.website'] = a.get('business_website') or ''
+        ctx['location.timezone'] = a.get('timezone') or ''
+        if user is None and a.get('id'):
+            user = account_owner(c, a['id'])
+            if user is None and a.get('parent_account_id'):
+                user = account_owner(c, a['parent_account_id'])
+    if user is not None:
+        u = dict(user)
+        uname = (u.get('name') or '').strip() or (u.get('email') or '').split('@')[0]
+        parts = uname.split(None, 1)
+        ctx['user.name'] = uname
+        ctx['user.first_name'] = parts[0] if parts else ''
+        ctx['user.last_name'] = parts[1] if len(parts) > 1 else ''
+        ctx['user.email'] = u.get('email') or ''
+    now = now_dt().astimezone(tz_for(account)) if account is not None else now_dt()
+    ctx.update({
+        'right_now.date': now.strftime('%Y-%m-%d'),
+        'right_now.middle_endian_date': now.strftime('%m/%d/%Y'),
+        'right_now.little_endian_date': now.strftime('%d/%m/%Y'),
+        'right_now.time': now.strftime('%I:%M %p').lstrip('0'),
+        'right_now.day': str(now.day),
+        'right_now.day_of_week': now.strftime('%A'),
+        'right_now.month': str(now.month),
+        'right_now.month_name': now.strftime('%B'),
+        'right_now.year': str(now.year),
+        'right_now.hour': str(now.hour),
+        'right_now.minute': f'{now.minute:02d}',
+    })
+    return ctx
+
+
+def render_merge(text, ctx):
+    """{{contact.first_name}}, {{contact.first_name|there}}, {{contact.first_name | default: "there"}}, legacy {first_name}."""
+    if not text:
+        return ''
+
+    def rep(m):
+        val = ctx.get(f'{m.group(1).lower()}.{m.group(2).lower()}')
+        if val is None or str(val).strip() == '':
+            if m.group(3) is not None:
+                return m.group(3)
+            if m.group(4) is not None:
+                return m.group(4)
+            return (m.group(5) or '').strip()
+        return str(val)
+
+    out = MERGE_RE.sub(rep, text)
+
+    def legacy(m):
+        k = m.group(1)
+        v = str(ctx.get('contact.full_name' if k in ('name', 'full_name') else 'contact.' + k) or '').strip()
+        if not v and k in ('name', 'full_name', 'first_name'):
+            return 'there'
+        return v
+    return LEGACY_MERGE_RE.sub(legacy, out)
+
+
+def merge_field_catalog(c, account_id):
+    groups = [{'label': 'Contact', 'fields': [{'label': l, 'token': '{{contact.%s}}' % k} for k, l, _ in STD_FIELDS if k != 'name'] + [
+        {'label': 'Full Name', 'token': '{{contact.full_name}}'},
+        {'label': 'Full Address', 'token': '{{contact.full_address}}'},
+        {'label': 'Tags', 'token': '{{contact.tags}}'},
+        {'label': 'Contact ID', 'token': '{{contact.id}}'},
+    ]}]
+    cfs = get_cf_defs(c, account_id)
+    if cfs:
+        groups.append({'label': 'Custom Fields', 'fields': [{'label': r['label'], 'token': '{{contact.%s}}' % r['field_key']} for r in cfs]})
+    groups += [
+        {'label': 'Business', 'fields': [
+            {'label': 'Business Name', 'token': '{{location.name}}'},
+            {'label': 'Business Phone', 'token': '{{location.phone}}'},
+            {'label': 'Business Email', 'token': '{{location.email}}'},
+            {'label': 'Business Address', 'token': '{{location.full_address}}'},
+            {'label': 'Business Website', 'token': '{{location.website}}'},
+        ]},
+        {'label': 'User (sender)', 'fields': [
+            {'label': 'User Name', 'token': '{{user.name}}'},
+            {'label': 'User First Name', 'token': '{{user.first_name}}'},
+            {'label': 'User Last Name', 'token': '{{user.last_name}}'},
+            {'label': 'User Email', 'token': '{{user.email}}'},
+        ]},
+        {'label': 'Date / Time', 'fields': [
+            {'label': 'Today (YYYY-MM-DD)', 'token': '{{right_now.date}}'},
+            {'label': 'Today (MM/DD/YYYY)', 'token': '{{right_now.middle_endian_date}}'},
+            {'label': 'Current Time', 'token': '{{right_now.time}}'},
+            {'label': 'Day of Week', 'token': '{{right_now.day_of_week}}'},
+            {'label': 'Month Name', 'token': '{{right_now.month_name}}'},
+            {'label': 'Day of Month', 'token': '{{right_now.day}}'},
+            {'label': 'Year', 'token': '{{right_now.year}}'},
+        ]},
+    ]
+    return groups
 
 # --- Auth ---
 
+
+def accessible_account_ids(c, home_id):
+    return [home_id] + [r['id'] for r in c.execute('SELECT id FROM accounts WHERE parent_account_id=? AND active=1 ORDER BY id', (home_id,))]
+
+
 def get_account():
-    key = request.headers.get('X-API-Key') or request.args.get('api_key') or session.get('api_key') or ''
-    if not key:
-        return None
+    key = request.headers.get('X-API-Key') or request.args.get('api_key') or ''
     c = db()
-    row = c.execute('SELECT * FROM accounts WHERE api_key=? AND active=1', (key,)).fetchone()
-    c.close()
-    return row
+    try:
+        if key:
+            acct = c.execute('SELECT * FROM accounts WHERE api_key=? AND active=1', (key,)).fetchone()
+            if acct:
+                g.user = None
+                g.home_id = acct['id']
+            return acct
+        uid = session.get('user_id')
+        if uid:
+            user = c.execute('SELECT * FROM users WHERE id=? AND active=1', (uid,)).fetchone()
+            if not user:
+                return None
+            home_id = user['account_id']
+            acct_id = session.get('account_id') or home_id
+            if acct_id not in accessible_account_ids(c, home_id):
+                acct_id = home_id
+                session['account_id'] = home_id
+            acct = c.execute('SELECT * FROM accounts WHERE id=? AND active=1', (acct_id,)).fetchone()
+            if acct:
+                g.user = user
+                g.home_id = home_id
+            return acct
+        legacy = session.get('api_key')  # sessions created before user_id was stored
+        if legacy:
+            acct = c.execute('SELECT * FROM accounts WHERE api_key=? AND active=1', (legacy,)).fetchone()
+            if acct:
+                g.user = account_owner(c, acct['id'])
+                g.home_id = acct['parent_account_id'] or acct['id']
+            return acct
+        return None
+    finally:
+        c.close()
+
 
 def require_auth(fn):
     @wraps(fn)
@@ -89,21 +938,12 @@ def require_auth(fn):
         acct = get_account()
         if not acct:
             if request.path.startswith('/api/'):
-                return jsonify({'error': 'Invalid or missing API key'}), 401
+                return jsonify({'error': 'Not signed in or invalid API key'}), 401
             return redirect('/login')
         g.account = acct
         return fn(*args, **kwargs)
     return wrapper
 
-def require_admin(fn):
-    @wraps(fn)
-    def wrapper(*args, **kwargs):
-        key = request.headers.get('X-Admin-Key') or request.args.get('admin_key') or ''
-        admin_key = os.environ.get('ADMIN_KEY', '')
-        if not admin_key or key != admin_key:
-            return jsonify({'error': 'Invalid admin key'}), 403
-        return fn(*args, **kwargs)
-    return wrapper
 
 def needs_setup():
     c = db()
@@ -111,35 +951,45 @@ def needs_setup():
     c.close()
     return count == 0
 
-# --- SMS Providers ---
+# --- SMS providers ---
 
-class SMSProvider:
-    def send(self, to, body):
-        raise NotImplementedError
 
-class TwilioSMS(SMSProvider):
+def _resp_error(r):
+    try:
+        j = r.json()
+        return str(j.get('message') or j.get('error') or j)[:300]
+    except Exception:
+        return f'HTTP {r.status_code}: {r.text[:200]}'
+
+
+class TwilioSMS:
     def __init__(self, sid, token, from_phone):
-        self.sid = sid; self.token = token; self.from_phone = from_phone
-    def send(self, to, body):
-        if not all([self.sid, self.token, self.from_phone]): raise RuntimeError('Twilio not configured')
-        r = requests.post(f'https://api.twilio.com/2010-04-01/Accounts/{self.sid}/Messages.json', auth=(self.sid, self.token), data={'To': to, 'From': self.from_phone, 'Body': body}, timeout=30)
-        return r.ok
+        self.sid, self.token, self.from_phone = sid, token, from_phone
 
-class SendivoSMS(SMSProvider):
+    def send(self, to, body):
+        r = requests.post(f'https://api.twilio.com/2010-04-01/Accounts/{self.sid}/Messages.json', auth=(self.sid, self.token),
+                          data={'To': to, 'From': self.from_phone, 'Body': body}, timeout=30)
+        return (True, '') if r.ok else (False, _resp_error(r))
+
+
+class SendivoSMS:
     def __init__(self, key, base_url):
-        self.key = key; self.base_url = base_url or 'https://app.sendivo.io/api/v1'
-    def send(self, to, body):
-        if not self.key: raise RuntimeError('Sendivo not configured')
-        r = requests.post(f'{self.base_url}/sms', headers={'Authorization': f'Bearer {self.key}', 'Content-Type': 'application/json'}, json={'to': to, 'message': body}, timeout=30)
-        return r.ok
+        self.key = key
+        self.base_url = base_url or 'https://app.sendivo.io/api/v1'
 
-class WebhookSMS(SMSProvider):
+    def send(self, to, body):
+        r = requests.post(f'{self.base_url}/sms', headers={'Authorization': f'Bearer {self.key}'}, json={'to': to, 'message': body}, timeout=30)
+        return (True, '') if r.ok else (False, _resp_error(r))
+
+
+class WebhookSMS:
     def __init__(self, url):
         self.url = url
+
     def send(self, to, body):
-        if not self.url: raise RuntimeError('SMS webhook not configured')
         r = requests.post(self.url, json={'to': to, 'body': body}, timeout=30)
-        return r.ok
+        return (True, '') if r.ok else (False, _resp_error(r))
+
 
 def get_sms_provider(account):
     if account['twilio_sid'] and account['twilio_token'] and account['twilio_phone']:
@@ -150,1151 +1000,2694 @@ def get_sms_provider(account):
         return WebhookSMS(account['sms_webhook_url'])
     return None
 
+
+NO_PROVIDER = 'No SMS provider configured (Settings → Phone & SMS)'
+
+
+def get_or_create_conversation(c, account_id, contact_id):
+    row = c.execute('SELECT * FROM conversations WHERE account_id=? AND contact_id=? ORDER BY id LIMIT 1', (account_id, contact_id)).fetchone()
+    if row:
+        return row
+    cid = c.execute('INSERT INTO conversations(account_id, contact_id, last_at) VALUES (?, ?, ?)', (account_id, contact_id, now_iso())).lastrowid
+    return c.execute('SELECT * FROM conversations WHERE id=?', (cid,)).fetchone()
+
+
+def is_blocked(c, account_id, phone):
+    return c.execute('SELECT 1 FROM blocked_numbers WHERE account_id=? AND phone=? LIMIT 1', (account_id, phone)).fetchone() is not None
+
+
+def deliver_sms(account, contact_id, body, source='manual', render=True, user=None):
+    """Render merge fields, enforce DND, send via the account's provider and record the message
+    in the contact's conversation. Returns dict(ok, skipped, error, body)."""
+    c = db()
+    try:
+        contact = c.execute('SELECT * FROM contacts WHERE id=? AND account_id=?', (contact_id, account['id'])).fetchone()
+        if not contact:
+            return {'ok': False, 'skipped': True, 'error': 'Contact not found'}
+        if not contact['phone']:
+            return {'ok': False, 'skipped': True, 'error': 'Contact has no phone number'}
+        if contact['dnd'] or is_blocked(c, account['id'], contact['phone']):
+            return {'ok': False, 'skipped': True, 'error': 'Contact is DND / opted out'}
+        text = render_merge(body, build_merge_context(c, account, contact, user)) if render else (body or '')
+        text = text.strip()
+        if not text:
+            return {'ok': False, 'skipped': True, 'error': 'Message is empty'}
+        sms = get_sms_provider(account)
+        if not sms:
+            return {'ok': False, 'skipped': False, 'error': NO_PROVIDER}
+        try:
+            ok, error = sms.send(contact['phone'], text)
+        except Exception as e:
+            ok, error = False, str(e)[:300]
+        conv = get_or_create_conversation(c, account['id'], contact_id)
+        now = now_iso()
+        c.execute('INSERT INTO messages(conversation_id, direction, body, sent_at, status, error) VALUES (?, ?, ?, ?, ?, ?)',
+                  (conv['id'], 'outbound', text, now, 'sent' if ok else 'failed', '' if ok else error))
+        c.execute('UPDATE conversations SET last_message=?, last_direction=?, last_at=? WHERE id=?', (text, 'outbound', now, conv['id']))
+        c.execute('UPDATE contacts SET last_activity_at=? WHERE id=?', (now, contact_id))
+        prefix = f'[{source}] ' if source != 'manual' else ''
+        log_activity(c, contact_id, account['id'], 'sms_out' if ok else 'sms_failed', prefix + (text if ok else f'FAILED ({error}): {text}'))
+        c.commit()
+        return {'ok': ok, 'skipped': False, 'error': error, 'body': text}
+    finally:
+        c.close()
+
 # --- Email ---
 
-def send_email(to, subject, body):
+
+def send_email(to, subject, body, reply_to=None, from_name=None):
     host = os.environ.get('SMTP_HOST', '')
-    port = int(os.environ.get('SMTP_PORT', 25))
+    port = int(os.environ.get('SMTP_PORT', 25) or 25)
     user = os.environ.get('SMTP_USER', '')
     password = os.environ.get('SMTP_PASS', '')
     from_addr = os.environ.get('SMTP_FROM', user or 'noreply@koldemail.com')
     if not host:
-        print(f'[EMAIL] Would send to {to}: {subject}')
-        print(f'[EMAIL] Body: {body}')
+        print(f'[EMAIL] SMTP_HOST not set. Would send to {to}: {subject}\n{body}', flush=True)
         return True
-    msg = MIMEText(body)
-    msg['Subject'] = subject; msg['From'] = from_addr; msg['To'] = to
-    with smtplib.SMTP(host, port) as s:
-        if user and password:
-            s.starttls(); s.login(user, password)
-        s.send_message(msg)
-    return True
-
-def generate_code():
-    return ''.join([str(secrets.randbelow(10)) for _ in range(6)])
+    msg = MIMEText(body, 'plain', 'utf-8')
+    msg['Subject'] = subject
+    msg['From'] = formataddr((from_name, from_addr)) if from_name else from_addr
+    msg['To'] = to
+    msg['Date'] = formatdate(localtime=False)
+    msg['Message-ID'] = make_msgid(domain=from_addr.split('@')[-1])
+    if reply_to:
+        msg['Reply-To'] = reply_to
+    try:
+        s = smtplib.SMTP_SSL(host, port, timeout=30) if port == 465 else smtplib.SMTP(host, port, timeout=30)
+        with s:
+            if port != 465 and user and password:
+                s.starttls()
+            if user and password:
+                s.login(user, password)
+            s.send_message(msg)
+        return True
+    except Exception as e:
+        print(f'[EMAIL] Failed to send to {to}: {e}', flush=True)
+        return False
 
 # --- AI ---
 
+
 def ai_generate_reply(account, conversation_history, contact_name=''):
-    """Generate an AI reply using the account's AI settings."""
     if not account['ai_enabled'] or not account['ai_key']:
         return None
     provider = account['ai_provider'] or 'openai'
     api_key = account['ai_key']
-    model = account['ai_model'] or 'gpt-4o-mini'
+    model = account['ai_model'] or ('claude-3-5-haiku-latest' if provider == 'anthropic' else 'gpt-4o-mini')
     system_prompt = account['ai_prompt'] or 'You are a helpful assistant for a local business. Be friendly, professional, and concise. Answer questions and try to help the customer.'
-    messages = [{'role': 'system', 'content': system_prompt}]
-    for msg in conversation_history:
-        role = 'user' if msg['direction'] == 'inbound' else 'assistant'
-        messages.append({'role': role, 'content': msg['body']})
+    if contact_name:
+        system_prompt += f"\nThe customer's name is {contact_name}."
+    system_prompt += '\nYou are replying by SMS: keep it under 300 characters, plain text, no markdown.'
+    msgs = []
+    for m in conversation_history:
+        role = 'user' if m['direction'] == 'inbound' else 'assistant'
+        if msgs and msgs[-1]['role'] == role:
+            msgs[-1]['content'] += '\n' + m['body']
+        else:
+            msgs.append({'role': role, 'content': m['body']})
+    while msgs and msgs[0]['role'] != 'user':
+        msgs.pop(0)
+    if not msgs or msgs[-1]['role'] != 'user':
+        return None
     try:
         if provider == 'anthropic':
-            r = requests.post('https://api.anthropic.com/v1/messages', headers={'x-api-key': api_key, 'anthropic-version': '2023-06-01', 'Content-Type': 'application/json'}, json={'model': model, 'max_tokens': 300, 'system': system_prompt, 'messages': [{'role': m['role'], 'content': m['content']} for m in messages if m['role'] != 'system']}, timeout=30)
+            r = requests.post('https://api.anthropic.com/v1/messages', headers={'x-api-key': api_key, 'anthropic-version': '2023-06-01'},
+                              json={'model': model, 'max_tokens': 300, 'system': system_prompt, 'messages': msgs}, timeout=45)
             if r.ok:
-                return r.json()['content'][0]['text']
+                return r.json()['content'][0]['text'].strip()
         else:
-            r = requests.post('https://api.openai.com/v1/chat/completions', headers={'Authorization': f'Bearer {api_key}', 'Content-Type': 'application/json'}, json={'model': model, 'messages': messages, 'max_tokens': 300}, timeout=30)
+            r = requests.post('https://api.openai.com/v1/chat/completions', headers={'Authorization': f'Bearer {api_key}'},
+                              json={'model': model, 'messages': [{'role': 'system', 'content': system_prompt}] + msgs, 'max_tokens': 300}, timeout=45)
             if r.ok:
-                return r.json()['choices'][0]['message']['content']
+                return r.json()['choices'][0]['message']['content'].strip()
+        print(f'[AI] {provider} error: {_resp_error(r)}', flush=True)
     except Exception as e:
-        print(f'[AI] Error: {e}')
+        print(f'[AI] Error: {e}', flush=True)
     return None
 
-# --- Workflow Engine ---
 
-def run_workflow_step(enrollment_id, step, contact, account):
-    """Execute a single workflow step."""
+def ai_reply_to_contact(account_id, contact_id, source='ai'):
     c = db()
+    acct = c.execute('SELECT * FROM accounts WHERE id=?', (account_id,)).fetchone()
+    contact = c.execute('SELECT * FROM contacts WHERE id=?', (contact_id,)).fetchone()
+    conv = c.execute('SELECT id FROM conversations WHERE account_id=? AND contact_id=?', (account_id, contact_id)).fetchone()
+    msgs = c.execute('SELECT * FROM messages WHERE conversation_id=? ORDER BY sent_at DESC, id DESC LIMIT 12', (conv['id'],)).fetchall() if conv else []
+    c.close()
+    if not acct or not contact or not msgs:
+        return {'ok': False, 'error': 'No conversation to reply to'}
+    reply = ai_generate_reply(acct, list(reversed(msgs)), contact['first_name'] or contact['name'])
+    if not reply:
+        return {'ok': False, 'error': 'AI not enabled, no new inbound message, or the AI provider returned an error'}
+    return deliver_sms(acct, contact_id, reply, source=source, render=False)
+
+# --- Workflow engine ---
+
+WORKFLOW_TRIGGERS = {
+    'contact_created': 'Contact Created',
+    'form_submitted': 'Form Submitted',
+    'tag_added': 'Contact Tag Added',
+    'tag_removed': 'Contact Tag Removed',
+    'customer_replied': 'Customer Replied (SMS)',
+    'manual': 'Manual / Bulk Enrollment only',
+}
+_enr_lock = threading.Lock()
+_enr_busy = set()
+
+
+def wlog(enrollment_id, step_index, action, status, detail):
+    c = db()
+    c.execute('INSERT INTO workflow_logs(enrollment_id, step_index, action_type, status, detail, executed_at) VALUES (?, ?, ?, ?, ?, ?)',
+              (enrollment_id, step_index, action, status, str(detail)[:500], now_iso()))
+    c.commit()
+    c.close()
+
+
+def run_workflow_step(enrollment_id, step_index, step, contact_id, account):
+    """Execute one non-wait step. Returns 'done' | 'skipped' | 'error' | 'stop'."""
     action = step.get('action', '')
-    config = step.get('config', {})
-    status = 'done'
-    detail = ''
+    cfg = step.get('config') or {}
+    status, detail = 'done', ''
+    pending_triggers = []
     try:
         if action == 'send_sms':
-            sms = get_sms_provider(account)
-            if sms and contact['phone']:
-                message = config.get('message', '')
-                message = message.replace('{name}', contact['name'] or 'there').replace('{first_name}', (contact['name'] or 'there').split()[0])
-                sms.send(contact['phone'], message)
-                detail = f'SMS sent to {contact["phone"]}'
-            else:
-                status = 'skipped'; detail = 'No SMS provider or phone'
-        elif action == 'wait':
-            detail = f'Waited {config.get("minutes", 0)} minutes'
-        elif action == 'add_tag':
-            tag_name = config.get('tag', '')
-            if tag_name:
-                tag = c.execute('SELECT * FROM tags WHERE account_id=? AND name=?', (account['id'], tag_name)).fetchone()
-                if not tag:
-                    c.execute('INSERT INTO tags(account_id, name, created_at) VALUES (?, ?, ?)', (account['id'], tag_name, now_iso()))
-                    tag = c.execute('SELECT * FROM tags WHERE account_id=? AND name=?', (account['id'], tag_name)).fetchone()
-                c.execute('INSERT OR IGNORE INTO contact_tags(contact_id, tag_id) VALUES (?, ?)', (contact['id'], tag['id']))
-                detail = f'Tagged: {tag_name}'
-        elif action == 'remove_tag':
-            tag_name = config.get('tag', '')
-            tag = c.execute('SELECT * FROM tags WHERE account_id=? AND name=?', (account['id'], tag_name)).fetchone()
-            if tag:
-                c.execute('DELETE FROM contact_tags WHERE contact_id=? AND tag_id=?', (contact['id'], tag['id']))
-                detail = f'Removed tag: {tag_name}'
-        elif action == 'update_field':
-            field = config.get('field', '')
-            value = config.get('value', '')
-            if field and hasattr(contact, field):
-                c.execute(f'UPDATE contacts SET {field}=? WHERE id=?', (value, contact['id']))
-                detail = f'Updated {field}'
+            r = deliver_sms(account, contact_id, cfg.get('message', ''), source='workflow')
+            status = 'done' if r['ok'] else ('skipped' if r.get('skipped') else 'error')
+            detail = f"SMS sent: {r.get('body', '')[:150]}" if r['ok'] else r['error']
         elif action == 'ai_reply':
-            msgs = c.execute('SELECT * FROM messages WHERE conversation_id=(SELECT id FROM conversations WHERE contact_id=? AND account_id=?) ORDER BY sent_at DESC LIMIT 10', (contact['id'], account['id'])).fetchall()
-            reply = ai_generate_reply(account, list(reversed(msgs)), contact['name'])
-            if reply:
-                sms = get_sms_provider(account)
-                if sms and contact['phone']:
-                    sms.send(contact['phone'], reply)
-                    detail = f'AI replied: {reply[:50]}...'
+            r = ai_reply_to_contact(account['id'], contact_id, source='workflow-ai')
+            status = 'done' if r['ok'] else 'skipped'
+            detail = f"AI replied: {r.get('body', '')[:150]}" if r['ok'] else r['error']
+        else:
+            c = db()
+            try:
+                contact = c.execute('SELECT * FROM contacts WHERE id=?', (contact_id,)).fetchone()
+                ctx = build_merge_context(c, account, contact)
+                if action in ('add_tag', 'remove_tag'):
+                    names = split_tags(render_merge(cfg.get('tag', ''), ctx))
+                    if action == 'add_tag':
+                        changed = add_tags(c, account['id'], contact_id, names)
+                        pending_triggers = [('tag_added', {'tag': t}) for t in changed]
+                    else:
+                        changed = remove_tags(c, account['id'], contact_id, names)
+                        pending_triggers = [('tag_removed', {'tag': t}) for t in changed]
+                    detail = f"{'Added' if action == 'add_tag' else 'Removed'} tag: {', '.join(names)}" + ('' if changed else ' (no change)')
+                elif action == 'update_field':
+                    field = str(cfg.get('field', '')).strip()
+                    value = render_merge(str(cfg.get('value', '')), ctx)
+                    key = field.split('.', 1)[1] if field.startswith(('cf.', 'contact.')) else field
+                    if key in STD_KEYS:
+                        cols, warns = contact_columns({key: value}, contact, strict=False)
+                        if warns:
+                            raise ValueError('; '.join(warns))
+                        update_contact_row(c, contact, cols)
+                        detail = f'Updated {STD_LABELS[key]} = {value}'
+                    else:
+                        custom = clean_custom_values(c, account['id'], {key: value})
+                        if not custom:
+                            raise ValueError(f'Unknown field: {field}')
+                        update_contact_row(c, contact, {}, custom)
+                        detail = f'Updated {key} = {value}'
+                elif action == 'condition':
+                    conds = cfg.get('conditions')
+                    if not conds:
+                        conds = [{'field': cfg.get('field', ''), 'operator': cfg.get('operator', 'is'), 'value': cfg.get('value', '')}]
+                    ok = contact_matches(c, account['id'], contact_id, conds, cfg.get('match', 'all'))
+                    detail = 'Condition ' + ('met — continuing' if ok else 'NOT met — workflow ended for this contact')
+                    if not ok:
+                        status = 'stop'
+                elif action == 'set_dnd':
+                    v = 1 if str(cfg.get('dnd', 1)).lower() in TRUE_WORDS else 0
+                    c.execute('UPDATE contacts SET dnd=?, updated_at=? WHERE id=?', (v, now_iso(), contact_id))
+                    log_activity(c, contact_id, account['id'], 'dnd', 'DND ' + ('enabled' if v else 'disabled') + ' by workflow')
+                    detail = 'DND ' + ('on' if v else 'off')
+                elif action == 'add_note':
+                    body = render_merge(cfg.get('body', ''), ctx).strip()
+                    if body:
+                        c.execute('INSERT INTO notes(contact_id, account_id, body, created_at) VALUES (?, ?, ?, ?)', (contact_id, account['id'], body, now_iso()))
+                        log_activity(c, contact_id, account['id'], 'note', body[:200])
+                    detail = 'Note added'
+                elif action == 'create_task':
+                    title = render_merge(cfg.get('title', ''), ctx).strip() or 'Follow up'
+                    days = float(cfg.get('due_in_days') or 0)
+                    due = (now_dt().astimezone(tz_for(account)) + timedelta(days=days)).strftime('%Y-%m-%dT%H:%M') if days else ''
+                    c.execute('INSERT INTO tasks(contact_id, account_id, title, due_at, created_at) VALUES (?, ?, ?, ?, ?)', (contact_id, account['id'], title, due, now_iso()))
+                    log_activity(c, contact_id, account['id'], 'task', title)
+                    detail = f'Task: {title}'
+                elif action in ('send_email', 'internal_notify'):
+                    subject = render_merge(cfg.get('subject', ''), ctx)
+                    body = render_merge(cfg.get('body', ''), ctx)
+                    to = ''
+                    if action == 'send_email':
+                        to = contact['email']
+                        if not to:
+                            status, detail = 'skipped', 'Contact has no email'
+                        elif contact['dnd']:
+                            status, detail = 'skipped', 'Contact is DND'
+                    else:
+                        to = render_merge(cfg.get('to', ''), ctx).strip() or ctx.get('user.email', '')
+                        if not to:
+                            status, detail = 'skipped', 'No recipient email'
+                    if status == 'done':
+                        sent = send_email(to, subject or '(no subject)', body, reply_to=account['business_email'] or None, from_name=account['name'])
+                        status = 'done' if sent else 'error'
+                        detail = f'Email to {to}' + ('' if sent else ' FAILED')
+                        if action == 'send_email' and sent:
+                            log_activity(c, contact_id, account['id'], 'email_out', subject)
+                elif action == 'webhook':
+                    url = str(cfg.get('url', '')).strip()
+                    if not re.match(r'^https?://', url):
+                        raise ValueError('Webhook URL must start with http:// or https://')
+                    payload = contact_dict(contact)
+                    payload['contact_id'] = contact_id
+                    payload['tags'] = ctx.get('contact.tags', '')
+                    payload['account'] = {'id': account['id'], 'name': account['name']}
+                    r = requests.post(url, json=payload, timeout=15)
+                    status = 'done' if r.ok else 'error'
+                    detail = f'Webhook {url} → HTTP {r.status_code}'
                 else:
-                    status = 'skipped'; detail = 'No SMS provider'
-            else:
-                status = 'skipped'; detail = 'AI not configured or error'
-        elif action == 'condition':
-            field = config.get('field', '')
-            operator = config.get('operator', 'equals')
-            value = config.get('value', '')
-            contact_val = str(contact.get(field, '') if hasattr(contact, 'get') else getattr(contact, field, ''))
-            result = False
-            if operator == 'equals': result = contact_val == value
-            elif operator == 'not_equals': result = contact_val != value
-            elif operator == 'contains': result = value.lower() in contact_val.lower()
-            elif operator == 'not_contains': result = value.lower() not in contact_val.lower()
-            elif operator == 'is_empty': result = not contact_val
-            elif operator == 'is_not_empty': result = bool(contact_val)
-            detail = f'Condition {field} {operator} {value}: {"true" if result else "false"}'
-            if not result:
-                status = 'skipped'
-                detail += ' — skipping remaining steps'
-                # Mark enrollment as completed if condition is false
-                c.execute('UPDATE workflow_enrollments SET status=?, completed_at=? WHERE id=?', ('completed', now_iso(), enrollment_id))
+                    status, detail = 'skipped', f'Unknown action {action}'
                 c.commit()
-        elif action == 'webhook':
-            url = config.get('url', '')
-            if url:
-                requests.post(url, json={'contact_id': contact['id'], 'phone': contact['phone'], 'name': contact['name'], 'email': contact['email']}, timeout=10)
-                detail = f'Webhook: {url}'
-        elif action == 'send_email':
-            subject = config.get('subject', '')
-            body = config.get('body', '')
-            if contact['email']:
-                send_email(contact['email'], subject, body)
-                detail = f'Email sent to {contact["email"]}'
-            else:
-                status = 'skipped'; detail = 'No email'
+            finally:
+                c.close()
     except Exception as e:
-        status = 'error'; detail = str(e)
-    c.execute('INSERT INTO workflow_logs(enrollment_id, step_index, action_type, status, detail, executed_at) VALUES (?, ?, ?, ?, ?, ?)',
-              (enrollment_id, step.get('step_index', 0), action, status, detail, now_iso()))
-    c.commit()
-    c.close()
+        status, detail = 'error', str(e)[:300]
+    wlog(enrollment_id, step_index, action, status, detail)
+    for ttype, data in pending_triggers:
+        trigger_workflows(ttype, contact_id, account['id'], data)
     return status
 
-def process_workflow_enrollment(enrollment_id):
-    """Process the next step in a workflow enrollment."""
-    c = db()
-    enr = c.execute('SELECT * FROM workflow_enrollments WHERE id=? AND status=?', (enrollment_id, 'active')).fetchone()
-    if not enr:
-        c.close(); return
-    wf = c.execute('SELECT * FROM workflows WHERE id=?', (enr['workflow_id'],)).fetchone()
-    contact = c.execute('SELECT * FROM contacts WHERE id=?', (enr['contact_id'],)).fetchone()
-    account = c.execute('SELECT * FROM accounts WHERE id=?', (wf['account_id'],)).fetchone()
-    steps = json.loads(wf['steps'])
-    step_index = enr['current_step']
-    if step_index >= len(steps):
-        c.execute('UPDATE workflow_enrollments SET status=?, completed_at=? WHERE id=?', ('completed', now_iso(), enrollment_id))
-        c.commit(); c.close(); return
-    step = steps[step_index]
-    step['step_index'] = step_index
-    # Handle wait steps
-    if step.get('action') == 'wait':
-        minutes = int(step.get('config', {}).get('minutes', 0))
-        enrolled = datetime.fromisoformat(enr['enrolled_at'])
-        elapsed = (datetime.now(timezone.utc) - enrolled).total_seconds() / 60
-        if elapsed < minutes:
-            c.close(); return  # Not time yet
-    result = run_workflow_step(enrollment_id, step, contact, account)
-    c.execute('UPDATE workflow_enrollments SET current_step=? WHERE id=?', (step_index + 1, enrollment_id))
-    c.commit(); c.close()
 
-def trigger_workflows(trigger_type, contact_id, account_id, trigger_data=None):
-    """Trigger all published workflows matching the trigger type."""
+def process_workflow_enrollment(enrollment_id):
+    with _enr_lock:
+        if enrollment_id in _enr_busy:
+            return
+        _enr_busy.add(enrollment_id)
+    try:
+        for _ in range(100):  # safety bound on steps executed per pass
+            c = db()
+            enr = c.execute("SELECT * FROM workflow_enrollments WHERE id=? AND status='active'", (enrollment_id,)).fetchone()
+            if not enr:
+                c.close()
+                return
+            wf = c.execute('SELECT * FROM workflows WHERE id=?', (enr['workflow_id'],)).fetchone()
+            contact = c.execute('SELECT id FROM contacts WHERE id=?', (enr['contact_id'],)).fetchone()
+            if not wf or not contact:
+                c.execute("UPDATE workflow_enrollments SET status='stopped', completed_at=? WHERE id=?", (now_iso(), enrollment_id))
+                c.commit()
+                c.close()
+                return
+            if wf['status'] != 'published':
+                c.close()
+                return  # paused while in draft; resumes when re-published
+            account = c.execute('SELECT * FROM accounts WHERE id=?', (wf['account_id'],)).fetchone()
+            steps = jloads(wf['steps'], [])
+            i = enr['current_step']
+            if i >= len(steps):
+                c.execute("UPDATE workflow_enrollments SET status='completed', completed_at=? WHERE id=?", (now_iso(), enrollment_id))
+                c.commit()
+                c.close()
+                return
+            step = steps[i] if isinstance(steps[i], dict) else {}
+            if step.get('action') == 'wait':
+                minutes = float((step.get('config') or {}).get('minutes') or 0)
+                nra = parse_iso(enr['next_run_at'])
+                if minutes > 0 and not nra:
+                    c.execute('UPDATE workflow_enrollments SET next_run_at=? WHERE id=?', (to_iso(now_dt() + timedelta(minutes=minutes)), enrollment_id))
+                    c.commit()
+                    c.close()
+                    return
+                if nra and now_dt() < nra:
+                    c.close()
+                    return
+                c.execute("UPDATE workflow_enrollments SET current_step=?, next_run_at='' WHERE id=?", (i + 1, enrollment_id))
+                c.commit()
+                c.close()
+                wlog(enrollment_id, i, 'wait', 'done', f'Waited {fmt_minutes(minutes)}')
+                continue
+            c.close()
+            result = run_workflow_step(enrollment_id, i, step, enr['contact_id'], account)
+            c = db()
+            if result == 'stop':
+                c.execute("UPDATE workflow_enrollments SET status='completed', current_step=?, completed_at=? WHERE id=?", (i + 1, now_iso(), enrollment_id))
+                c.commit()
+                c.close()
+                return
+            c.execute('UPDATE workflow_enrollments SET current_step=? WHERE id=? AND current_step=?', (i + 1, enrollment_id, i))
+            c.commit()
+            c.close()
+    finally:
+        with _enr_lock:
+            _enr_busy.discard(enrollment_id)
+
+
+def fmt_minutes(m):
+    m = float(m)
+    if m >= 1440 and m % 1440 == 0:
+        return f'{int(m // 1440)} day(s)'
+    if m >= 60 and m % 60 == 0:
+        return f'{int(m // 60)} hour(s)'
+    return f'{m:g} minute(s)'
+
+
+def kick_enrollments(ids):
+    if not ids:
+        return
+
+    def run():
+        for i in ids:
+            try:
+                process_workflow_enrollment(i)
+            except Exception:
+                traceback.print_exc()
+    threading.Thread(target=run, daemon=True).start()
+
+
+def enroll_contact(c, wf, contact_id):
+    """Insert an enrollment unless the contact is already in the workflow (or, without
+    'allow re-entry', has ever been through it). Returns the new enrollment id or None."""
+    cfg = jloads(wf['trigger_config'], {})
+    q = 'SELECT 1 FROM workflow_enrollments WHERE workflow_id=? AND contact_id=?'
+    if cfg.get('allow_reentry'):
+        q += " AND status='active'"
+    if c.execute(q, (wf['id'], contact_id)).fetchone():
+        return None
+    return c.execute('INSERT INTO workflow_enrollments(workflow_id, contact_id, enrolled_at) VALUES (?, ?, ?)', (wf['id'], contact_id, now_iso())).lastrowid
+
+
+def trigger_workflows(trigger_type, contact_id, account_id, trigger_data=None, kick=True):
+    trigger_data = trigger_data or {}
     c = db()
-    wfs = c.execute("SELECT * FROM workflows WHERE account_id=? AND trigger_type=? AND status='published'", (account_id, trigger_type)).fetchall()
-    for wf in wfs:
-        config = json.loads(wf['trigger_config'])
-        # Check trigger filters
-        if trigger_type == 'form_submitted' and config.get('form_key'):
-            if trigger_data and trigger_data.get('form_key') != config['form_key']:
+    new_ids = []
+    try:
+        wfs = c.execute("SELECT * FROM workflows WHERE account_id=? AND trigger_type=? AND status='published'", (account_id, trigger_type)).fetchall()
+        for wf in wfs:
+            cfg = jloads(wf['trigger_config'], {})
+            if trigger_type == 'form_submitted' and cfg.get('form_key') and trigger_data.get('form_key') != cfg['form_key']:
                 continue
-        if trigger_type == 'tag_added' and config.get('tag'):
-            if trigger_data and trigger_data.get('tag') != config['tag']:
+            if trigger_type in ('tag_added', 'tag_removed') and str(cfg.get('tag', '')).strip() and str(trigger_data.get('tag', '')).strip().lower() != str(cfg['tag']).strip().lower():
                 continue
-        # Check if already enrolled (prevent duplicates unless allowed)
-        existing = c.execute("SELECT * FROM workflow_enrollments WHERE workflow_id=? AND contact_id=? AND status='active'", (wf['id'], contact_id)).fetchone()
-        if existing:
-            continue
-        c.execute('INSERT INTO workflow_enrollments(workflow_id, contact_id, enrolled_at) VALUES (?, ?, ?)', (wf['id'], contact_id, now_iso()))
+            if trigger_type == 'customer_replied' and str(cfg.get('keyword', '')).strip():
+                if str(cfg['keyword']).strip().lower() not in str(trigger_data.get('body', '')).lower():
+                    continue
+            eid = enroll_contact(c, wf, contact_id)
+            if eid:
+                new_ids.append(eid)
+        c.commit()
+    finally:
+        c.close()
+    if kick:
+        kick_enrollments(new_ids)
+    return new_ids
+
+
+def stop_on_reply(account_id, contact_id):
+    c = db()
+    rows = c.execute("SELECT we.id, w.trigger_config, w.trigger_type FROM workflow_enrollments we JOIN workflows w ON w.id=we.workflow_id "
+                     "WHERE we.contact_id=? AND we.status='active' AND w.account_id=?", (contact_id, account_id)).fetchall()
+    for r in rows:
+        if jloads(r['trigger_config'], {}).get('stop_on_reply') and r['trigger_type'] != 'customer_replied':
+            c.execute("UPDATE workflow_enrollments SET status='stopped', completed_at=? WHERE id=?", (now_iso(), r['id']))
+            c.execute('INSERT INTO workflow_logs(enrollment_id, step_index, action_type, status, detail, executed_at) VALUES (?, -1, ?, ?, ?, ?)',
+                      (r['id'], 'stop_on_reply', 'done', 'Contact replied — removed from workflow', now_iso()))
     c.commit()
     c.close()
 
+
 def workflow_worker():
-    """Background thread that processes workflow enrollments."""
     while True:
         try:
             c = db()
-            enrs = c.execute("SELECT id FROM workflow_enrollments WHERE status='active'").fetchall()
+            rows = c.execute("SELECT we.id FROM workflow_enrollments we JOIN workflows w ON w.id=we.workflow_id "
+                             "WHERE we.status='active' AND w.status='published' AND (COALESCE(we.next_run_at,'')='' OR we.next_run_at<=?) "
+                             "ORDER BY we.id LIMIT 5000", (now_iso(),)).fetchall()
             c.close()
-            for enr in enrs:
+            for r in rows:
                 try:
-                    process_workflow_enrollment(enr['id'])
-                except Exception as e:
-                    print(f'[WORKFLOW] Error processing enrollment {enr["id"]}: {e}')
-        except Exception as e:
-            print(f'[WORKFLOW] Worker error: {e}')
-        time.sleep(30)
+                    process_workflow_enrollment(r['id'])
+                except Exception:
+                    traceback.print_exc()
+        except Exception:
+            traceback.print_exc()
+        time.sleep(15)
 
-# Start workflow worker
-threading.Thread(target=workflow_worker, daemon=True).start()
+# --- Campaign engine ---
 
-# --- Helpers ---
+_campaign_wake = threading.Event()
+CAMPAIGN_CHUNK = 50
 
-def now_iso():
-    return datetime.now(timezone.utc).isoformat()
 
-def normalize_phone(p):
-    d = re.sub(r'\D', '', p or '')
-    if len(d) == 10: d = '1' + d
-    return '+' + d if len(d) == 11 and d.startswith('1') else ''
+def set_campaign_status(campaign_id, status):
+    c = db()
+    c.execute('UPDATE campaigns SET status=? WHERE id=?', (status, campaign_id))
+    c.commit()
+    c.close()
 
-def get_or_create_conversation(c, account_id, contact_id):
-    row = c.execute('SELECT * FROM conversations WHERE account_id=? AND contact_id=?', (account_id, contact_id)).fetchone()
-    if row: return row
-    c.execute('INSERT INTO conversations(account_id, contact_id, last_at) VALUES (?, ?, ?)', (account_id, contact_id, now_iso()))
-    return c.execute('SELECT * FROM conversations WHERE id=last_insert_rowid()').fetchone()
 
-# --- Setup Wizard ---
+def run_campaign_batch(campaign_id):
+    c = db()
+    camp = c.execute('SELECT * FROM campaigns WHERE id=?', (campaign_id,)).fetchone()
+    if not camp or camp['status'] != 'sending':
+        c.close()
+        return
+    account = c.execute('SELECT * FROM accounts WHERE id=?', (camp['account_id'],)).fetchone()
+    drip = int(camp['drip_size'] or 0)
+    interval = int(camp['drip_interval'] or 0)
+    dripping = drip > 0 and interval > 0
+    rows = c.execute("SELECT id, contact_id FROM campaign_contacts WHERE campaign_id=? AND status='pending' ORDER BY id LIMIT ?",
+                     (campaign_id, drip if dripping else CAMPAIGN_CHUNK)).fetchall()
+    c.close()
+    for r in rows:
+        c = db()
+        st = c.execute('SELECT status FROM campaigns WHERE id=?', (campaign_id,)).fetchone()
+        if not st or st['status'] != 'sending':
+            c.close()
+            return  # paused or deleted mid-batch
+        c.execute("UPDATE campaign_contacts SET status='processing' WHERE id=?", (r['id'],))
+        c.commit()
+        c.close()
+        res = deliver_sms(account, r['contact_id'], camp['message'], source=f"campaign: {camp['name']}")
+        c = db()
+        if not res['ok'] and res.get('error') == NO_PROVIDER:
+            c.execute("UPDATE campaign_contacts SET status='pending' WHERE id=?", (r['id'],))
+            c.execute("UPDATE campaigns SET status='paused' WHERE id=?", (campaign_id,))
+            c.commit()
+            c.close()
+            return
+        st = 'sent' if res['ok'] else ('skipped' if res.get('skipped') else 'failed')
+        c.execute('UPDATE campaign_contacts SET status=?, sent_at=?, error=? WHERE id=?', (st, now_iso(), '' if res['ok'] else res['error'], r['id']))
+        c.commit()
+        c.close()
+    c = db()
+    r = c.execute("SELECT SUM(status='sent') s, SUM(status='failed') f, COUNT(*) t, SUM(status='pending') p FROM campaign_contacts WHERE campaign_id=?", (campaign_id,)).fetchone()
+    c.execute('UPDATE campaigns SET sent_count=?, failed_count=?, total_count=? WHERE id=?', (r['s'] or 0, r['f'] or 0, r['t'] or 0, campaign_id))
+    if not r['p']:
+        c.execute("UPDATE campaigns SET status='completed', completed_at=?, next_batch_at='' WHERE id=? AND status='sending'", (now_iso(), campaign_id))
+    elif dripping:
+        c.execute('UPDATE campaigns SET next_batch_at=? WHERE id=?', (to_iso(now_dt() + timedelta(minutes=interval)), campaign_id))
+    else:
+        _campaign_wake.set()
+    c.commit()
+    c.close()
+
+
+def campaign_worker():
+    while True:
+        try:
+            c = db()
+            now = now_iso()
+            c.execute("UPDATE campaigns SET status='sending', started_at=?, next_batch_at='' WHERE status='scheduled' AND scheduled_at!='' AND scheduled_at<=?", (now, now))
+            c.commit()
+            ids = [r['id'] for r in c.execute("SELECT id FROM campaigns WHERE status='sending' AND (COALESCE(next_batch_at,'')='' OR next_batch_at<=?)", (now,))]
+            c.close()
+            for cid in ids:
+                try:
+                    run_campaign_batch(cid)
+                except Exception:
+                    traceback.print_exc()
+        except Exception:
+            traceback.print_exc()
+        _campaign_wake.wait(5)
+        _campaign_wake.clear()
+
+# --- CSV import engine ---
+
+IMPORT_SYNONYMS = {
+    'first_name': ['firstname', 'first', 'fname', 'givenname', 'forename', 'ownerfirstname'],
+    'last_name': ['lastname', 'last', 'lname', 'surname', 'familyname', 'ownerlastname'],
+    'name': ['name', 'fullname', 'contactname', 'contact', 'ownername', 'customername', 'leadname', 'owner'],
+    'phone': ['phone', 'phonenumber', 'mobile', 'mobilephone', 'mobilenumber', 'cell', 'cellphone', 'cellnumber', 'telephone', 'tel',
+              'phone1', 'primaryphone', 'number', 'wireless', 'phonemobile', 'contactphone'],
+    'email': ['email', 'emailaddress', 'mail', 'email1', 'primaryemail', 'emails', 'contactemail'],
+    'company_name': ['company', 'companyname', 'business', 'businessname', 'organization', 'organisation', 'org'],
+    'address1': ['address', 'address1', 'streetaddress', 'street', 'addressline1', 'propertyaddress', 'mailingaddress', 'addr'],
+    'city': ['city', 'town', 'propertycity', 'mailingcity'],
+    'state': ['state', 'province', 'region', 'st', 'propertystate', 'mailingstate'],
+    'postal_code': ['zip', 'zipcode', 'postalcode', 'postcode', 'zip5', 'propertyzip', 'mailingzip'],
+    'country': ['country', 'countrycode'],
+    'website': ['website', 'url', 'site', 'web', 'websiteurl'],
+    'date_of_birth': ['dob', 'dateofbirth', 'birthday', 'birthdate'],
+    'timezone': ['timezone', 'tz'],
+    'source': ['source', 'leadsource', 'contactsource'],
+    'tags': ['tags', 'tag', 'labels', 'label'],
+    'notes': ['notes', 'note', 'comments', 'comment', 'description'],
+    'dnd': ['dnd', 'donotdisturb', 'donotcontact', 'optedout', 'optout', 'unsubscribed'],
+}
+
+
+def _norm_header(h):
+    return re.sub(r'[^a-z0-9]', '', str(h).lower())
+
+
+def suggest_mapping(headers, cf_defs):
+    lookup = {}
+    for d in cf_defs:
+        lookup[_norm_header(d['field_key'])] = 'cf:' + d['field_key']
+        lookup[_norm_header(d['label'])] = 'cf:' + d['field_key']
+    for target, syns in IMPORT_SYNONYMS.items():  # standard fields win over custom
+        for s in [target, STD_LABELS.get(target, '')] + syns:
+            if s:
+                lookup[_norm_header(s)] = target
+    used, mapping = set(), {}
+    for h in headers:
+        target = lookup.get(_norm_header(h), '')
+        if target and target in used and target not in ('tags', 'notes'):
+            target = ''
+        if target:
+            used.add(target)
+        mapping[h] = target
+    return mapping
+
+
+def decode_upload(raw):
+    for enc in ('utf-8-sig', 'cp1252'):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode('latin-1')
+
+
+def read_csv_text(text, delimiter=None):
+    if not delimiter:
+        try:
+            delimiter = csv.Sniffer().sniff(text[:20000], delimiters=',;\t|').delimiter
+        except csv.Error:
+            delimiter = ','
+    rows = [r for r in csv.reader(io.StringIO(text, newline=''), delimiter=delimiter) if any(str(x).strip() for x in r)]
+    if not rows:
+        return delimiter, [], []
+    headers, seen = [], {}
+    for i, h in enumerate(rows[0]):
+        h = str(h).strip().strip('\ufeff') or f'Column {i + 1}'
+        if h in seen:
+            seen[h] += 1
+            h = f'{h} ({seen[h]})'
+        else:
+            seen[h] = 1
+        headers.append(h)
+    return delimiter, headers, rows[1:]
+
+
+def slug_key(label):
+    k = re.sub(r'[^a-z0-9]+', '_', str(label).lower()).strip('_')
+    if not k or not k[0].isalpha():
+        k = 'cf_' + k
+    return k[:50].rstrip('_')
+
+
+def create_cf_def(c, account_id, label, field_type='text', options=None):
+    label = str(label).strip()[:100]
+    if not label:
+        raise ValueError('Label required')
+    base = slug_key(label)
+    if base in RESERVED_CF_KEYS:
+        base = 'cf_' + base
+    key, n = base, 2
+    while c.execute('SELECT 1 FROM custom_field_defs WHERE account_id=? AND field_key=?', (account_id, key)).fetchone():
+        key = f'{base[:46]}_{n}'
+        n += 1
+    pos = c.execute('SELECT COALESCE(MAX(position),0)+1 FROM custom_field_defs WHERE account_id=?', (account_id,)).fetchone()[0]
+    c.execute('INSERT INTO custom_field_defs(account_id, field_key, label, field_type, options, position, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+              (account_id, key, label, field_type if field_type in CF_TYPES else 'text', json.dumps(options or []), pos, now_iso()))
+    return key
+
+
+def run_import_job(job_id):
+    c = db()
+    job = c.execute('SELECT * FROM import_jobs WHERE id=?', (job_id,)).fetchone()
+    account_id = job['account_id']
+    opts = jloads(job['options'], {})
+    mapping = opts.get('mapping') or {}
+    global_tags = split_tags(opts.get('tags', []))
+    mode = opts.get('duplicate_mode', 'update')
+    do_trigger = bool(opts.get('trigger_workflows'))
+    source = (opts.get('source') or 'csv-import').strip()[:100]
+    multi_notes = sum(1 for t in mapping.values() if t == 'notes') > 1
+    errors, created_ids, tag_events = [], [], []
+    created = updated = skipped = processed = 0
+    try:
+        with open(os.path.join(IMPORT_DIR, f'{job_id}.csv'), encoding='utf-8', newline='') as f:
+            text = f.read()
+        _, headers, rows = read_csv_text(text, job['delimiter'])
+        idx = {h: i for i, h in enumerate(headers)}
+        for rownum, row in enumerate(rows, start=2):
+            processed += 1
+            vals, custom_raw, tags, notes, dnd = {}, {}, list(global_tags), [], None
+            for h, target in mapping.items():
+                if not target or h not in idx:
+                    continue
+                i = idx[h]
+                raw = str(row[i]).strip() if i < len(row) else ''
+                if raw == '':
+                    continue
+                if target in STD_KEYS:
+                    vals[target] = raw
+                elif target == 'tags':
+                    tags += split_tags(raw)
+                elif target == 'notes':
+                    notes.append(f'{h}: {raw}' if multi_notes else raw)
+                elif target == 'dnd':
+                    dnd = 1 if raw.lower() in TRUE_WORDS else 0
+                elif target.startswith('cf:'):
+                    custom_raw[target[3:]] = raw
+            cols, warns = contact_columns(vals, strict=False)
+            if not cols.get('phone') and not cols.get('email'):
+                skipped += 1
+                if len(errors) < 500:
+                    errors.append({'row': rownum, 'error': 'Skipped — no valid phone or email' + (f" ({'; '.join(warns)})" if warns else '')})
+                continue
+            if warns and len(errors) < 500:
+                errors.append({'row': rownum, 'error': 'Imported, but ' + '; '.join(warns) + ' was left blank'})
+            custom = clean_custom_values(c, account_id, custom_raw)
+            if dnd is not None:
+                cols['dnd'] = dnd
+            existing = find_duplicate(c, account_id, cols.get('phone'), cols.get('email')) if mode in ('update', 'skip') else None
+            if existing and mode == 'skip':
+                skipped += 1
+                continue
+            if existing:
+                update_contact_row(c, existing, cols, custom, only_fill=True)
+                cid = existing['id']
+                updated += 1
+            else:
+                cols['source'] = cols.get('source') or source
+                cid = insert_contact(c, account_id, cols, custom)
+                created += 1
+                created_ids.append(cid)
+                log_activity(c, cid, account_id, 'created', f'Imported from {job["filename"]}')
+            if tags:
+                tag_events += [(cid, t) for t in add_tags(c, account_id, cid, tags)]
+            for n in notes:
+                c.execute('INSERT INTO notes(contact_id, account_id, body, created_at) VALUES (?, ?, ?, ?)', (cid, account_id, n[:5000], now_iso()))
+            if processed % 250 == 0:
+                c.execute('UPDATE import_jobs SET processed=?, created=?, updated=?, skipped=? WHERE id=?', (processed, created, updated, skipped, job_id))
+                c.commit()
+        c.execute("UPDATE import_jobs SET status='completed', processed=?, created=?, updated=?, skipped=?, errors=?, finished_at=? WHERE id=?",
+                  (processed, created, updated, skipped, json.dumps(errors), now_iso(), job_id))
+        c.commit()
+    except Exception as e:
+        traceback.print_exc()
+        c.rollback()
+        errors.append({'row': 0, 'error': f'Import stopped: {e}'})
+        c.execute("UPDATE import_jobs SET status='failed', errors=?, finished_at=? WHERE id=?", (json.dumps(errors), now_iso(), job_id))
+        c.commit()
+        do_trigger = False
+    finally:
+        c.close()
+    try:
+        os.remove(os.path.join(IMPORT_DIR, f'{job_id}.csv'))
+    except OSError:
+        pass
+    if do_trigger:
+        for cid in created_ids:
+            trigger_workflows('contact_created', cid, account_id, kick=False)
+        for cid, t in tag_events:
+            trigger_workflows('tag_added', cid, account_id, {'tag': t}, kick=False)
+
+# --- Pages: setup / login ---
 
 SETUP_HTML = '''<!DOCTYPE html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>KoldEmail CRM — Setup</title>
-<style>*{box-sizing:border-box;margin:0;padding:0}body{font-family:system-ui,-apple-system,sans-serif;background:#0a0c12;color:#e4e7ef;min-height:100vh;display:flex;align-items:center;justify-content:center}.setup{max-width:480px;width:100%;padding:20px}.logo{text-align:center;margin-bottom:30px}.logo h1{color:#8c72f5;font-size:36px}.logo p{color:#a5aec0;margin-top:5px}.card{background:#121622;border:1px solid #ffffff17;border-radius:16px;padding:30px}.step{display:none}.step.active{display:block}.step h2{color:#8c72f5;margin-bottom:20px;font-size:20px}.form-group{margin-bottom:16px}label{display:block;margin-bottom:6px;color:#a5aec0;font-size:14px}input,textarea,select{width:100%;padding:12px;background:#0b0e17;border:1px solid #ffffff20;border-radius:8px;color:#fff;font-size:15px}input:focus,textarea:focus{outline:none;border-color:#8c72f5}button{width:100%;padding:14px;background:#8c72f5;color:white;border:0;border-radius:8px;font-size:16px;font-weight:600;cursor:pointer;margin-top:10px}button:hover{background:#7a62e5}.btn-secondary{background:transparent;border:1px solid #8c72f5;color:#8c72f5;margin-top:8px}.hint{font-size:13px;color:#a5aec0;margin-top:5px}.hint a{color:#8c72f5}.success{text-align:center}.success h2{color:#39ff14}.api-key{background:#0b0e17;padding:15px;border-radius:8px;font-family:monospace;word-break:break-all;margin:15px 0;color:#39ff14}.steps{display:flex;justify-content:center;gap:8px;margin-bottom:25px}.step-dot{width:10px;height:10px;border-radius:50%;background:#333}.step-dot.active{background:#8c72f5}.step-dot.done{background:#39ff14}</style></head><body>
-<div class="setup"><div class="logo"><h1>KoldEmail CRM</h1><p>Let's get you set up</p></div><div class="steps"><div class="step-dot active" id="dot-1"></div><div class="step-dot" id="dot-2"></div><div class="step-dot" id="dot-3"></div></div><div class="card">
-<div class="step active" id="step-1"><h2>Welcome</h2><p style="color:#a5aec0;margin-bottom:20px">Self-hosted CRM for SMS campaigns, conversations, and automation. This takes about a minute.</p><button onclick="showStep(2)">Get Started</button></div>
-<div class="step" id="step-2"><h2>Your Account</h2><div class="form-group"><label>Account name</label><input id="setup-name" placeholder="My Business"></div><div class="form-group"><label>SMS Provider</label><select id="setup-provider"><option value="twilio">Twilio</option><option value="sendivo">Sendivo</option><option value="webhook">Generic Webhook</option><option value="none">Skip for now</option></select></div><button onclick="showStep(3)">Next</button></div>
-<div class="step" id="step-3"><h2>Twilio Credentials</h2><div id="twilio-fields"><div class="form-group"><label>Account SID</label><input id="setup-twilio-sid" placeholder="ACxxxxxxxxxxxxxxxxxxxxxxxx"><div class="hint">Found in your <a href="https://console.twilio.com" target="_blank">Twilio Console</a></div></div><div class="form-group"><label>Auth Token</label><input id="setup-twilio-token" type="password" placeholder="Your auth token"></div><div class="form-group"><label>Phone Number</label><input id="setup-twilio-phone" placeholder="+15551234567"></div></div><div id="sendivo-fields" style="display:none"><div class="form-group"><label>Sendivo API Key</label><input id="setup-sendivo-key" placeholder="Your Sendivo API key"></div></div><div id="webhook-fields" style="display:none"><div class="form-group"><label>Webhook URL</label><input id="setup-webhook-url" placeholder="https://your-sms-service.com/send"></div></div><button onclick="finishSetup()">Finish Setup</button><button class="btn-secondary" onclick="showStep(2)">Back</button></div>
-<div class="step success" id="step-done"><h2>You're all set!</h2><p style="color:#a5aec0;margin-bottom:15px">Your API key (save this):</p><div class="api-key" id="api-key-display"></div><button onclick="location.reload()">Open Dashboard</button></div>
-</div></div>
-<script>
-let currentStep=1;
-function showStep(n){document.querySelectorAll('.step').forEach(el=>el.classList.remove('active'));document.getElementById('step-'+n).classList.add('active');document.querySelectorAll('.step-dot').forEach((el,i)=>{el.classList.remove('active','done');if(i+1<n)el.classList.add('done');if(i+1===n)el.classList.add('active')});currentStep=n;const p=document.getElementById('setup-provider').value;document.getElementById('twilio-fields').style.display=p==='twilio'?'block':'none';document.getElementById('sendivo-fields').style.display=p==='sendivo'?'block':'none';document.getElementById('webhook-fields').style.display=p==='webhook'?'block':'none'}
-document.getElementById('setup-provider').addEventListener('change',()=>{const p=document.getElementById('setup-provider').value;document.getElementById('twilio-fields').style.display=p==='twilio'?'block':'none';document.getElementById('sendivo-fields').style.display=p==='sendivo'?'block':'none';document.getElementById('webhook-fields').style.display=p==='webhook'?'block':'none'});
-async function finishSetup(){const name=document.getElementById('setup-name').value.trim();if(!name){alert('Enter an account name');return}const provider=document.getElementById('setup-provider').value;const body={name};if(provider==='twilio'){body.twilio_sid=document.getElementById('setup-twilio-sid').value;body.twilio_token=document.getElementById('setup-twilio-token').value;body.twilio_phone=document.getElementById('setup-twilio-phone').value}else if(provider==='sendivo'){body.sendivo_key=document.getElementById('setup-sendivo-key').value}else if(provider==='webhook'){body.sms_webhook_url=document.getElementById('setup-webhook-url').value}const r=await fetch('/api/setup',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});const d=await r.json();if(d.api_key){document.getElementById('api-key-display').textContent=d.api_key;document.querySelectorAll('.step').forEach(el=>el.classList.remove('active'));document.getElementById('step-done').classList.add('active');document.querySelectorAll('.step-dot').forEach(el=>el.classList.add('done'))}else{alert(d.error||'Setup failed')}}
-</script></body></html>'''
-
-@app.get('/setup')
-def setup_page():
-    if not needs_setup(): return redirect('/dashboard')
-    return render_template_string(SETUP_HTML)
-
-@app.post('/api/setup')
-def setup_api():
-    if not needs_setup(): return jsonify({'error': 'Already set up'}), 400
-    d = request.json or {}
-    name = d.get('name', '').strip()
-    if not name: return jsonify({'error': 'Name required'}), 400
-    api_key = 'ok_' + secrets.token_urlsafe(24)
-    c = db()
-    c.execute('INSERT INTO accounts(name, api_key, twilio_sid, twilio_token, twilio_phone, sendivo_key, sendivo_base, sms_webhook_url, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)', (name, api_key, d.get('twilio_sid',''), d.get('twilio_token',''), d.get('twilio_phone',''), d.get('sendivo_key',''), d.get('sendivo_base',''), d.get('sms_webhook_url',''), now_iso()))
-    c.commit(); c.close()
-    session['api_key'] = api_key
-    return jsonify({'ok': True, 'api_key': api_key}), 201
-
-# --- Login Page ---
+<style>*{box-sizing:border-box;margin:0;padding:0}body{font-family:system-ui,-apple-system,sans-serif;background:#0a0c12;color:#e4e7ef;min-height:100vh;display:flex;align-items:center;justify-content:center}.setup{max-width:480px;width:100%;padding:20px}.logo{text-align:center;margin-bottom:30px}.logo h1{color:#8c72f5;font-size:36px}.logo p{color:#a5aec0;margin-top:5px}.card{background:#121622;border:1px solid #ffffff17;border-radius:16px;padding:30px}.form-group{margin-bottom:16px}label{display:block;margin-bottom:6px;color:#a5aec0;font-size:14px}input{width:100%;padding:12px;background:#0b0e17;border:1px solid #ffffff20;border-radius:8px;color:#fff;font-size:15px}button{width:100%;padding:14px;background:#8c72f5;color:white;border:0;border-radius:8px;font-size:16px;font-weight:600;cursor:pointer;margin-top:10px}.err{color:#ef4444;margin-bottom:10px;display:none}</style></head><body>
+<div class="setup"><div class="logo"><h1>KoldEmail CRM</h1><p>Create the first admin account</p></div><div class="card"><div class="err" id="err"></div>
+<div class="form-group"><label>Business name</label><input id="name" placeholder="My Business"></div>
+<div class="form-group"><label>Your email (used to sign in)</label><input id="email" type="email" placeholder="you@example.com"></div>
+<button onclick="go()">Create account</button></div></div>
+<script>async function go(){const name=document.getElementById('name').value.trim(),email=document.getElementById('email').value.trim();const r=await fetch('/api/setup',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name,email})});const d=await r.json();if(d.ok){location.href='/login?email='+encodeURIComponent(email)}else{const e=document.getElementById('err');e.textContent=d.error||'Setup failed';e.style.display='block'}}</script></body></html>'''
 
 LOGIN_HTML = '''<!DOCTYPE html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>KoldEmail CRM — Login</title>
-<style>*{box-sizing:border-box;margin:0;padding:0}body{font-family:system-ui,-apple-system,sans-serif;background:#0a0c12;color:#e4e7ef;min-height:100vh;display:flex;align-items:center;justify-content:center}.login{max-width:400px;width:100%;padding:20px}.logo{text-align:center;margin-bottom:30px}.logo h1{color:#8c72f5;font-size:32px}.logo p{color:#a5aec0;margin-top:5px}.card{background:#121622;border:1px solid #ffffff17;border-radius:16px;padding:30px}.card h2{color:#8c72f5;margin-bottom:20px;font-size:20px}.form-group{margin-bottom:16px}label{display:block;margin-bottom:6px;color:#a5aec0;font-size:14px}input{width:100%;padding:12px;background:#0b0e17;border:1px solid #ffffff20;border-radius:8px;color:#fff;font-size:15px}input:focus{outline:none;border-color:#8c72f5}button{width:100%;padding:14px;background:#8c72f5;color:white;border:0;border-radius:8px;font-size:16px;font-weight:600;cursor:pointer;margin-top:10px}button:hover{background:#7a62e5}.hint{font-size:13px;color:#a5aec0;margin-top:15px;text-align:center}.hint a{color:#8c72f5}.error{background:#ef444420;border:1px solid #ef4444;color:#ef4444;padding:10px;border-radius:8px;margin-bottom:15px;display:none}.success{background:#39ff1420;border:1px solid #39ff14;color:#39ff14;padding:10px;border-radius:8px;margin-bottom:15px;display:none}.code-input{letter-spacing:8px;text-align:center;font-size:24px;font-family:monospace}</style></head><body>
-<div class="login"><div class="logo"><h1>KoldEmail CRM</h1><p id="subtitle">Sign in to your account</p></div><div class="card"><div class="error" id="error"></div><div class="success" id="success"></div><div id="email-step"><h2>Enter your email</h2><div class="form-group"><label>Email address</label><input id="email" type="email" placeholder="you@example.com" autofocus></div><button onclick="sendCode()">Send Login Code</button><p class="hint">No password needed. We'll email you a code.</p></div><div id="code-step" style="display:none"><h2>Enter the code</h2><div class="form-group"><label>6-digit code from your email</label><input id="code" class="code-input" maxlength="6" placeholder="000000" autofocus></div><button onclick="verifyCode()">Verify & Sign In</button><p class="hint"><a href="#" onclick="showEmailStep();return false">Use a different email</a></p></div><p class="hint" style="margin-top:20px">Don't have an account? <a href="#" onclick="showRegister();return false">Create one</a></p></div></div>
+<style>*{box-sizing:border-box;margin:0;padding:0}body{font-family:system-ui,-apple-system,sans-serif;background:#0a0c12;color:#e4e7ef;min-height:100vh;display:flex;align-items:center;justify-content:center}.login{max-width:400px;width:100%;padding:20px}.logo{text-align:center;margin-bottom:30px}.logo h1{color:#8c72f5;font-size:32px}.logo p{color:#a5aec0;margin-top:5px}.card{background:#121622;border:1px solid #ffffff17;border-radius:16px;padding:30px}.card h2{color:#8c72f5;margin-bottom:20px;font-size:20px}.form-group{margin-bottom:16px}label{display:block;margin-bottom:6px;color:#a5aec0;font-size:14px}input{width:100%;padding:12px;background:#0b0e17;border:1px solid #ffffff20;border-radius:8px;color:#fff;font-size:15px}input:focus{outline:none;border-color:#8c72f5}button{width:100%;padding:14px;background:#8c72f5;color:white;border:0;border-radius:8px;font-size:16px;font-weight:600;cursor:pointer;margin-top:10px}button:disabled{opacity:.6}.hint{font-size:13px;color:#a5aec0;margin-top:15px;text-align:center}.hint a{color:#8c72f5}.msg{padding:10px;border-radius:8px;margin-bottom:15px;display:none}.error{background:#ef444420;border:1px solid #ef4444;color:#ef4444}.success{background:#39ff1420;border:1px solid #39ff14;color:#39ff14}.code-input{letter-spacing:8px;text-align:center;font-size:24px;font-family:monospace}</style></head><body>
+<div class="login"><div class="logo"><h1>KoldEmail CRM</h1><p id="subtitle">Sign in to your account</p></div><div class="card"><div class="msg" id="msg"></div>
+<div id="email-step"><h2>Enter your email</h2><div class="form-group"><label>Email address</label><input id="email" type="email" placeholder="you@example.com" autofocus></div><button id="email-btn" onclick="sendCode()">Send Login Code</button><p class="hint">No password needed. We'll email you a 6-digit code.</p></div>
+<div id="code-step" style="display:none"><h2>Enter the code</h2><div class="form-group"><label>6-digit code from your email</label><input id="code" class="code-input" maxlength="6" inputmode="numeric" autocomplete="one-time-code" placeholder="000000"></div><button onclick="verifyCode()">Verify &amp; Sign In</button><p class="hint"><a href="#" onclick="showEmailStep();return false">Use a different email</a> · <a href="#" onclick="sendCode();return false">Resend code</a></p></div>
+{% if allow_signup %}<p class="hint" id="toggle" style="margin-top:20px">Don't have an account? <a href="#" onclick="showRegister();return false">Create one</a></p>{% endif %}</div></div>
 <script>
-let currentEmail='';function showError(m){document.getElementById('error').textContent=m;document.getElementById('error').style.display='block';document.getElementById('success').style.display='none'}function showSuccess(m){document.getElementById('success').textContent=m;document.getElementById('success').style.display='block';document.getElementById('error').style.display='none'}function showEmailStep(){document.getElementById('email-step').style.display='block';document.getElementById('code-step').style.display='none'}function showRegister(){document.getElementById('subtitle').textContent='Create your account';document.querySelector('#email-step h2').textContent='Enter your email';document.querySelector('#email-step button').textContent='Create Account';document.querySelector('#email-step button').onclick=register;document.querySelector('.hint:last-child').innerHTML='Already have an account? <a href="#" onclick="showLogin();return false">Sign in</a>'}function showLogin(){location.reload()}
-async function sendCode(){const email=document.getElementById('email').value.trim();if(!email){showError('Enter your email');return}currentEmail=email;const r=await fetch('/api/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email})});const d=await r.json();if(d.ok){showSuccess('Check your email for a 6-digit code');document.getElementById('email-step').style.display='none';document.getElementById('code-step').style.display='block'}else{showError(d.error||'Failed to send code')}}
-async function register(){const email=document.getElementById('email').value.trim();if(!email){showError('Enter your email');return}currentEmail=email;const r=await fetch('/api/auth/register',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email,name:email.split('@')[0]})});const d=await r.json();if(d.ok){showSuccess('Account created! Check your email for a login code');document.getElementById('email-step').style.display='none';document.getElementById('code-step').style.display='block'}else{showError(d.error||'Registration failed')}}
-async function verifyCode(){const code=document.getElementById('code').value.trim();if(!code){showError('Enter the code');return}const r=await fetch('/api/auth/verify',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email:currentEmail,code})});const d=await r.json();if(d.ok){sessionStorage.setItem('koldemail_api_key',d.api_key);location.href='/dashboard'}else{showError(d.error||'Invalid code')}}
+let mode='login';
+function show(m,ok){const e=document.getElementById('msg');e.textContent=m;e.className='msg '+(ok?'success':'error');e.style.display='block'}
+function showEmailStep(){document.getElementById('email-step').style.display='block';document.getElementById('code-step').style.display='none'}
+function showRegister(){mode='register';document.getElementById('subtitle').textContent='Create your account';document.getElementById('email-btn').textContent='Create Account';document.getElementById('toggle').innerHTML='Already have an account? <a href="/login">Sign in</a>'}
+async function post(u,b){const r=await fetch(u,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)});return r.json()}
+async function sendCode(){const email=document.getElementById('email').value.trim();if(!email){show('Enter your email');return}const btn=document.getElementById('email-btn');btn.disabled=true;const d=await post(mode==='register'?'/api/auth/register':'/api/auth/login',{email,name:email.split('@')[0]});btn.disabled=false;if(d.ok){show('Check your email for a 6-digit code',true);document.getElementById('email-step').style.display='none';document.getElementById('code-step').style.display='block';document.getElementById('code').focus();mode='login'}else{show(d.error||'Failed to send code')}}
+async function verifyCode(){const email=document.getElementById('email').value.trim(),code=document.getElementById('code').value.trim();if(!code){show('Enter the code');return}const d=await post('/api/auth/verify',{email,code});if(d.ok){location.href='/dashboard'}else{show(d.error||'Invalid code')}}
 document.getElementById('email').addEventListener('keydown',e=>{if(e.key==='Enter')sendCode()});document.getElementById('code').addEventListener('keydown',e=>{if(e.key==='Enter')verifyCode()});
+const pre=new URLSearchParams(location.search).get('email');if(pre)document.getElementById('email').value=pre;
 </script></body></html>'''
+
+
+@app.get('/setup')
+def setup_page():
+    if not needs_setup():
+        return redirect('/dashboard')
+    return render_template_string(SETUP_HTML)
+
+
+@app.post('/api/setup')
+def setup_api():
+    if not needs_setup():
+        return err('Already set up')
+    d = req_json()
+    name = str(d.get('name', '')).strip()
+    email = str(d.get('email', '')).strip().lower()
+    if not name:
+        return err('Name required')
+    if not EMAIL_RE.match(email):
+        return err('Valid email required')
+    c = db()
+    aid = c.execute('INSERT INTO accounts(name, api_key, created_at) VALUES (?, ?, ?)', (name, 'ok_' + secrets.token_urlsafe(24), now_iso())).lastrowid
+    c.execute('INSERT OR IGNORE INTO users(account_id, email, name, is_admin, created_at) VALUES (?, ?, ?, 1, ?)', (aid, email, email.split('@')[0], now_iso()))
+    c.commit()
+    c.close()
+    return jsonify({'ok': True}), 201
+
 
 @app.get('/login')
 def login_page():
-    return render_template_string(LOGIN_HTML)
+    return render_template_string(LOGIN_HTML, allow_signup=ALLOW_SIGNUP)
 
-# --- Email Auth ---
+
+@app.get('/logout')
+def logout():
+    session.clear()
+    return redirect('/login')
+
+# --- Email auth ---
+
+
+def issue_login_code(c, email):
+    recent = c.execute('SELECT COUNT(*) FROM login_codes WHERE email=? AND created_at>?', (email, to_iso(now_dt() - timedelta(minutes=15)))).fetchone()[0]
+    if recent >= 5:
+        return None
+    code = generate_code()
+    c.execute('INSERT INTO login_codes(email, code, expires_at, created_at) VALUES (?, ?, ?, ?)', (email, code, to_iso(now_dt() + timedelta(minutes=10)), now_iso()))
+    c.commit()
+    return code
+
 
 @app.post('/api/auth/register')
 def auth_register():
-    d = request.json or {}
-    email = d.get('email', '').strip().lower()
-    name = d.get('name', '').strip()
-    if not email or '@' not in email: return jsonify({'error': 'Valid email required'}), 400
+    if not ALLOW_SIGNUP:
+        return err('Sign-ups are disabled. Ask an admin to invite you.', 403)
+    d = req_json()
+    email = str(d.get('email', '')).strip().lower()
+    name = str(d.get('name', '')).strip()
+    if not EMAIL_RE.match(email):
+        return err('Valid email required')
     c = db()
-    user = c.execute('SELECT * FROM users WHERE email=?', (email,)).fetchone()
-    if user: c.close(); return jsonify({'error': 'Email already registered. Try logging in.'}), 409
-    api_key = 'ok_' + secrets.token_urlsafe(24)
-    c.execute('INSERT INTO accounts(name, api_key, created_at) VALUES (?, ?, ?)', (name or email.split('@')[0], api_key, now_iso()))
-    account_id = c.execute('SELECT last_insert_rowid()').fetchone()[0]
-    c.execute('INSERT INTO users(account_id, email, name, is_admin, created_at) VALUES (?, ?, ?, 1, ?)', (account_id, email, name, now_iso()))
+    if c.execute('SELECT 1 FROM users WHERE email=?', (email,)).fetchone():
+        c.close()
+        return err('Email already registered. Try logging in.', 409)
+    aid = c.execute('INSERT INTO accounts(name, api_key, created_at) VALUES (?, ?, ?)', (name or email.split('@')[0], 'ok_' + secrets.token_urlsafe(24), now_iso())).lastrowid
+    c.execute('INSERT INTO users(account_id, email, name, is_admin, created_at) VALUES (?, ?, ?, 1, ?)', (aid, email, name, now_iso()))
     c.commit()
-    code = generate_code()
-    expires = (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat()
-    c.execute('INSERT INTO login_codes(email, code, expires_at, created_at) VALUES (?, ?, ?, ?)', (email, code, expires, now_iso()))
-    c.commit(); c.close()
-    send_email(email, 'Your KoldEmail CRM login code', f'Your code is: {code}\n\nExpires in 10 minutes.')
+    code = issue_login_code(c, email)
+    c.close()
+    if not send_email(email, 'Your KoldEmail CRM login code', f'Your code is: {code}\n\nExpires in 10 minutes.'):
+        return err('Account created, but the login email could not be sent. Try "Sign in" again shortly.', 502)
     return jsonify({'ok': True, 'message': 'Check your email for a login code'}), 201
+
 
 @app.post('/api/auth/login')
 def auth_login():
-    d = request.json or {}
-    email = d.get('email', '').strip().lower()
-    if not email or '@' not in email: return jsonify({'error': 'Valid email required'}), 400
+    email = str(req_json().get('email', '')).strip().lower()
+    if not EMAIL_RE.match(email):
+        return err('Valid email required')
     c = db()
     user = c.execute('SELECT * FROM users WHERE email=? AND active=1', (email,)).fetchone()
-    if not user: c.close(); return jsonify({'error': 'Email not found. Register first.'}), 404
-    code = generate_code()
-    expires = (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat()
-    c.execute('INSERT INTO login_codes(email, code, expires_at, created_at) VALUES (?, ?, ?, ?)', (email, code, expires, now_iso()))
-    c.commit(); c.close()
-    send_email(email, 'Your KoldEmail CRM login code', f'Your code is: {code}\n\nExpires in 10 minutes.')
+    if not user:
+        c.close()
+        return err('Email not found. Register first.', 404)
+    code = issue_login_code(c, email)
+    c.close()
+    if not code:
+        return err('Too many codes requested. Wait 15 minutes and try again.', 429)
+    if not send_email(email, 'Your KoldEmail CRM login code', f'Your code is: {code}\n\nExpires in 10 minutes.'):
+        return err('Could not send the login email. Try again shortly.', 502)
     return jsonify({'ok': True, 'message': 'Check your email for a login code'})
+
 
 @app.post('/api/auth/verify')
 def auth_verify():
-    d = request.json or {}
-    email = d.get('email', '').strip().lower()
-    code = d.get('code', '').strip()
-    if not email or not code: return jsonify({'error': 'Email and code required'}), 400
+    d = req_json()
+    email = str(d.get('email', '')).strip().lower()
+    code = re.sub(r'\D', '', str(d.get('code', '')))
+    if not email or not code:
+        return err('Email and code required')
     c = db()
-    row = c.execute('SELECT * FROM login_codes WHERE email=? AND code=? AND used=0 AND expires_at > ? ORDER BY created_at DESC LIMIT 1', (email, code, now_iso())).fetchone()
-    if not row: c.close(); return jsonify({'error': 'Invalid or expired code'}), 401
-    c.execute('UPDATE login_codes SET used=1 WHERE id=?', (row['id'],))
-    user = c.execute('SELECT u.*, a.api_key FROM users u JOIN accounts a ON a.id=u.account_id WHERE u.email=? AND u.active=1', (email,)).fetchone()
-    c.commit(); c.close()
-    if not user: return jsonify({'error': 'User not found'}), 404
-    session['api_key'] = user['api_key']; session['user_email'] = email
-    return jsonify({'ok': True, 'api_key': user['api_key'], 'email': email})
+    row = c.execute('SELECT * FROM login_codes WHERE email=? AND used=0 AND expires_at>? ORDER BY id DESC LIMIT 1', (email, now_iso())).fetchone()
+    if not row or (row['attempts'] or 0) >= 5:
+        c.close()
+        return err('Invalid or expired code. Request a new one.', 401)
+    if not hmac.compare_digest(row['code'], code):
+        c.execute('UPDATE login_codes SET attempts=COALESCE(attempts,0)+1 WHERE id=?', (row['id'],))
+        c.commit()
+        c.close()
+        return err('Invalid code', 401)
+    c.execute('UPDATE login_codes SET used=1 WHERE email=? AND used=0', (email,))
+    user = c.execute('SELECT u.* FROM users u JOIN accounts a ON a.id=u.account_id WHERE u.email=? AND u.active=1 AND a.active=1', (email,)).fetchone()
+    if user:
+        c.execute('UPDATE users SET last_login_at=? WHERE id=?', (now_iso(), user['id']))
+    c.commit()
+    c.close()
+    if not user:
+        return err('User not found', 404)
+    session.clear()
+    session.permanent = True
+    session['user_id'] = user['id']
+    session['account_id'] = user['account_id']
+    session['user_email'] = email
+    return jsonify({'ok': True, 'email': email})
 
-# --- Dashboard ---
+# --- Dashboard shell ---
+
 
 @app.get('/dashboard')
 @require_auth
 def dashboard():
-    import pathlib
-    template_path = pathlib.Path(__file__).parent / 'templates' / 'dashboard.html'
-    return render_template_string(template_path.read_text(encoding='utf-8'))
+    html = (BASE_DIR / 'templates' / 'dashboard.html').read_text(encoding='utf-8')
+    try:
+        v = int(max((BASE_DIR / 'static' / f).stat().st_mtime for f in ('app.js', 'app.css')))
+    except OSError:
+        v = 0
+    resp = Response(html.replace('{{VERSION}}', str(v)), mimetype='text/html')
+    resp.headers['Cache-Control'] = 'no-store'
+    return resp
+
 
 @app.get('/')
 def index():
-    if needs_setup(): return redirect('/setup')
-    if not get_account(): return redirect('/login')
+    if needs_setup():
+        return redirect('/setup')
+    if not get_account():
+        return redirect('/login')
     return redirect('/dashboard')
 
-# --- Sub-Accounts ---
+
+@app.get('/health')
+def health():
+    return jsonify({'ok': True, 'service': 'koldemail', 'time': now_iso()})
+
+# --- Accounts / sub-accounts ---
+
+
+def acct_brief(a):
+    return {'id': a['id'], 'name': a['name'], 'twilio_phone': a['twilio_phone'], 'parent_account_id': a['parent_account_id']}
+
 
 @app.get('/api/accounts')
 @require_auth
 def list_accounts():
-    """List all accounts the current user has access to (own + sub-accounts)."""
     c = db()
-    # Get current account
-    acct = g.account
-    # Get sub-accounts
-    subs = c.execute('SELECT id, name, twilio_phone, active, created_at FROM accounts WHERE parent_account_id=? AND active=1 ORDER BY name', (acct['id'],)).fetchall()
+    ids = accessible_account_ids(c, g.home_id)
+    rows = c.execute(f"SELECT * FROM accounts WHERE id IN ({','.join('?' * len(ids))}) AND active=1 ORDER BY (id!=?), name", ids + [g.home_id]).fetchall()
     c.close()
-    return jsonify({'current': {'id': acct['id'], 'name': acct['name'], 'twilio_phone': acct['twilio_phone']}, 'sub_accounts': [dict(s) for s in subs]})
+    home = next((acct_brief(r) for r in rows if r['id'] == g.home_id), None)
+    subs = [dict(acct_brief(r), created_at=r['created_at'], active=r['active']) for r in rows if r['id'] != g.home_id]
+    return jsonify({'current': acct_brief(g.account), 'home': home, 'sub_accounts': subs})
+
 
 @app.post('/api/accounts')
 @require_auth
 def create_sub_account():
-    """Create a sub-account under the current account."""
-    d = request.json or {}
-    name = d.get('name', '').strip()
-    if not name: return jsonify({'error': 'Name required'}), 400
-    api_key = 'ok_' + secrets.token_urlsafe(24)
+    d = req_json()
+    name = str(d.get('name', '')).strip()
+    if not name:
+        return err('Name required')
+    phone = ''
+    if d.get('twilio_phone'):
+        phone = normalize_phone(d['twilio_phone'])
+        if not phone:
+            return err('Invalid Twilio phone number')
     c = db()
-    c.execute('INSERT INTO accounts(name, api_key, parent_account_id, twilio_sid, twilio_token, twilio_phone, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
-              (name, api_key, g.account['id'], d.get('twilio_sid',''), d.get('twilio_token',''), d.get('twilio_phone',''), now_iso()))
+    home = c.execute('SELECT * FROM accounts WHERE id=?', (g.home_id,)).fetchone()
+    if home['parent_account_id']:
+        c.close()
+        return err('Sub-accounts can only be created from the main (agency) account', 403)
+    aid = c.execute('INSERT INTO accounts(name, api_key, parent_account_id, twilio_sid, twilio_token, twilio_phone, timezone, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+                    (name, 'ok_' + secrets.token_urlsafe(24), g.home_id, str(d.get('twilio_sid', '')).strip(), str(d.get('twilio_token', '')).strip(), phone,
+                     home['timezone'] or 'America/New_York', now_iso())).lastrowid
     c.commit()
-    acct = c.execute('SELECT * FROM accounts WHERE api_key=?', (api_key,)).fetchone()
+    acct = c.execute('SELECT * FROM accounts WHERE id=?', (aid,)).fetchone()
     c.close()
-    return jsonify({'account': dict(acct)}), 201
+    return jsonify({'account': acct_brief(acct)}), 201
+
 
 @app.patch('/api/accounts/<int:account_id>')
 @require_auth
 def update_sub_account(account_id):
-    """Update a sub-account's settings."""
-    d = request.json or {}
+    d = req_json()
     c = db()
-    # Verify this is a sub-account of the current account
-    sub = c.execute('SELECT * FROM accounts WHERE id=? AND parent_account_id=?', (account_id, g.account['id'])).fetchone()
-    if not sub: c.close(); return jsonify({'error': 'Not found'}), 404
-    allowed = ['name', 'twilio_sid', 'twilio_token', 'twilio_phone', 'sendivo_key', 'sendivo_base', 'sms_webhook_url', 'auto_reply', 'auto_reply_enabled', 'active']
-    updates = []
-    vals = []
-    for k in allowed:
+    sub = c.execute('SELECT * FROM accounts WHERE id=? AND parent_account_id=?', (account_id, g.home_id)).fetchone()
+    if not sub:
+        c.close()
+        return err('Not found', 404)
+    sets, vals = [], []
+    for k in ['name', 'twilio_sid', 'twilio_token', 'twilio_phone', 'sendivo_key', 'sendivo_base', 'sms_webhook_url', 'auto_reply', 'auto_reply_enabled', 'active']:
         if k in d:
-            updates.append(f'{k}=?')
-            vals.append(d[k])
-    if not updates: return jsonify({'error': 'No valid fields'}), 400
-    vals.append(account_id)
-    c.execute(f'UPDATE accounts SET {",".join(updates)} WHERE id=?', vals)
+            sets.append(f'{k}=?')
+            vals.append(normalize_phone(d[k]) if k == 'twilio_phone' and d[k] else d[k])
+    if not sets:
+        c.close()
+        return err('No valid fields')
+    c.execute(f"UPDATE accounts SET {','.join(sets)} WHERE id=?", vals + [account_id])
     c.commit()
     acct = c.execute('SELECT * FROM accounts WHERE id=?', (account_id,)).fetchone()
     c.close()
-    return jsonify({'account': dict(acct)})
+    return jsonify({'account': acct_brief(acct)})
+
 
 @app.post('/api/accounts/<int:account_id>/switch')
 @require_auth
 def switch_account(account_id):
-    """Switch to a sub-account."""
+    if not g.user:
+        return err('Account switching requires a signed-in user (not an API key)')
     c = db()
-    sub = c.execute('SELECT * FROM accounts WHERE id=? AND parent_account_id=? AND active=1', (account_id, g.account['id'])).fetchone()
-    if not sub: c.close(); return jsonify({'error': 'Not found'}), 404
+    acct = c.execute('SELECT * FROM accounts WHERE id=? AND active=1', (account_id,)).fetchone() if account_id in accessible_account_ids(c, g.home_id) else None
     c.close()
-    session['api_key'] = sub['api_key']
-    return jsonify({'ok': True, 'account': {'id': sub['id'], 'name': sub['name']}})
+    if not acct:
+        return err('Not found', 404)
+    session['account_id'] = account_id
+    return jsonify({'ok': True, 'account': {'id': acct['id'], 'name': acct['name']}})
+
 
 @app.post('/api/accounts/switch-back')
 @require_auth
 def switch_back():
-    """Switch back to the parent account."""
-    c = db()
-    # Find the parent account
-    parent = c.execute('SELECT * FROM accounts WHERE id=(SELECT parent_account_id FROM accounts WHERE api_key=?)', (session.get('api_key'),)).fetchone()
-    if not parent:
-        # Already on parent
-        c.close()
-        return jsonify({'ok': True, 'account': {'id': g.account['id'], 'name': g.account['name']}})
-    c.close()
-    session['api_key'] = parent['api_key']
-    return jsonify({'ok': True, 'account': {'id': parent['id'], 'name': parent['name']}})
+    session['account_id'] = g.home_id
+    return jsonify({'ok': True, 'account': {'id': g.home_id}})
 
-# --- User Management ---
+# --- Users ---
+
 
 @app.get('/api/users')
 @require_auth
 def list_users():
     c = db()
-    rows = c.execute('SELECT u.*, a.name as account_name FROM users u JOIN accounts a ON a.id=u.account_id WHERE u.account_id=? OR u.account_id IN (SELECT id FROM accounts WHERE parent_account_id=?) ORDER BY u.created_at', (g.account['id'], g.account['id'])).fetchall()
+    ids = accessible_account_ids(c, g.home_id)
+    rows = c.execute(f"SELECT u.id, u.email, u.name, u.is_admin, u.account_id, u.created_at, u.last_login_at, a.name AS account_name FROM users u JOIN accounts a ON a.id=u.account_id "
+                     f"WHERE u.active=1 AND u.account_id IN ({','.join('?' * len(ids))}) ORDER BY u.created_at", ids).fetchall()
     c.close()
-    return jsonify({'users': [dict(r) for r in rows]})
+    return jsonify({'users': [dict(r) for r in rows], 'me': g.user['id'] if g.user else None})
+
 
 @app.post('/api/users')
 @require_auth
 def invite_user():
-    d = request.json or {}
-    email = d.get('email', '').strip().lower()
-    name = d.get('name', '').strip()
-    account_id = d.get('account_id', g.account['id'])
-    if not email or '@' not in email: return jsonify({'error': 'Valid email required'}), 400
+    d = req_json()
+    email = str(d.get('email', '')).strip().lower()
+    name = str(d.get('name', '')).strip()
+    try:
+        account_id = int(d.get('account_id') or g.account['id'])
+    except (TypeError, ValueError):
+        return err('Bad account_id')
+    if not EMAIL_RE.match(email):
+        return err('Valid email required')
     c = db()
-    # Check if user already exists
+    if account_id not in accessible_account_ids(c, g.home_id):
+        c.close()
+        return err('Account not found', 404)
     existing = c.execute('SELECT * FROM users WHERE email=?', (email,)).fetchone()
-    if existing: c.close(); return jsonify({'error': 'User already exists'}), 409
-    # Verify the account belongs to this user
-    acct = c.execute('SELECT * FROM accounts WHERE id=? AND (id=? OR parent_account_id=?)', (account_id, g.account['id'], g.account['id'])).fetchone()
-    if not acct: c.close(); return jsonify({'error': 'Account not found'}), 404
-    c.execute('INSERT INTO users(account_id, email, name, is_admin, created_at) VALUES (?, ?, ?, ?, ?)', (account_id, email, name, d.get('is_admin', 0), now_iso()))
+    if existing and existing['active']:
+        c.close()
+        return err('A user with that email already exists', 409)
+    if existing:
+        c.execute('UPDATE users SET account_id=?, name=?, is_admin=?, active=1 WHERE id=?', (account_id, name, 1 if d.get('is_admin') else 0, existing['id']))
+    else:
+        c.execute('INSERT INTO users(account_id, email, name, is_admin, created_at) VALUES (?, ?, ?, ?, ?)', (account_id, email, name, 1 if d.get('is_admin') else 0, now_iso()))
     c.commit()
-    # Send login code
-    code = generate_code()
-    expires = (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat()
-    c.execute('INSERT INTO login_codes(email, code, expires_at, created_at) VALUES (?, ?, ?, ?)', (email, code, expires, now_iso()))
-    c.commit(); c.close()
-    send_email(email, 'You\'ve been invited to KoldEmail CRM', f'You\'ve been invited to join KoldEmail CRM.\n\nYour login code is: {code}\n\nExpires in 10 minutes.\n\nGo to {os.environ.get("BASE_URL", "https://app.koldemail.com")} to sign in.')
-    return jsonify({'ok': True, 'message': 'User invited'}), 201
+    c.close()
+    sent = send_email(email, "You've been invited to KoldEmail CRM",
+                      f"You've been invited to join KoldEmail CRM.\n\nSign in at {base_url()}/login?email={email}\nEnter your email and we'll send you a 6-digit code.")
+    return jsonify({'ok': True, 'email_sent': sent}), 201
+
 
 @app.delete('/api/users/<int:user_id>')
 @require_auth
 def remove_user(user_id):
     c = db()
-    user = c.execute('SELECT * FROM users WHERE id=? AND account_id=?', (user_id, g.account['id'])).fetchone()
-    if not user: c.close(); return jsonify({'error': 'Not found'}), 404
+    ids = accessible_account_ids(c, g.home_id)
+    user = c.execute(f"SELECT * FROM users WHERE id=? AND account_id IN ({','.join('?' * len(ids))})", [user_id] + ids).fetchone()
+    if not user:
+        c.close()
+        return err('Not found', 404)
+    if g.user and user['id'] == g.user['id']:
+        c.close()
+        return err("You can't remove yourself")
     c.execute('UPDATE users SET active=0 WHERE id=?', (user_id,))
-    c.commit(); c.close()
+    c.commit()
+    c.close()
     return jsonify({'ok': True})
 
-# --- Account Info ---
+# --- Me / settings ---
+
+
+def mask(v):
+    v = v or ''
+    return ('•' * 8 + v[-4:]) if len(v) > 4 else ('•' * len(v))
+
 
 @app.get('/api/me')
 @require_auth
 def me():
     a = g.account
-    return jsonify({'id': a['id'], 'name': a['name'], 'twilio_phone': a['twilio_phone'], 'auto_reply_enabled': bool(a['auto_reply_enabled']), 'ai_enabled': bool(a['ai_enabled'])})
+    return jsonify({'id': a['id'], 'name': a['name'], 'twilio_phone': a['twilio_phone'], 'auto_reply_enabled': bool(a['auto_reply_enabled']),
+                    'ai_enabled': bool(a['ai_enabled']), 'is_home': a['id'] == g.home_id, 'home_id': g.home_id, 'timezone': a['timezone'],
+                    'user': {'id': g.user['id'], 'email': g.user['email'], 'name': g.user['name']} if g.user else None})
 
-# --- Contacts API ---
 
-@app.get('/api/contacts')
+@app.get('/api/settings')
 @require_auth
-def list_contacts():
-    c = db()
-    q = request.args.get('q', '')
-    tag = request.args.get('tag', '')
-    source = request.args.get('source', '')
-    dnd = request.args.get('dnd', '')
-    sql = 'SELECT * FROM contacts WHERE account_id=?'
-    params = [g.account['id']]
-    if q:
-        sql += ' AND (name LIKE ? OR phone LIKE ? OR email LIKE ?)'
-        params.extend([f'%{q}%', f'%{q}%', f'%{q}%'])
-    if tag:
-        sql += ' AND tags LIKE ?'
-        params.append(f'%{tag}%')
-    if source:
-        sql += ' AND source = ?'
-        params.append(source)
-    if dnd != '':
-        sql += ' AND dnd = ?'
-        params.append(int(dnd))
-    sql += ' ORDER BY created_at DESC LIMIT 500'
-    rows = c.execute(sql, params).fetchall()
-    # Get tags for each contact
-    result = []
-    for r in rows:
-        tags = c.execute('SELECT t.name, t.color FROM tags t JOIN contact_tags ct ON ct.tag_id=t.id WHERE ct.contact_id=?', (r['id'],)).fetchall()
-        result.append({**dict(r), 'tag_list': [dict(t) for t in tags]})
-    c.close()
-    return jsonify({'contacts': result})
+def get_settings():
+    a = g.account
+    provider = 'twilio' if (a['twilio_sid'] and a['twilio_token'] and a['twilio_phone']) else ('sendivo' if a['sendivo_key'] else ('webhook' if a['sms_webhook_url'] else ''))
+    return jsonify({
+        'name': a['name'], 'business_email': a['business_email'], 'business_phone': a['business_phone'], 'business_address': a['business_address'],
+        'business_website': a['business_website'], 'timezone': a['timezone'] or 'America/New_York',
+        'twilio_sid': a['twilio_sid'], 'twilio_token_set': bool(a['twilio_token']), 'twilio_token_masked': mask(a['twilio_token']), 'twilio_phone': a['twilio_phone'],
+        'sendivo_key_set': bool(a['sendivo_key']), 'sendivo_base': a['sendivo_base'], 'sms_webhook_url': a['sms_webhook_url'],
+        'auto_reply': a['auto_reply'], 'auto_reply_enabled': bool(a['auto_reply_enabled']),
+        'ai_provider': a['ai_provider'] or 'openai', 'ai_key_set': bool(a['ai_key']), 'ai_key_masked': mask(a['ai_key']), 'ai_model': a['ai_model'],
+        'ai_prompt': a['ai_prompt'], 'ai_enabled': bool(a['ai_enabled']),
+        'api_key': a['api_key'], 'inbound_sms_webhook': base_url() + '/webhooks/sms/twilio',
+        'generic_inbound_webhook': base_url() + '/webhooks/sms/inbound/' + a['api_key'], 'sms_provider': provider,
+    })
 
-@app.post('/api/contacts')
-@require_auth
-def create_contact():
-    d = request.json or request.form
-    name = d.get('name', '').strip()
-    phone = normalize_phone(d.get('phone', ''))
-    email = d.get('email', '').strip()
-    source = d.get('source', 'manual')
-    tags = d.get('tags', '')
-    notes = d.get('notes', '')
-    custom_fields = json.dumps(d.get('custom_fields', {}))
+
+SETTINGS_FIELDS = ['name', 'business_email', 'business_phone', 'business_address', 'business_website', 'timezone', 'twilio_sid', 'twilio_token', 'twilio_phone',
+                   'sendivo_key', 'sendivo_base', 'sms_webhook_url', 'auto_reply', 'auto_reply_enabled', 'ai_provider', 'ai_key', 'ai_model', 'ai_prompt', 'ai_enabled']
+SECRET_FIELDS = {'twilio_token', 'sendivo_key', 'ai_key'}
+
+
+def save_settings(d):
+    sets, vals = [], []
+    for k in SETTINGS_FIELDS:
+        if k not in d or d[k] is None:
+            continue
+        v = d[k]
+        if k in SECRET_FIELDS:
+            v = str(v).strip()
+            if v == '' or v.startswith('•'):
+                continue  # blank = keep the stored secret
+            if v == '__clear__':
+                v = ''
+        elif k in ('auto_reply_enabled', 'ai_enabled'):
+            v = 1 if v in (1, True, '1', 'true', 'on') else 0
+        else:
+            v = str(v).strip()
+        if k == 'twilio_phone' and v:
+            p = normalize_phone(v)
+            if not p:
+                raise ValueError('Twilio phone must be a valid number, e.g. +15551234567')
+            v = p
+        if k == 'twilio_sid' and v and not v.startswith('AC'):
+            raise ValueError('Twilio Account SID starts with "AC"')
+        if k == 'business_email' and v and not EMAIL_RE.match(v):
+            raise ValueError('Invalid business email')
+        if k == 'ai_provider' and v not in ('openai', 'anthropic'):
+            raise ValueError('AI provider must be openai or anthropic')
+        if k == 'timezone' and v:
+            try:
+                from zoneinfo import ZoneInfo
+                ZoneInfo(v)
+            except Exception:
+                raise ValueError(f'Unknown timezone: {v}')
+        if k == 'name' and not v:
+            raise ValueError('Business name cannot be empty')
+        sets.append(f'{k}=?')
+        vals.append(v)
+    if not sets:
+        return 0
     c = db()
-    c.execute('INSERT INTO contacts(account_id, name, phone, email, source, tags, notes, custom_fields, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)', (g.account['id'], name, phone, email, source, tags, notes, custom_fields, now_iso()))
+    c.execute(f"UPDATE accounts SET {','.join(sets)} WHERE id=?", vals + [g.account['id']])
     c.commit()
-    cid = c.execute('SELECT last_insert_rowid()').fetchone()[0]
     c.close()
-    trigger_workflows('contact_created', cid, g.account['id'])
-    return jsonify({'id': cid}), 201
+    return len(sets)
 
-@app.patch('/api/contacts/<int:contact_id>')
+
+@app.patch('/api/settings')
 @require_auth
-def update_contact(contact_id):
-    d = request.json or {}
-    allowed = ['name', 'phone', 'email', 'tags', 'notes', 'dnd']
-    updates = []
-    vals = []
-    for k in allowed:
-        if k in d:
-            updates.append(f'{k}=?')
-            vals.append(d[k])
-    if 'custom_fields' in d:
-        updates.append('custom_fields=?')
-        vals.append(json.dumps(d['custom_fields']))
-    if not updates: return jsonify({'error': 'No valid fields'}), 400
-    vals.append(contact_id)
-    vals.append(g.account['id'])
-    c = db()
-    c.execute(f'UPDATE contacts SET {",".join(updates)} WHERE id=? AND account_id=?', vals)
-    c.commit(); c.close()
-    return jsonify({'ok': True})
+def update_settings():
+    try:
+        n = save_settings(req_json())
+    except ValueError as e:
+        return err(str(e))
+    return jsonify({'ok': True, 'updated': n})
 
-@app.delete('/api/contacts/<int:contact_id>')
-@require_auth
-def delete_contact(contact_id):
-    c = db()
-    c.execute('DELETE FROM contacts WHERE id=? AND account_id=?', (contact_id, g.account['id']))
-    c.execute('DELETE FROM contact_tags WHERE contact_id=?', (contact_id,))
-    c.commit(); c.close()
-    return jsonify({'ok': True})
-
-@app.post('/api/contacts/bulk')
-@require_auth
-def bulk_contacts():
-    d = request.json or {}
-    action = d.get('action', '')
-    contact_ids = d.get('contact_ids', [])
-    if not contact_ids: return jsonify({'error': 'No contacts selected'}), 400
-    c = db()
-    if action == 'delete':
-        for cid in contact_ids:
-            c.execute('DELETE FROM contacts WHERE id=? AND account_id=?', (cid, g.account['id']))
-            c.execute('DELETE FROM contact_tags WHERE contact_id=?', (cid,))
-        c.commit(); c.close()
-        return jsonify({'ok': True, 'deleted': len(contact_ids)})
-    if action == 'add_tag':
-        tag_name = d.get('tag', '')
-        if not tag_name: return jsonify({'error': 'Tag required'}), 400
-        tag = c.execute('SELECT * FROM tags WHERE account_id=? AND name=?', (g.account['id'], tag_name)).fetchone()
-        if not tag:
-            c.execute('INSERT INTO tags(account_id, name, created_at) VALUES (?, ?, ?)', (g.account['id'], tag_name, now_iso()))
-            tag = c.execute('SELECT * FROM tags WHERE account_id=? AND name=?', (g.account['id'], tag_name)).fetchone()
-        for cid in contact_ids:
-            c.execute('INSERT OR IGNORE INTO contact_tags(contact_id, tag_id) VALUES (?, ?)', (cid, tag['id']))
-        c.commit(); c.close()
-        return jsonify({'ok': True, 'tagged': len(contact_ids)})
-    if action == 'dnd':
-        dnd = d.get('dnd', 1)
-        for cid in contact_ids:
-            c.execute('UPDATE contacts SET dnd=? WHERE id=? AND account_id=?', (dnd, cid, g.account['id']))
-        c.commit(); c.close()
-        return jsonify({'ok': True, 'updated': len(contact_ids)})
-    c.close()
-    return jsonify({'error': 'Unknown action'}), 400
-
-# --- Tags ---
-
-@app.get('/api/tags')
-@require_auth
-def list_tags():
-    c = db()
-    rows = c.execute('SELECT t.*, COUNT(ct.contact_id) as contact_count FROM tags t LEFT JOIN contact_tags ct ON ct.tag_id=t.id WHERE t.account_id=? GROUP BY t.id ORDER BY t.name', (g.account['id'],)).fetchall()
-    c.close()
-    return jsonify({'tags': [dict(r) for r in rows]})
-
-@app.post('/api/tags')
-@require_auth
-def create_tag():
-    d = request.json or {}
-    name = d.get('name', '').strip()
-    color = d.get('color', '#8c72f5')
-    if not name: return jsonify({'error': 'Name required'}), 400
-    c = db()
-    c.execute('INSERT INTO tags(account_id, name, color, created_at) VALUES (?, ?, ?, ?)', (g.account['id'], name, color, now_iso()))
-    c.commit(); c.close()
-    return jsonify({'ok': True}), 201
-
-# --- Campaigns ---
-
-@app.get('/api/campaigns')
-@require_auth
-def list_campaigns():
-    c = db()
-    rows = c.execute('SELECT * FROM campaigns WHERE account_id=? ORDER BY created_at DESC LIMIT 50', (g.account['id'],)).fetchall()
-    c.close()
-    return jsonify({'campaigns': [dict(r) for r in rows]})
-
-@app.post('/api/campaigns')
-@require_auth
-def create_campaign():
-    d = request.json or {}
-    name = d.get('name', '').strip()
-    message = d.get('message', '').strip()
-    contact_ids = d.get('contact_ids', [])
-    drip_size = d.get('drip_size', 0)
-    drip_interval = d.get('drip_interval', 0)
-    if not name or not message: return jsonify({'error': 'Name and message required'}), 400
-    cid = secrets.token_hex(8)
-    c = db()
-    c.execute('INSERT INTO campaigns(id, account_id, name, message, status, drip_size, drip_interval, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)', (cid, g.account['id'], name, message, 'draft', drip_size, drip_interval, now_iso()))
-    for contact_id in contact_ids:
-        c.execute('INSERT INTO campaign_contacts(campaign_id, contact_id) VALUES (?, ?)', (cid, contact_id))
-    c.commit(); c.close()
-    return jsonify({'id': cid}), 201
-
-@app.post('/api/campaigns/<campaign_id>/send')
-@require_auth
-def send_campaign(campaign_id):
-    sms = get_sms_provider(g.account)
-    if not sms: return jsonify({'error': 'No SMS provider configured'}), 503
-    c = db()
-    camp = c.execute('SELECT * FROM campaigns WHERE id=? AND account_id=?', (campaign_id, g.account['id'])).fetchone()
-    if not camp: c.close(); return jsonify({'error': 'Not found'}), 404
-    rows = c.execute('SELECT cc.*, ct.phone, ct.name, ct.dnd FROM campaign_contacts cc JOIN contacts ct ON ct.id=cc.contact_id WHERE cc.campaign_id=? AND cc.status=? AND ct.dnd=0', (campaign_id, 'pending')).fetchall()
-    sent = 0
-    drip_size = camp['drip_size'] or 0
-    drip_interval = camp['drip_interval'] or 0
-    for i, row in enumerate(rows):
-        try:
-            if row['phone']:
-                msg = camp['message'].replace('{name}', row['name'] or 'there').replace('{first_name}', (row['name'] or 'there').split()[0])
-                sms.send(row['phone'], msg)
-                c.execute('UPDATE campaign_contacts SET status=?, sent_at=? WHERE id=?', ('sent', now_iso(), row['id']))
-                sent += 1
-                # Drip mode
-                if drip_size and drip_interval and (i + 1) % drip_size == 0 and i + 1 < len(rows):
-                    time.sleep(drip_interval * 60)
-        except Exception as e:
-            c.execute('UPDATE campaign_contacts SET status=? WHERE id=?', (f'failed: {e}', row['id']))
-    c.execute('UPDATE campaigns SET status=?, sent_count=? WHERE id=?', ('sent', sent, campaign_id))
-    c.commit(); c.close()
-    return jsonify({'sent': sent})
-
-# --- Conversations ---
-
-@app.get('/api/conversations')
-@require_auth
-def list_conversations():
-    c = db()
-    rows = c.execute('SELECT cv.*, ct.name, ct.phone FROM conversations cv JOIN contacts ct ON ct.id=cv.contact_id WHERE cv.account_id=? ORDER BY cv.last_at DESC LIMIT 100', (g.account['id'],)).fetchall()
-    c.close()
-    return jsonify({'conversations': [dict(r) for r in rows]})
-
-@app.get('/api/conversations/<int:conv_id>')
-@require_auth
-def get_conversation(conv_id):
-    c = db()
-    conv = c.execute('SELECT cv.*, ct.name, ct.phone FROM conversations cv JOIN contacts ct ON ct.id=cv.contact_id WHERE cv.id=? AND cv.account_id=?', (conv_id, g.account['id'])).fetchone()
-    if not conv: c.close(); return jsonify({'error': 'Not found'}), 404
-    msgs = c.execute('SELECT * FROM messages WHERE conversation_id=? ORDER BY sent_at', (conv_id,)).fetchall()
-    c.execute('UPDATE conversations SET unread=0 WHERE id=?', (conv_id,))
-    c.commit(); c.close()
-    return jsonify({'conversation': dict(conv), 'messages': [dict(m) for m in msgs]})
-
-@app.post('/api/conversations/<int:conv_id>/reply')
-@require_auth
-def reply_conversation(conv_id):
-    body = (request.json or {}).get('body', '').strip()
-    if not body: return jsonify({'error': 'Body required'}), 400
-    c = db()
-    conv = c.execute('SELECT cv.*, ct.phone FROM conversations cv JOIN contacts ct ON ct.id=cv.contact_id WHERE cv.id=? AND cv.account_id=?', (conv_id, g.account['id'])).fetchone()
-    if not conv: c.close(); return jsonify({'error': 'Not found'}), 404
-    sms = get_sms_provider(g.account)
-    if sms and conv['phone']:
-        sms.send(conv['phone'], body)
-    c.execute('INSERT INTO messages(conversation_id, direction, body, sent_at) VALUES (?, ?, ?, ?)', (conv_id, 'outbound', body, now_iso()))
-    c.execute('UPDATE conversations SET last_message=?, last_direction=?, last_at=? WHERE id=?', (body, 'outbound', now_iso(), conv_id))
-    c.commit(); c.close()
-    return jsonify({'ok': True})
-
-# --- Forms ---
-
-@app.get('/api/forms')
-@require_auth
-def list_forms():
-    c = db()
-    rows = c.execute('SELECT * FROM forms WHERE account_id=? ORDER BY created_at DESC', (g.account['id'],)).fetchall()
-    c.close()
-    base = os.environ.get('BASE_URL', request.host_url.rstrip('/'))
-    return jsonify({'forms': [{**dict(r), 'url': f'{base}/api/forms/{r["form_key"]}/submit'} for r in rows]})
-
-@app.post('/api/forms')
-@require_auth
-def create_form():
-    d = request.json or {}
-    name = d.get('name', '').strip()
-    if not name: return jsonify({'error': 'Name required'}), 400
-    form_key = secrets.token_urlsafe(8)
-    c = db()
-    c.execute('INSERT INTO forms(account_id, form_key, name, auto_reply, auto_reply_enabled, created_at) VALUES (?, ?, ?, ?, ?, ?)', (g.account['id'], form_key, name, d.get('auto_reply', ''), 1 if d.get('auto_reply') else 0, now_iso()))
-    c.commit(); c.close()
-    base = os.environ.get('BASE_URL', request.host_url.rstrip('/'))
-    return jsonify({'form_key': form_key, 'url': f'{base}/api/forms/{form_key}/submit'}), 201
-
-@app.post('/api/forms/<form_key>/submit')
-def form_submit(form_key):
-    c = db()
-    form = c.execute('SELECT f.*, a.auto_reply as acct_auto_reply, a.auto_reply_enabled as acct_auto_reply_enabled FROM forms f JOIN accounts a ON a.id=f.account_id WHERE f.form_key=?', (form_key,)).fetchone()
-    if not form: c.close(); return jsonify({'error': 'Form not found'}), 404
-    account_id = form['account_id']
-    d = request.json or request.form
-    name = d.get('name', d.get('full_name', '')).strip()
-    phone = normalize_phone(d.get('phone', d.get('phone_number', '')))
-    email = d.get('email', d.get('email_address', '')).strip()
-    message = d.get('message', d.get('body', '')).strip()
-    source = f'form:{form_key}'
-    c.execute('INSERT INTO contacts(account_id, name, phone, email, source, created_at) VALUES (?, ?, ?, ?, ?, ?)', (account_id, name, phone, email, source, now_iso()))
-    contact_id = c.execute('SELECT last_insert_rowid()').fetchone()[0]
-    if message:
-        conv = get_or_create_conversation(c, account_id, contact_id)
-        c.execute('UPDATE conversations SET last_message=?, last_direction=?, last_at=?, unread=1 WHERE id=?', (message, 'inbound', now_iso(), conv['id']))
-        c.execute('INSERT INTO messages(conversation_id, direction, body, sent_at) VALUES (?, ?, ?, ?)', (conv['id'], 'inbound', message, now_iso()))
-    c.commit()
-    auto_reply = form['auto_reply'] or form['acct_auto_reply']
-    auto_reply_enabled = form['auto_reply_enabled'] or form['acct_auto_reply_enabled']
-    if auto_reply and auto_reply_enabled and phone:
-        acct = c.execute('SELECT * FROM accounts WHERE id=?', (account_id,)).fetchone()
-        sms = get_sms_provider(acct)
-        if sms:
-            try: sms.send(phone, auto_reply)
-            except Exception: pass
-    c.close()
-    trigger_workflows('form_submitted', contact_id, account_id, {'form_key': form_key})
-    if request.headers.get('Content-Type', '').startswith('application/json'):
-        return jsonify({'ok': True, 'contact_id': contact_id})
-    return redirect(d.get('redirect', '/'))
-
-# --- Workflows ---
-
-@app.get('/api/workflows')
-@require_auth
-def list_workflows():
-    c = db()
-    rows = c.execute('SELECT w.*, COUNT(DISTINCT we.id) as enrollment_count FROM workflows w LEFT JOIN workflow_enrollments we ON we.workflow_id=w.id WHERE w.account_id=? GROUP BY w.id ORDER BY w.created_at DESC', (g.account['id'],)).fetchall()
-    c.close()
-    return jsonify({'workflows': [dict(r) for r in rows]})
-
-@app.post('/api/workflows')
-@require_auth
-def create_workflow():
-    d = request.json or {}
-    name = d.get('name', '').strip()
-    trigger_type = d.get('trigger_type', '')
-    trigger_config = json.dumps(d.get('trigger_config', {}))
-    steps = json.dumps(d.get('steps', []))
-    if not name or not trigger_type: return jsonify({'error': 'Name and trigger required'}), 400
-    wid = secrets.token_hex(8)
-    c = db()
-    c.execute('INSERT INTO workflows(id, account_id, name, trigger_type, trigger_config, steps, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)', (wid, g.account['id'], name, trigger_type, trigger_config, steps, 'draft', now_iso()))
-    c.commit(); c.close()
-    return jsonify({'id': wid}), 201
-
-@app.patch('/api/workflows/<workflow_id>')
-@require_auth
-def update_workflow(workflow_id):
-    d = request.json or {}
-    allowed = ['name', 'trigger_type', 'trigger_config', 'steps', 'status']
-    updates = []
-    vals = []
-    for k in allowed:
-        if k in d:
-            updates.append(f'{k}=?')
-            vals.append(json.dumps(d[k]) if k in ('trigger_config', 'steps') else d[k])
-    if not updates: return jsonify({'error': 'No valid fields'}), 400
-    vals.append(workflow_id)
-    vals.append(g.account['id'])
-    c = db()
-    c.execute(f'UPDATE workflows SET {",".join(updates)} WHERE id=? AND account_id=?', vals)
-    c.commit(); c.close()
-    return jsonify({'ok': True})
-
-@app.get('/api/workflows/<workflow_id>/logs')
-@require_auth
-def workflow_logs(workflow_id):
-    c = db()
-    rows = c.execute('SELECT wl.*, we.contact_id, ct.name as contact_name FROM workflow_logs wl JOIN workflow_enrollments we ON we.id=wl.enrollment_id JOIN contacts ct ON ct.id=we.contact_id WHERE we.workflow_id=? ORDER BY wl.executed_at DESC LIMIT 100', (workflow_id,)).fetchall()
-    c.close()
-    return jsonify({'logs': [dict(r) for r in rows]})
-
-# --- AI Settings ---
 
 @app.patch('/api/settings/ai')
 @require_auth
 def update_ai_settings():
-    d = request.json or {}
-    allowed = ['ai_provider', 'ai_key', 'ai_model', 'ai_prompt', 'ai_enabled']
-    updates = []
-    vals = []
-    for k in allowed:
-        if k in d:
-            updates.append(f'{k}=?')
-            vals.append(d[k])
-    if not updates: return jsonify({'error': 'No valid fields'}), 400
-    vals.append(g.account['id'])
-    c = db()
-    c.execute(f'UPDATE accounts SET {",".join(updates)} WHERE id=?', vals)
-    c.commit(); c.close()
+    # Legacy endpoint; accepts the same fields as PATCH /api/settings.
+    try:
+        save_settings(req_json())
+    except ValueError as e:
+        return err(str(e))
     return jsonify({'ok': True})
 
-# --- Smart Lists ---
 
-@app.get('/api/smart-lists')
+@app.post('/api/settings/test-sms')
 @require_auth
-def list_smart_lists():
+def test_sms():
+    to = normalize_phone(req_json().get('to', ''))
+    if not to:
+        return err('Enter a valid phone number')
+    sms = get_sms_provider(g.account)
+    if not sms:
+        return err(NO_PROVIDER)
+    try:
+        ok, e = sms.send(to, f"Test message from {g.account['name']} via KoldEmail CRM")
+    except Exception as ex:
+        ok, e = False, str(ex)
+    return jsonify({'ok': True}) if ok else err(e or 'Send failed', 502)
+
+
+@app.get('/api/stats')
+@require_auth
+def stats():
+    aid = g.account['id']
     c = db()
-    rows = c.execute('SELECT * FROM smart_lists WHERE account_id=? ORDER BY created_at DESC', (g.account['id'],)).fetchall()
-    result = []
-    for r in rows:
-        filters = json.loads(r['filters'])
-        # Count matching contacts
-        sql = 'SELECT COUNT(*) FROM contacts WHERE account_id=?'
-        params = [g.account['id']]
-        if filters.get('q'):
-            sql += ' AND (name LIKE ? OR phone LIKE ? OR email LIKE ?)'
-            params.extend([f"%{filters['q']}%"]*3)
-        if filters.get('tag'):
-            sql += ' AND tags LIKE ?'
-            params.append(f"%{filters['tag']}%")
-        if filters.get('source'):
-            sql += ' AND source = ?'
-            params.append(filters['source'])
-        if filters.get('dnd') is not None:
-            sql += ' AND dnd = ?'
-            params.append(filters['dnd'])
-        count = c.execute(sql, params).fetchone()[0]
-        result.append({**dict(r), 'contact_count': count})
+    week = to_iso(now_dt() - timedelta(days=7))
+
+    def one(sql, p):
+        return c.execute(sql, p).fetchone()[0]
+    out = {
+        'contacts': one('SELECT COUNT(*) FROM contacts WHERE account_id=?', (aid,)),
+        'contacts_7d': one('SELECT COUNT(*) FROM contacts WHERE account_id=? AND created_at>=?', (aid, week)),
+        'conversations': one('SELECT COUNT(*) FROM conversations WHERE account_id=?', (aid,)),
+        'unread': one('SELECT COUNT(*) FROM conversations WHERE account_id=? AND unread>0', (aid,)),
+        'sent_7d': one("SELECT COUNT(*) FROM messages m JOIN conversations cv ON cv.id=m.conversation_id WHERE cv.account_id=? AND m.direction='outbound' AND m.sent_at>=? AND COALESCE(m.status,'')!='failed'", (aid, week)),
+        'received_7d': one("SELECT COUNT(*) FROM messages m JOIN conversations cv ON cv.id=m.conversation_id WHERE cv.account_id=? AND m.direction='inbound' AND m.sent_at>=?", (aid, week)),
+        'campaigns_active': one("SELECT COUNT(*) FROM campaigns WHERE account_id=? AND status IN ('sending','scheduled')", (aid,)),
+        'workflows_live': one("SELECT COUNT(*) FROM workflows WHERE account_id=? AND status='published'", (aid,)),
+        'tasks_open': one('SELECT COUNT(*) FROM tasks WHERE account_id=? AND done=0', (aid,)),
+        'dnd': one('SELECT COUNT(*) FROM contacts WHERE account_id=? AND dnd=1', (aid,)),
+    }
+    out['recent'] = [dict(r) for r in c.execute('SELECT a.*, ct.name AS contact_name, ct.phone AS contact_phone FROM activity_log a JOIN contacts ct ON ct.id=a.contact_id WHERE a.account_id=? ORDER BY a.id DESC LIMIT 15', (aid,))]
+    out['tasks'] = [dict(r) for r in c.execute("SELECT t.*, ct.name AS contact_name, ct.phone AS contact_phone FROM tasks t JOIN contacts ct ON ct.id=t.contact_id WHERE t.account_id=? AND t.done=0 ORDER BY (t.due_at=''), t.due_at LIMIT 10", (aid,))]
     c.close()
-    return jsonify({'smart_lists': result})
+    return jsonify(out)
 
-@app.post('/api/smart-lists')
+# --- Field catalog / merge fields ---
+
+
+@app.get('/api/fields')
 @require_auth
-def create_smart_list():
-    d = request.json or {}
-    name = d.get('name', '').strip()
-    filters = json.dumps(d.get('filters', {}))
-    if not name: return jsonify({'error': 'Name required'}), 400
-    sid = secrets.token_hex(8)
+def list_fields():
+    """Every field usable in filters, table columns, imports and workflow conditions."""
     c = db()
-    c.execute('INSERT INTO smart_lists(id, account_id, name, filters, created_at) VALUES (?, ?, ?, ?, ?)', (sid, g.account['id'], name, filters, now_iso()))
-    c.commit(); c.close()
-    return jsonify({'id': sid}), 201
-
-@app.delete('/api/smart-lists/<list_id>')
-@require_auth
-def delete_smart_list(list_id):
-    c = db()
-    c.execute('DELETE FROM smart_lists WHERE id=? AND account_id=?', (list_id, g.account['id']))
-    c.commit(); c.close()
-    return jsonify({'ok': True})
-
-# --- Templates ---
-
-@app.get('/api/templates')
-@require_auth
-def list_templates():
-    c = db()
-    rows = c.execute('SELECT * FROM templates WHERE account_id=? ORDER BY created_at DESC', (g.account['id'],)).fetchall()
+    cfs = [dict(r, options=jloads(r['options'], [])) for r in get_cf_defs(c, g.account['id'])]
     c.close()
-    return jsonify({'templates': [dict(r) for r in rows]})
+    std = [{'key': k, 'label': l, 'type': t, 'group': 'Contact'} for k, l, t in STD_FIELDS]
+    sysf = [{'key': 'tags', 'label': 'Tags', 'type': 'tags', 'group': 'Contact'},
+            {'key': 'dnd', 'label': 'DND (Do Not Disturb)', 'type': 'bool', 'group': 'Contact'},
+            {'key': 'replied', 'label': 'Has Replied (SMS)', 'type': 'bool', 'group': 'Activity'}]
+    sysf += [{'key': k, 'label': l, 'type': 'date', 'group': 'Activity'} for k, l in SYSTEM_DATE_FIELDS.items()]
+    custom = [{'key': 'cf.' + r['field_key'], 'label': r['label'], 'type': r['field_type'], 'options': r['options'], 'group': 'Custom Fields'} for r in cfs]
+    return jsonify({'fields': std + sysf + custom, 'custom_fields': cfs, 'operators': FILTER_OPERATORS, 'cf_types': CF_TYPES})
 
-@app.post('/api/templates')
-@require_auth
-def create_template():
-    d = request.json or {}
-    name = d.get('name', '').strip()
-    body = d.get('body', '').strip()
-    if not name or not body: return jsonify({'error': 'Name and body required'}), 400
-    c = db()
-    c.execute('INSERT INTO templates(account_id, name, body, created_at) VALUES (?, ?, ?, ?)', (g.account['id'], name, body, now_iso()))
-    c.commit(); c.close()
-    return jsonify({'ok': True}), 201
 
-@app.delete('/api/templates/<int:template_id>')
+@app.get('/api/merge-fields')
 @require_auth
-def delete_template(template_id):
+def merge_fields():
     c = db()
-    c.execute('DELETE FROM templates WHERE id=? AND account_id=?', (template_id, g.account['id']))
-    c.commit(); c.close()
+    groups = merge_field_catalog(c, g.account['id'])
+    c.close()
+    return jsonify({'groups': groups})
+
+
+def sms_segments(text):
+    if any(ord(ch) > 127 for ch in text):
+        return 1 if len(text) <= 70 else -(-len(text) // 67)
+    return 1 if len(text) <= 160 else -(-len(text) // 153)
+
+
+@app.post('/api/merge-fields/preview')
+@require_auth
+def merge_preview():
+    d = req_json()
+    text = str(d.get('text', ''))
+    c = db()
+    contact = None
+    if d.get('contact_id'):
+        contact = c.execute('SELECT * FROM contacts WHERE id=? AND account_id=?', (d['contact_id'], g.account['id'])).fetchone()
+    if contact is None:
+        contact = c.execute("SELECT * FROM contacts WHERE account_id=? AND COALESCE(first_name,'')!='' ORDER BY id DESC LIMIT 1", (g.account['id'],)).fetchone()
+    ctx = build_merge_context(c, g.account, contact, g.user)
+    c.close()
+    rendered = render_merge(text, ctx)
+    return jsonify({'rendered': rendered, 'contact_name': (contact['name'] or contact['phone']) if contact else '', 'chars': len(rendered), 'segments': sms_segments(rendered)})
+
+# --- Custom fields ---
+
+
+@app.get('/api/custom-fields')
+@require_auth
+def list_custom_fields():
+    c = db()
+    rows = [dict(r, options=jloads(r['options'], [])) for r in get_cf_defs(c, g.account['id'])]
+    c.close()
+    return jsonify({'custom_fields': rows, 'types': CF_TYPES})
+
+
+def _opts(v):
+    if isinstance(v, str):
+        return [o.strip() for o in v.split(',') if o.strip()]
+    return [str(o).strip() for o in (v or []) if str(o).strip()]
+
+
+@app.post('/api/custom-fields')
+@require_auth
+def create_custom_field():
+    d = req_json()
+    t = d.get('field_type') or d.get('type') or 'text'
+    if t not in CF_TYPES:
+        return err(f'Type must be one of: {", ".join(CF_TYPES)}')
+    c = db()
+    try:
+        key = create_cf_def(c, g.account['id'], d.get('label', ''), t, _opts(d.get('options')))
+    except ValueError as e:
+        c.close()
+        return err(str(e))
+    c.commit()
+    row = c.execute('SELECT * FROM custom_field_defs WHERE account_id=? AND field_key=?', (g.account['id'], key)).fetchone()
+    c.close()
+    return jsonify({'custom_field': dict(row, options=jloads(row['options'], []))}), 201
+
+
+@app.patch('/api/custom-fields/<int:fid>')
+@require_auth
+def update_custom_field(fid):
+    d = req_json()
+    c = db()
+    row = c.execute('SELECT * FROM custom_field_defs WHERE id=? AND account_id=?', (fid, g.account['id'])).fetchone()
+    if not row:
+        c.close()
+        return err('Not found', 404)
+    label = str(d.get('label', row['label'])).strip() or row['label']
+    t = d.get('field_type', row['field_type'])
+    if t not in CF_TYPES:
+        c.close()
+        return err('Bad type')
+    opts = _opts(d['options']) if 'options' in d else jloads(row['options'], [])
+    c.execute('UPDATE custom_field_defs SET label=?, field_type=?, options=?, position=? WHERE id=?', (label, t, json.dumps(opts), int(d.get('position', row['position']) or 0), fid))
+    c.commit()
+    c.close()
     return jsonify({'ok': True})
 
-# --- Contact Detail ---
+
+@app.delete('/api/custom-fields/<int:fid>')
+@require_auth
+def delete_custom_field(fid):
+    c = db()
+    row = c.execute('SELECT * FROM custom_field_defs WHERE id=? AND account_id=?', (fid, g.account['id'])).fetchone()
+    if not row:
+        c.close()
+        return err('Not found', 404)
+    c.execute('UPDATE contacts SET custom_fields=json_remove(custom_fields, ?) WHERE account_id=? AND json_valid(custom_fields)', (f'$."{row["field_key"]}"', g.account['id']))
+    c.execute('DELETE FROM custom_field_defs WHERE id=?', (fid,))
+    c.commit()
+    c.close()
+    return jsonify({'ok': True})
+
+# --- Contacts ---
+
+SORTABLE = set(STD_KEYS) | set(SYSTEM_DATE_FIELDS) | {'id', 'dnd'}
+
+
+@app.get('/api/contacts')
+@require_auth
+def list_contacts():
+    try:
+        conds, match, q = parse_filter_spec(request.args)
+        where, params = build_contact_where(g.account['id'], conds, match, q)
+    except ValueError as e:
+        return err(str(e))
+    try:
+        page = max(1, int(request.args.get('page', 1)))
+        per_page = min(500, max(1, int(request.args.get('per_page', request.args.get('limit', 50)))))
+    except ValueError:
+        page, per_page = 1, 50
+    sort = request.args.get('sort', 'created_at')
+    if sort.startswith('cf.') and CF_KEY_RE.match(sort[3:]):
+        order = field_sql(sort)
+    elif sort in SORTABLE:
+        order = f'contacts.{sort}' if sort in ('id', 'dnd') else f"lower(COALESCE(contacts.{sort},''))"
+    else:
+        order = 'contacts.created_at'
+    direction = 'ASC' if request.args.get('dir', 'desc').lower() == 'asc' else 'DESC'
+    c = db()
+    total = c.execute(f'SELECT COUNT(*) FROM contacts WHERE {where}', params).fetchone()[0]
+    rows = c.execute(f'SELECT contacts.* FROM contacts WHERE {where} ORDER BY {order} {direction}, contacts.id {direction} LIMIT ? OFFSET ?',
+                     params + [per_page, (page - 1) * per_page]).fetchall()
+    tmap = contact_tag_map(c, [r['id'] for r in rows])
+    c.close()
+    return jsonify({'contacts': [contact_dict(r, tmap[r['id']]) for r in rows], 'total': total, 'page': page, 'per_page': per_page})
+
+
+def apply_contact_payload(c, account_id, d, existing=None):
+    """Shared create/update validation. Returns (cols, custom, tags or None)."""
+    cols, _ = contact_columns(d, existing, strict=True)
+    if 'dnd' in d:
+        cols['dnd'] = 1 if d['dnd'] in (1, True, '1', 'true', 'on') else 0
+    custom = clean_custom_values(c, account_id, d.get('custom_fields') or {})
+    tags = split_tags(d['tags']) if 'tags' in d else None
+    return cols, custom, tags
+
+
+@app.post('/api/contacts')
+@require_auth
+def create_contact():
+    d = request.get_json(silent=True) or request.form.to_dict()
+    aid = g.account['id']
+    c = db()
+    try:
+        cols, custom, tags = apply_contact_payload(c, aid, d)
+    except ValueError as e:
+        c.close()
+        return err(str(e))
+    if not (cols.get('phone') or cols.get('email') or cols.get('name')):
+        c.close()
+        return err('Enter at least a name, phone or email')
+    dup = find_duplicate(c, aid, cols.get('phone'), cols.get('email'))
+    if dup and not d.get('allow_duplicate'):
+        c.close()
+        return jsonify({'error': 'A contact with this phone or email already exists', 'duplicate_id': dup['id']}), 409
+    cid = insert_contact(c, aid, cols, custom)
+    log_activity(c, cid, aid, 'created', 'Contact created')
+    added = add_tags(c, aid, cid, tags) if tags else []
+    note = d.get('notes')
+    if isinstance(note, str) and note.strip():
+        c.execute('INSERT INTO notes(contact_id, account_id, body, created_at) VALUES (?, ?, ?, ?)', (cid, aid, note.strip(), now_iso()))
+    c.commit()
+    c.close()
+    trigger_workflows('contact_created', cid, aid)
+    for t in added:
+        trigger_workflows('tag_added', cid, aid, {'tag': t})
+    return jsonify({'id': cid}), 201
+
 
 @app.get('/api/contacts/<int:contact_id>')
 @require_auth
 def get_contact(contact_id):
     c = db()
     contact = c.execute('SELECT * FROM contacts WHERE id=? AND account_id=?', (contact_id, g.account['id'])).fetchone()
-    if not contact: c.close(); return jsonify({'error': 'Not found'}), 404
-    tags = c.execute('SELECT t.* FROM tags t JOIN contact_tags ct ON ct.tag_id=t.id WHERE ct.contact_id=?', (contact_id,)).fetchall()
-    notes = c.execute('SELECT * FROM notes WHERE contact_id=? ORDER BY created_at DESC', (contact_id,)).fetchall()
-    tasks = c.execute('SELECT * FROM tasks WHERE contact_id=? AND done=0 ORDER BY due_at', (contact_id,)).fetchall()
-    activity = c.execute('SELECT * FROM activity_log WHERE contact_id=? ORDER BY created_at DESC LIMIT 50', (contact_id,)).fetchall()
+    if not contact:
+        c.close()
+        return err('Not found', 404)
+    tags = contact_tag_map(c, [contact_id])[contact_id]
+    notes = c.execute('SELECT * FROM notes WHERE contact_id=? ORDER BY created_at DESC, id DESC', (contact_id,)).fetchall()
+    tasks = c.execute("SELECT * FROM tasks WHERE contact_id=? ORDER BY done, (due_at=''), due_at", (contact_id,)).fetchall()
+    activity = c.execute('SELECT * FROM activity_log WHERE contact_id=? ORDER BY id DESC LIMIT 100', (contact_id,)).fetchall()
     conv = c.execute('SELECT * FROM conversations WHERE contact_id=? AND account_id=?', (contact_id, g.account['id'])).fetchone()
-    messages = []
-    if conv:
-        messages = c.execute('SELECT * FROM messages WHERE conversation_id=? ORDER BY sent_at', (conv['id'],)).fetchall()
+    messages = c.execute('SELECT * FROM messages WHERE conversation_id=? ORDER BY sent_at, id', (conv['id'],)).fetchall() if conv else []
+    if conv and conv['unread']:
+        c.execute('UPDATE conversations SET unread=0 WHERE id=?', (conv['id'],))
+        c.commit()
+    workflows = c.execute('SELECT we.*, w.name AS workflow_name FROM workflow_enrollments we JOIN workflows w ON w.id=we.workflow_id WHERE we.contact_id=? ORDER BY we.id DESC LIMIT 20', (contact_id,)).fetchall()
     c.close()
-    return jsonify({
-        'contact': dict(contact),
-        'tags': [dict(t) for t in tags],
-        'notes': [dict(n) for n in notes],
-        'tasks': [dict(t) for t in tasks],
-        'activity': [dict(a) for a in activity],
-        'messages': [dict(m) for m in messages]
-    })
+    return jsonify({'contact': contact_dict(contact, tags), 'tags': tags, 'notes': [dict(n) for n in notes], 'tasks': [dict(t) for t in tasks],
+                    'activity': [dict(a) for a in activity], 'messages': [dict(m) for m in messages], 'conversation_id': conv['id'] if conv else None,
+                    'workflows': [dict(w) for w in workflows]})
+
+
+@app.patch('/api/contacts/<int:contact_id>')
+@require_auth
+def update_contact(contact_id):
+    d = req_json()
+    aid = g.account['id']
+    c = db()
+    contact = c.execute('SELECT * FROM contacts WHERE id=? AND account_id=?', (contact_id, aid)).fetchone()
+    if not contact:
+        c.close()
+        return err('Not found', 404)
+    try:
+        cols, custom, tags = apply_contact_payload(c, aid, d, contact)
+    except ValueError as e:
+        c.close()
+        return err(str(e))
+    if cols.get('phone') and cols['phone'] != contact['phone']:
+        dup = c.execute('SELECT id FROM contacts WHERE account_id=? AND phone=? AND id!=?', (aid, cols['phone'], contact_id)).fetchone()
+        if dup:
+            c.close()
+            return jsonify({'error': 'Another contact already has this phone number', 'duplicate_id': dup['id']}), 409
+    update_contact_row(c, contact, cols, custom)
+    added, removed = [], []
+    if tags is not None:
+        current = [t['name'] for t in contact_tag_map(c, [contact_id])[contact_id]]
+        want = {t.lower() for t in tags}
+        removed = remove_tags(c, aid, contact_id, [t for t in current if t.lower() not in want])
+        added = add_tags(c, aid, contact_id, tags)
+    if 'dnd' in cols and cols['dnd'] != contact['dnd']:
+        log_activity(c, contact_id, aid, 'dnd', 'DND ' + ('enabled' if cols['dnd'] else 'disabled'))
+        if not cols['dnd']:
+            c.execute('DELETE FROM blocked_numbers WHERE account_id=? AND phone=?', (aid, contact['phone']))
+    c.commit()
+    c.close()
+    for t in added:
+        trigger_workflows('tag_added', contact_id, aid, {'tag': t})
+    for t in removed:
+        trigger_workflows('tag_removed', contact_id, aid, {'tag': t})
+    return jsonify({'ok': True})
+
+
+@app.delete('/api/contacts/<int:contact_id>')
+@require_auth
+def delete_contact(contact_id):
+    c = db()
+    n = delete_contacts(c, g.account['id'], [contact_id])
+    c.commit()
+    c.close()
+    return jsonify({'ok': True, 'deleted': n}) if n else err('Not found', 404)
+
+
+@app.post('/api/contacts/<int:contact_id>/tags')
+@require_auth
+def contact_add_tags(contact_id):
+    aid = g.account['id']
+    c = db()
+    if not c.execute('SELECT 1 FROM contacts WHERE id=? AND account_id=?', (contact_id, aid)).fetchone():
+        c.close()
+        return err('Not found', 404)
+    added = add_tags(c, aid, contact_id, req_json().get('tags', []))
+    c.commit()
+    c.close()
+    for t in added:
+        trigger_workflows('tag_added', contact_id, aid, {'tag': t})
+    return jsonify({'ok': True, 'added': added})
+
+
+@app.delete('/api/contacts/<int:contact_id>/tags/<path:tag>')
+@require_auth
+def contact_remove_tag(contact_id, tag):
+    aid = g.account['id']
+    c = db()
+    if not c.execute('SELECT 1 FROM contacts WHERE id=? AND account_id=?', (contact_id, aid)).fetchone():
+        c.close()
+        return err('Not found', 404)
+    removed = remove_tags(c, aid, contact_id, [tag])
+    c.commit()
+    c.close()
+    for t in removed:
+        trigger_workflows('tag_removed', contact_id, aid, {'tag': t})
+    return jsonify({'ok': True, 'removed': removed})
+
+
+@app.post('/api/contacts/bulk')
+@require_auth
+def bulk_contacts():
+    d = req_json()
+    action = d.get('action', '')
+    aid = g.account['id']
+    c = db()
+    try:
+        ids = resolve_contact_ids(c, aid, d)
+    except ValueError as e:
+        c.close()
+        return err(str(e))
+    if not ids:
+        c.close()
+        return err('No contacts selected')
+    triggers, result = [], {'ok': True, 'count': len(ids)}
+    if action == 'delete':
+        result['deleted'] = delete_contacts(c, aid, ids)
+    elif action in ('add_tag', 'remove_tag'):
+        names = split_tags(d.get('tags') or d.get('tag') or '')
+        if not names:
+            c.close()
+            return err('Tag required')
+        n = 0
+        for cid in ids:
+            changed = add_tags(c, aid, cid, names) if action == 'add_tag' else remove_tags(c, aid, cid, names)
+            if changed:
+                n += 1
+                triggers += [('tag_added' if action == 'add_tag' else 'tag_removed', cid, {'tag': t}) for t in changed]
+        result['tagged' if action == 'add_tag' else 'untagged'] = n
+    elif action == 'dnd':
+        v = 1 if d.get('dnd', 1) in (1, True, '1', 'true') else 0
+        for i in range(0, len(ids), 500):
+            chunk = ids[i:i + 500]
+            c.execute(f"UPDATE contacts SET dnd=?, updated_at=? WHERE account_id=? AND id IN ({','.join('?' * len(chunk))})", [v, now_iso(), aid] + chunk)
+        for cid in ids:
+            log_activity(c, cid, aid, 'dnd', 'DND ' + ('enabled' if v else 'disabled') + ' (bulk)')
+        result['updated'] = len(ids)
+    elif action == 'update_field':
+        field = str(d.get('field', ''))
+        value = d.get('value', '')
+        key = field[3:] if field.startswith('cf.') else field
+        if key in STD_KEYS:
+            try:
+                contact_columns({key: value}, strict=True)
+            except ValueError as e:
+                c.close()
+                return err(str(e))
+            for cid in ids:
+                row = c.execute('SELECT * FROM contacts WHERE id=?', (cid,)).fetchone()
+                cols, _ = contact_columns({key: value}, row, strict=True)
+                update_contact_row(c, row, cols)
+        else:
+            custom = clean_custom_values(c, aid, {key: value})
+            if not custom:
+                c.close()
+                return err('Unknown field')
+            for cid in ids:
+                update_contact_row(c, c.execute('SELECT * FROM contacts WHERE id=?', (cid,)).fetchone(), {}, custom)
+        result['updated'] = len(ids)
+    elif action == 'add_to_workflow':
+        wf = c.execute('SELECT * FROM workflows WHERE id=? AND account_id=?', (d.get('workflow_id', ''), aid)).fetchone()
+        if not wf:
+            c.close()
+            return err('Workflow not found', 404)
+        if wf['status'] != 'published':
+            c.close()
+            return err('Publish the workflow first')
+        enrolled = [e for e in (enroll_contact(c, wf, cid) for cid in ids) if e]
+        result['enrolled'] = len(enrolled)
+        result['already'] = len(ids) - len(enrolled)
+    else:
+        c.close()
+        return err('Unknown action')
+    c.commit()
+    c.close()
+    for ttype, cid, data in triggers:
+        trigger_workflows(ttype, cid, aid, data, kick=False)
+    return jsonify(result)
+
+# --- Notes / tasks ---
+
+
+def own_contact(c, contact_id):
+    return c.execute('SELECT * FROM contacts WHERE id=? AND account_id=?', (contact_id, g.account['id'])).fetchone()
+
 
 @app.post('/api/contacts/<int:contact_id>/notes')
 @require_auth
 def add_note(contact_id):
-    body = (request.json or {}).get('body', '').strip()
-    if not body: return jsonify({'error': 'Body required'}), 400
+    body = str(req_json().get('body', '')).strip()
+    if not body:
+        return err('Body required')
     c = db()
+    if not own_contact(c, contact_id):
+        c.close()
+        return err('Not found', 404)
     c.execute('INSERT INTO notes(contact_id, account_id, body, created_at) VALUES (?, ?, ?, ?)', (contact_id, g.account['id'], body, now_iso()))
-    log_activity(c, contact_id, g.account['id'], 'note', body[:100])
-    c.commit(); c.close()
+    log_activity(c, contact_id, g.account['id'], 'note', body[:200])
+    c.commit()
+    c.close()
     return jsonify({'ok': True}), 201
+
+
+@app.delete('/api/notes/<int:note_id>')
+@require_auth
+def delete_note(note_id):
+    c = db()
+    c.execute('DELETE FROM notes WHERE id=? AND account_id=?', (note_id, g.account['id']))
+    c.commit()
+    c.close()
+    return jsonify({'ok': True})
+
 
 @app.post('/api/contacts/<int:contact_id>/tasks')
 @require_auth
 def add_task(contact_id):
-    d = request.json or {}
-    title = d.get('title', '').strip()
-    due_at = d.get('due_at', '')
-    if not title: return jsonify({'error': 'Title required'}), 400
+    d = req_json()
+    title = str(d.get('title', '')).strip()
+    if not title:
+        return err('Title required')
     c = db()
-    c.execute('INSERT INTO tasks(contact_id, account_id, title, due_at, created_at) VALUES (?, ?, ?, ?, ?)', (contact_id, g.account['id'], title, due_at, now_iso()))
-    log_activity(c, contact_id, g.account['id'], 'task', title[:100])
-    c.commit(); c.close()
+    if not own_contact(c, contact_id):
+        c.close()
+        return err('Not found', 404)
+    c.execute('INSERT INTO tasks(contact_id, account_id, title, due_at, created_at) VALUES (?, ?, ?, ?, ?)', (contact_id, g.account['id'], title, str(d.get('due_at', '') or ''), now_iso()))
+    log_activity(c, contact_id, g.account['id'], 'task', title[:200])
+    c.commit()
+    c.close()
     return jsonify({'ok': True}), 201
+
 
 @app.post('/api/tasks/<int:task_id>/done')
 @require_auth
 def complete_task(task_id):
+    done = 0 if req_json().get('done') in (0, False, '0') else 1
     c = db()
-    c.execute('UPDATE tasks SET done=1 WHERE id=? AND account_id=?', (task_id, g.account['id']))
-    c.commit(); c.close()
+    c.execute('UPDATE tasks SET done=? WHERE id=? AND account_id=?', (done, task_id, g.account['id']))
+    c.commit()
+    c.close()
     return jsonify({'ok': True})
 
-# --- Activity Log ---
 
-def log_activity(c, contact_id, account_id, type_, detail=''):
-    c.execute('INSERT INTO activity_log(contact_id, account_id, type, detail, created_at) VALUES (?, ?, ?, ?, ?)', (contact_id, account_id, type_, detail, now_iso()))
+@app.delete('/api/tasks/<int:task_id>')
+@require_auth
+def delete_task(task_id):
+    c = db()
+    c.execute('DELETE FROM tasks WHERE id=? AND account_id=?', (task_id, g.account['id']))
+    c.commit()
+    c.close()
+    return jsonify({'ok': True})
 
-# --- CSV Import/Export ---
+# --- Import / export ---
+
 
 @app.get('/api/contacts/export')
 @require_auth
 def export_contacts():
+    aid = g.account['id']
+    try:
+        if request.args.get('ids'):
+            ids = [int(x) for x in request.args['ids'].split(',') if x.strip().isdigit()]
+            where = f"contacts.account_id=? AND contacts.id IN ({','.join('?' * len(ids))})" if ids else 'contacts.account_id=? AND 0'
+            params = [aid] + ids
+        else:
+            conds, match, q = parse_filter_spec(request.args)
+            where, params = build_contact_where(aid, conds, match, q)
+    except ValueError as e:
+        return err(str(e))
     c = db()
-    rows = c.execute('SELECT * FROM contacts WHERE account_id=? ORDER BY created_at DESC', (g.account['id'],)).fetchall()
+    cfs = get_cf_defs(c, aid)
+    rows = c.execute(f'SELECT contacts.* FROM contacts WHERE {where} ORDER BY contacts.created_at DESC', params).fetchall()
+    tmap = contact_tag_map(c, [r['id'] for r in rows])
     c.close()
-    import csv
-    import io
-    output = io.StringIO()
-    writer = csv.writer(output)
-    writer.writerow(['name', 'phone', 'email', 'source', 'tags', 'notes', 'created_at'])
+    out = io.StringIO()
+    out.write('\ufeff')  # Excel-friendly UTF-8
+    w = csv.writer(out)
+    std = [k for k in STD_KEYS if k != 'name']
+    w.writerow(['Contact ID'] + [STD_LABELS[k] for k in std] + ['Full Name', 'Tags', 'DND', 'Date Created', 'Date Updated', 'Last Activity'] + [r['label'] for r in cfs])
     for r in rows:
-        writer.writerow([r['name'], r['phone'], r['email'], r['source'], r['tags'], r['notes'], r['created_at']])
-    return output.getvalue(), 200, {'Content-Type': 'text/csv', 'Content-Disposition': 'attachment; filename=contacts.csv'}
+        cf = jloads(r['custom_fields'], {})
+        w.writerow([r['id']] + [r[k] or '' for k in std] + [r['name'] or '', ', '.join(t['name'] for t in tmap[r['id']]), 'Yes' if r['dnd'] else 'No',
+                                                             r['created_at'] or '', r['updated_at'] or '', r['last_activity_at'] or ''] + [cf.get(d['field_key'], '') for d in cfs])
+    fname = f"contacts-{datetime.now().strftime('%Y%m%d-%H%M')}.csv"
+    return Response(out.getvalue(), mimetype='text/csv', headers={'Content-Disposition': f'attachment; filename={fname}'})
+
+
+@app.post('/api/contacts/import/preview')
+@require_auth
+def import_preview():
+    f = request.files.get('file')
+    if not f or not f.filename:
+        return err('Choose a CSV file')
+    if not f.filename.lower().endswith(('.csv', '.txt', '.tsv')):
+        return err('Upload a .csv file (in Excel or Google Sheets: File → Download → CSV)')
+    text = decode_upload(f.stream.read())
+    delimiter, headers, rows = read_csv_text(text)
+    if not headers:
+        return err('The file is empty')
+    if not rows:
+        return err('The file has a header row but no contacts')
+    job_id = secrets.token_hex(10)
+    with open(os.path.join(IMPORT_DIR, f'{job_id}.csv'), 'w', encoding='utf-8', newline='') as fh:
+        fh.write(text)
+    c = db()
+    c.execute('INSERT INTO import_jobs(id, account_id, filename, delimiter, headers, total_rows, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+              (job_id, g.account['id'], f.filename[:200], delimiter, json.dumps(headers), len(rows), now_iso()))
+    c.commit()
+    mapping = suggest_mapping(headers, get_cf_defs(c, g.account['id']))
+    c.close()
+    samples = {h: [str(r[i]).strip() for r in rows[:8] if i < len(r) and str(r[i]).strip()][:3] for i, h in enumerate(headers)}
+    return jsonify({'import_id': job_id, 'filename': f.filename, 'headers': headers, 'samples': samples, 'total_rows': len(rows), 'suggested_mapping': mapping})
+
+
+@app.post('/api/contacts/import/<job_id>/start')
+@require_auth
+def import_start(job_id):
+    d = req_json()
+    aid = g.account['id']
+    c = db()
+    job = c.execute('SELECT * FROM import_jobs WHERE id=? AND account_id=?', (job_id, aid)).fetchone()
+    if not job:
+        c.close()
+        return err('Import not found — upload the file again', 404)
+    if job['status'] != 'uploaded':
+        c.close()
+        return err('This import was already started')
+    headers = jloads(job['headers'], [])
+    raw_map = d.get('mapping') or {}
+    valid_std = set(STD_KEYS) | {'tags', 'notes', 'dnd'}
+    cf_keys = {r['field_key'] for r in get_cf_defs(c, aid)}
+    mapping, new_fields = {}, []
+    for h in headers:
+        t = str(raw_map.get(h) or '').strip()
+        if t.startswith('new:'):
+            new_fields.append((h, t[4:]))
+            mapping[h] = t
+        elif t in valid_std or (t.startswith('cf:') and t[3:] in cf_keys):
+            mapping[h] = t
+    targets = [t for t in mapping.values() if not t.startswith('new:')]
+    if not any(t in ('phone', 'email') for t in targets):
+        c.close()
+        return err('Map at least one column to Phone or Email')
+    dups = sorted({t for t in targets if targets.count(t) > 1 and t not in ('tags', 'notes')})
+    if dups:
+        c.close()
+        return err('Each field can only be mapped once: ' + ', '.join(dups))
+    for h, spec in new_fields:
+        ftype = 'text'
+        if '|' in spec:
+            spec, ftype = spec.rsplit('|', 1)
+        key = create_cf_def(c, aid, spec.strip() or h, ftype if ftype in CF_TYPES else 'text')
+        mapping[h] = 'cf:' + key
+    mode = d.get('duplicate_mode', 'update')
+    if mode not in ('update', 'skip', 'create'):
+        mode = 'update'
+    opts = {'mapping': mapping, 'tags': split_tags(d.get('tags', [])), 'duplicate_mode': mode,
+            'trigger_workflows': bool(d.get('trigger_workflows')), 'source': str(d.get('source') or 'csv-import')}
+    c.execute("UPDATE import_jobs SET status='running', options=? WHERE id=?", (json.dumps(opts), job_id))
+    c.commit()
+    c.close()
+    threading.Thread(target=run_import_job, args=(job_id,), daemon=True).start()
+    return jsonify({'ok': True, 'import_id': job_id})
+
+
+@app.get('/api/contacts/import/<job_id>')
+@require_auth
+def import_status(job_id):
+    c = db()
+    job = c.execute('SELECT * FROM import_jobs WHERE id=? AND account_id=?', (job_id, g.account['id'])).fetchone()
+    c.close()
+    if not job:
+        return err('Not found', 404)
+    j = dict(job)
+    j['errors'] = jloads(j['errors'], [])
+    j['headers'] = jloads(j['headers'], [])
+    j.pop('options', None)
+    return jsonify(j)
+
+
+@app.get('/api/contacts/imports')
+@require_auth
+def import_history():
+    c = db()
+    rows = c.execute("SELECT id, filename, total_rows, status, processed, created, updated, skipped, created_at, finished_at FROM import_jobs WHERE account_id=? AND status!='uploaded' ORDER BY created_at DESC LIMIT 20", (g.account['id'],)).fetchall()
+    c.close()
+    return jsonify({'imports': [dict(r) for r in rows]})
+
 
 @app.post('/api/contacts/import')
 @require_auth
-def import_contacts():
-    import csv
-    import io
-    if 'file' not in request.files: return jsonify({'error': 'No file'}), 400
-    f = request.files['file']
-    if not f.filename.endswith('.csv'): return jsonify({'error': 'CSV only'}), 400
-    stream = io.StringIO(f.stream.read().decode('utf-8'))
-    reader = csv.DictReader(stream)
+def import_contacts_simple():
+    """One-shot import (auto-mapped columns, synchronous). Kept for API compatibility."""
+    f = request.files.get('file')
+    if not f or not f.filename:
+        return err('No file')
+    text = decode_upload(f.stream.read())
+    delimiter, headers, rows = read_csv_text(text)
+    if not rows:
+        return err('No rows found')
     c = db()
-    imported = 0
-    for row in reader:
-        name = row.get('name', row.get('Name', '')).strip()
-        phone = normalize_phone(row.get('phone', row.get('Phone', '')))
-        email = row.get('email', row.get('Email', '')).strip()
-        source = row.get('source', row.get('Source', 'csv-import')).strip()
-        tags = row.get('tags', row.get('Tags', '')).strip()
-        notes = row.get('notes', row.get('Notes', '')).strip()
-        if phone or email:
-            c.execute('INSERT INTO contacts(account_id, name, phone, email, source, tags, notes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)', (g.account['id'], name, phone, email, source, tags, notes, now_iso()))
-            imported += 1
-    c.commit(); c.close()
-    return jsonify({'imported': imported}), 201
+    mapping = {h: t for h, t in suggest_mapping(headers, get_cf_defs(c, g.account['id'])).items() if t}
+    if not any(t in ('phone', 'email') for t in mapping.values()):
+        c.close()
+        return err('Could not find a phone or email column')
+    job_id = secrets.token_hex(10)
+    with open(os.path.join(IMPORT_DIR, f'{job_id}.csv'), 'w', encoding='utf-8', newline='') as fh:
+        fh.write(text)
+    c.execute('INSERT INTO import_jobs(id, account_id, filename, delimiter, headers, total_rows, status, options, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+              (job_id, g.account['id'], f.filename[:200], delimiter, json.dumps(headers), len(rows), 'running',
+               json.dumps({'mapping': mapping, 'duplicate_mode': 'update', 'source': 'csv-import'}), now_iso()))
+    c.commit()
+    c.close()
+    run_import_job(job_id)
+    c = db()
+    job = c.execute('SELECT * FROM import_jobs WHERE id=?', (job_id,)).fetchone()
+    c.close()
+    return jsonify({'imported': job['created'] + job['updated'], 'created': job['created'], 'updated': job['updated'], 'skipped': job['skipped'],
+                    'errors': jloads(job['errors'], [])[:50]}), 201
 
-# --- Scheduled Campaigns ---
+# --- Tags ---
+
+
+@app.get('/api/tags')
+@require_auth
+def list_tags():
+    c = db()
+    rows = c.execute('SELECT t.*, COUNT(ct.contact_id) AS contact_count FROM tags t LEFT JOIN contact_tags ct ON ct.tag_id=t.id WHERE t.account_id=? GROUP BY t.id ORDER BY lower(t.name)', (g.account['id'],)).fetchall()
+    c.close()
+    return jsonify({'tags': [dict(r) for r in rows]})
+
+
+@app.post('/api/tags')
+@require_auth
+def create_tag():
+    d = req_json()
+    name = str(d.get('name', '')).strip()[:100]
+    if not name:
+        return err('Name required')
+    color = d.get('color') if re.fullmatch(r'#[0-9a-fA-F]{6}', str(d.get('color', ''))) else '#8c72f5'
+    c = db()
+    if c.execute('SELECT 1 FROM tags WHERE account_id=? AND lower(name)=lower(?)', (g.account['id'], name)).fetchone():
+        c.close()
+        return err('Tag already exists', 409)
+    c.execute('INSERT INTO tags(account_id, name, color, created_at) VALUES (?, ?, ?, ?)', (g.account['id'], name, color, now_iso()))
+    c.commit()
+    c.close()
+    return jsonify({'ok': True}), 201
+
+
+@app.patch('/api/tags/<int:tag_id>')
+@require_auth
+def update_tag(tag_id):
+    d = req_json()
+    aid = g.account['id']
+    c = db()
+    tag = c.execute('SELECT * FROM tags WHERE id=? AND account_id=?', (tag_id, aid)).fetchone()
+    if not tag:
+        c.close()
+        return err('Not found', 404)
+    name = str(d.get('name', tag['name'])).strip()[:100] or tag['name']
+    color = d.get('color') if re.fullmatch(r'#[0-9a-fA-F]{6}', str(d.get('color', ''))) else tag['color']
+    if name.lower() != tag['name'].lower() and c.execute('SELECT 1 FROM tags WHERE account_id=? AND lower(name)=lower(?) AND id!=?', (aid, name, tag_id)).fetchone():
+        c.close()
+        return err('A tag with that name already exists', 409)
+    c.execute('UPDATE tags SET name=?, color=? WHERE id=?', (name, color, tag_id))
+    sync_tag_text(c, aid, [r[0] for r in c.execute('SELECT contact_id FROM contact_tags WHERE tag_id=?', (tag_id,))])
+    c.commit()
+    c.close()
+    return jsonify({'ok': True})
+
+
+@app.delete('/api/tags/<int:tag_id>')
+@require_auth
+def delete_tag(tag_id):
+    aid = g.account['id']
+    c = db()
+    if not c.execute('SELECT 1 FROM tags WHERE id=? AND account_id=?', (tag_id, aid)).fetchone():
+        c.close()
+        return err('Not found', 404)
+    ids = [r[0] for r in c.execute('SELECT contact_id FROM contact_tags WHERE tag_id=?', (tag_id,))]
+    c.execute('DELETE FROM contact_tags WHERE tag_id=?', (tag_id,))
+    c.execute('DELETE FROM tags WHERE id=?', (tag_id,))
+    sync_tag_text(c, aid, ids)
+    c.commit()
+    c.close()
+    return jsonify({'ok': True})
+
+# --- Smart lists ---
+
+
+def smart_list_spec(raw):
+    f = jloads(raw, {}) if isinstance(raw, str) else raw
+    if isinstance(f, list):
+        f = {'conditions': f}
+    if not isinstance(f, dict):
+        f = {}
+    return {'conditions': list(f.get('conditions') or []) + legacy_conditions(f), 'match': f.get('match') or 'all', 'q': f.get('q') or '',
+            'columns': f.get('columns') or [], 'sort': f.get('sort') or '', 'dir': f.get('dir') or ''}
+
+
+@app.get('/api/smart-lists')
+@require_auth
+def list_smart_lists():
+    c = db()
+    rows = c.execute('SELECT * FROM smart_lists WHERE account_id=? ORDER BY created_at', (g.account['id'],)).fetchall()
+    out = []
+    for r in rows:
+        spec = smart_list_spec(r['filters'])
+        try:
+            where, params = build_contact_where(g.account['id'], spec['conditions'], spec['match'], spec['q'])
+            count = c.execute(f'SELECT COUNT(*) FROM contacts WHERE {where}', params).fetchone()[0]
+        except ValueError:
+            count = 0
+        out.append({'id': r['id'], 'name': r['name'], 'filters': spec, 'contact_count': count, 'created_at': r['created_at']})
+    c.close()
+    return jsonify({'smart_lists': out})
+
+
+@app.post('/api/smart-lists')
+@require_auth
+def create_smart_list():
+    d = req_json()
+    name = str(d.get('name', '')).strip()
+    if not name:
+        return err('Name required')
+    spec = smart_list_spec(d.get('filters', {}))
+    try:
+        build_contact_where(g.account['id'], spec['conditions'], spec['match'], spec['q'])
+    except ValueError as e:
+        return err(str(e))
+    sid = secrets.token_hex(8)
+    c = db()
+    c.execute('INSERT INTO smart_lists(id, account_id, name, filters, created_at) VALUES (?, ?, ?, ?, ?)', (sid, g.account['id'], name, json.dumps(spec), now_iso()))
+    c.commit()
+    c.close()
+    return jsonify({'id': sid}), 201
+
+
+@app.patch('/api/smart-lists/<list_id>')
+@require_auth
+def update_smart_list(list_id):
+    d = req_json()
+    c = db()
+    row = c.execute('SELECT * FROM smart_lists WHERE id=? AND account_id=?', (list_id, g.account['id'])).fetchone()
+    if not row:
+        c.close()
+        return err('Not found', 404)
+    name = str(d.get('name', row['name'])).strip() or row['name']
+    spec = smart_list_spec(d['filters'] if 'filters' in d else row['filters'])
+    try:
+        build_contact_where(g.account['id'], spec['conditions'], spec['match'], spec['q'])
+    except ValueError as e:
+        c.close()
+        return err(str(e))
+    c.execute('UPDATE smart_lists SET name=?, filters=? WHERE id=?', (name, json.dumps(spec), list_id))
+    c.commit()
+    c.close()
+    return jsonify({'ok': True})
+
+
+@app.delete('/api/smart-lists/<list_id>')
+@require_auth
+def delete_smart_list(list_id):
+    c = db()
+    c.execute('DELETE FROM smart_lists WHERE id=? AND account_id=?', (list_id, g.account['id']))
+    c.commit()
+    c.close()
+    return jsonify({'ok': True})
+
+# --- SMS templates ---
+
+
+@app.get('/api/templates')
+@require_auth
+def list_templates():
+    c = db()
+    rows = c.execute('SELECT * FROM templates WHERE account_id=? ORDER BY lower(name)', (g.account['id'],)).fetchall()
+    c.close()
+    return jsonify({'templates': [dict(r) for r in rows]})
+
+
+@app.post('/api/templates')
+@require_auth
+def create_template():
+    d = req_json()
+    name, body = str(d.get('name', '')).strip(), str(d.get('body', '')).strip()
+    if not name or not body:
+        return err('Name and message required')
+    c = db()
+    tid = c.execute('INSERT INTO templates(account_id, name, body, created_at, updated_at) VALUES (?, ?, ?, ?, ?)', (g.account['id'], name, body, now_iso(), now_iso())).lastrowid
+    c.commit()
+    c.close()
+    return jsonify({'ok': True, 'id': tid}), 201
+
+
+@app.patch('/api/templates/<int:template_id>')
+@require_auth
+def update_template(template_id):
+    d = req_json()
+    name, body = str(d.get('name', '')).strip(), str(d.get('body', '')).strip()
+    if not name or not body:
+        return err('Name and message required')
+    c = db()
+    c.execute('UPDATE templates SET name=?, body=?, updated_at=? WHERE id=? AND account_id=?', (name, body, now_iso(), template_id, g.account['id']))
+    c.commit()
+    c.close()
+    return jsonify({'ok': True})
+
+
+@app.delete('/api/templates/<int:template_id>')
+@require_auth
+def delete_template(template_id):
+    c = db()
+    c.execute('DELETE FROM templates WHERE id=? AND account_id=?', (template_id, g.account['id']))
+    c.commit()
+    c.close()
+    return jsonify({'ok': True})
+
+# --- Campaigns ---
+
+
+def campaign_row(c, r):
+    d = dict(r)
+    s = c.execute("SELECT COUNT(*) t, SUM(status='sent') s, SUM(status='failed') f, SUM(status='pending') p, SUM(status='skipped') k FROM campaign_contacts WHERE campaign_id=?", (r['id'],)).fetchone()
+    d.update({'total': s['t'] or 0, 'sent': s['s'] or 0, 'failed': s['f'] or 0, 'pending': s['p'] or 0, 'skipped': s['k'] or 0})
+    d['replied'] = c.execute('''SELECT COUNT(DISTINCT cc.contact_id) FROM campaign_contacts cc JOIN conversations cv ON cv.contact_id=cc.contact_id AND cv.account_id=?
+                                JOIN messages m ON m.conversation_id=cv.id AND m.direction='inbound' WHERE cc.campaign_id=? AND cc.status='sent' AND m.sent_at>=cc.sent_at''',
+                             (r['account_id'], r['id'])).fetchone()[0]
+    d['reply_rate'] = round(d['replied'] / d['sent'] * 100, 1) if d['sent'] else 0
+    return d
+
+
+@app.get('/api/campaigns')
+@require_auth
+def list_campaigns():
+    c = db()
+    rows = c.execute('SELECT * FROM campaigns WHERE account_id=? ORDER BY created_at DESC LIMIT 200', (g.account['id'],)).fetchall()
+    out = [campaign_row(c, r) for r in rows]
+    c.close()
+    return jsonify({'campaigns': out})
+
+
+@app.post('/api/campaigns')
+@require_auth
+def create_campaign():
+    d = req_json()
+    aid = g.account['id']
+    name, message = str(d.get('name', '')).strip(), str(d.get('message', '')).strip()
+    if not name or not message:
+        return err('Name and message required')
+    try:
+        drip_size = max(0, int(d.get('drip_size') or 0))
+        drip_interval = max(0, int(d.get('drip_interval') or 0))
+    except (TypeError, ValueError):
+        return err('Drip values must be whole numbers')
+    if (drip_size > 0) != (drip_interval > 0):
+        return err('Drip mode needs both a batch size and minutes between batches')
+    c = db()
+    audience = d.get('audience') or {}
+    try:
+        if d.get('contact_ids') or d.get('select_all'):
+            ids = resolve_contact_ids(c, aid, d)
+        elif audience.get('type') == 'all':
+            ids = [r[0] for r in c.execute('SELECT id FROM contacts WHERE account_id=? ORDER BY id', (aid,))]
+        elif audience.get('type') == 'tag':
+            ids = resolve_contact_ids(c, aid, {'select_all': True, 'filters': [{'field': 'tags', 'operator': 'has_tag', 'value': audience.get('tag', '')}]})
+        elif audience.get('type') == 'smart_list':
+            sl = c.execute('SELECT * FROM smart_lists WHERE id=? AND account_id=?', (audience.get('smart_list_id', ''), aid)).fetchone()
+            if not sl:
+                raise ValueError('Smart list not found')
+            spec = smart_list_spec(sl['filters'])
+            ids = resolve_contact_ids(c, aid, {'select_all': True, 'filters': spec['conditions'], 'match': spec['match'], 'q': spec['q']})
+        elif audience.get('type') == 'filters':
+            ids = resolve_contact_ids(c, aid, dict(audience, select_all=True))
+        else:
+            ids = []
+    except ValueError as e:
+        c.close()
+        return err(str(e))
+    ids = list(dict.fromkeys(ids))
+    if not ids:
+        c.close()
+        return err('No recipients — choose contacts, a tag or a smart list that has contacts')
+    cid = secrets.token_hex(8)
+    c.execute('INSERT INTO campaigns(id, account_id, name, message, status, drip_size, drip_interval, total_count, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+              (cid, aid, name, message, 'draft', drip_size, drip_interval, len(ids), now_iso()))
+    c.executemany('INSERT INTO campaign_contacts(campaign_id, contact_id) VALUES (?, ?)', [(cid, i) for i in ids])
+    c.commit()
+    c.close()
+    return jsonify({'id': cid, 'recipients': len(ids)}), 201
+
+
+def own_campaign(c, campaign_id):
+    return c.execute('SELECT * FROM campaigns WHERE id=? AND account_id=?', (campaign_id, g.account['id'])).fetchone()
+
+
+@app.patch('/api/campaigns/<campaign_id>')
+@require_auth
+def update_campaign(campaign_id):
+    d = req_json()
+    c = db()
+    camp = own_campaign(c, campaign_id)
+    if not camp:
+        c.close()
+        return err('Not found', 404)
+    if camp['status'] not in ('draft', 'scheduled', 'paused'):
+        c.close()
+        return err('Only draft, scheduled or paused campaigns can be edited')
+    name = str(d.get('name', camp['name'])).strip() or camp['name']
+    message = str(d.get('message', camp['message'])).strip() or camp['message']
+    try:
+        ds = max(0, int(d.get('drip_size', camp['drip_size']) or 0))
+        di = max(0, int(d.get('drip_interval', camp['drip_interval']) or 0))
+    except (TypeError, ValueError):
+        c.close()
+        return err('Drip values must be whole numbers')
+    c.execute('UPDATE campaigns SET name=?, message=?, drip_size=?, drip_interval=? WHERE id=?', (name, message, ds, di, campaign_id))
+    c.commit()
+    c.close()
+    return jsonify({'ok': True})
+
+
+@app.post('/api/campaigns/<campaign_id>/send')
+@require_auth
+def send_campaign(campaign_id):
+    if not get_sms_provider(g.account):
+        return err(NO_PROVIDER, 503)
+    c = db()
+    camp = own_campaign(c, campaign_id)
+    if not camp:
+        c.close()
+        return err('Not found', 404)
+    if camp['status'] not in ('draft', 'scheduled', 'paused'):
+        c.close()
+        return err(f"Campaign is already {camp['status']}")
+    c.execute("UPDATE campaigns SET status='sending', started_at=COALESCE(NULLIF(started_at,''), ?), next_batch_at='' WHERE id=?", (now_iso(), campaign_id))
+    c.commit()
+    pending = c.execute("SELECT COUNT(*) FROM campaign_contacts WHERE campaign_id=? AND status='pending'", (campaign_id,)).fetchone()[0]
+    c.close()
+    _campaign_wake.set()
+    return jsonify({'ok': True, 'queued': pending, 'sent': 0})
+
 
 @app.post('/api/campaigns/<campaign_id>/schedule')
 @require_auth
 def schedule_campaign(campaign_id):
-    d = request.json or {}
-    scheduled_at = d.get('scheduled_at', '')
-    if not scheduled_at: return jsonify({'error': 'scheduled_at required'}), 400
+    dt = parse_iso(req_json().get('scheduled_at', ''))
+    if not dt:
+        return err('Pick a valid date and time')
+    if dt < now_dt() - timedelta(minutes=1):
+        return err('That time is in the past')
     c = db()
-    c.execute('UPDATE campaigns SET status=? WHERE id=? AND account_id=?', ('scheduled:' + scheduled_at, campaign_id, g.account['id']))
-    c.commit(); c.close()
+    camp = own_campaign(c, campaign_id)
+    if not camp or camp['status'] not in ('draft', 'scheduled', 'paused'):
+        c.close()
+        return err('Campaign not found or already sending', 404)
+    c.execute("UPDATE campaigns SET status='scheduled', scheduled_at=? WHERE id=?", (to_iso(dt), campaign_id))
+    c.commit()
+    c.close()
+    return jsonify({'ok': True, 'scheduled_at': to_iso(dt)})
+
+
+@app.post('/api/campaigns/<campaign_id>/pause')
+@require_auth
+def pause_campaign(campaign_id):
+    c = db()
+    n = c.execute("UPDATE campaigns SET status='paused' WHERE id=? AND account_id=? AND status IN ('sending','scheduled')", (campaign_id, g.account['id'])).rowcount
+    c.commit()
+    c.close()
+    return jsonify({'ok': True}) if n else err('Campaign is not sending or scheduled')
+
+
+@app.delete('/api/campaigns/<campaign_id>')
+@require_auth
+def delete_campaign(campaign_id):
+    c = db()
+    camp = own_campaign(c, campaign_id)
+    if not camp:
+        c.close()
+        return err('Not found', 404)
+    if camp['status'] == 'sending':
+        c.close()
+        return err('Pause the campaign before deleting it')
+    c.execute('DELETE FROM campaign_contacts WHERE campaign_id=?', (campaign_id,))
+    c.execute('DELETE FROM campaigns WHERE id=?', (campaign_id,))
+    c.commit()
+    c.close()
     return jsonify({'ok': True})
 
-# --- Campaign Analytics ---
 
 @app.get('/api/campaigns/<campaign_id>/analytics')
 @require_auth
 def campaign_analytics(campaign_id):
     c = db()
-    total = c.execute('SELECT COUNT(*) FROM campaign_contacts WHERE campaign_id=?', (campaign_id,)).fetchone()[0]
-    sent = c.execute("SELECT COUNT(*) FROM campaign_contacts WHERE campaign_id=? AND status='sent'", (campaign_id,)).fetchone()[0]
-    failed = c.execute("SELECT COUNT(*) FROM campaign_contacts WHERE campaign_id=? AND status LIKE 'failed%'", (campaign_id,)).fetchone()[0]
-    pending = c.execute("SELECT COUNT(*) FROM campaign_contacts WHERE campaign_id=? AND status='pending'", (campaign_id,)).fetchone()[0]
-    # Count replies from contacts in this campaign
-    replied = c.execute('''SELECT COUNT(DISTINCT cc.contact_id) FROM campaign_contacts cc
-                           JOIN conversations cv ON cv.contact_id=cc.contact_id AND cv.account_id=?
-                           JOIN messages m ON m.conversation_id=cv.id AND m.direction='inbound'
-                           WHERE cc.campaign_id=? AND m.sent_at > cc.sent_at''', (g.account['id'], campaign_id)).fetchone()[0]
+    camp = own_campaign(c, campaign_id)
+    if not camp:
+        c.close()
+        return err('Not found', 404)
+    d = campaign_row(c, camp)
+    d['failures'] = [dict(r) for r in c.execute("SELECT cc.status, cc.error, ct.id AS contact_id, ct.name, ct.phone FROM campaign_contacts cc JOIN contacts ct ON ct.id=cc.contact_id WHERE cc.campaign_id=? AND cc.status IN ('failed','skipped') LIMIT 200", (campaign_id,))]
     c.close()
-    return jsonify({'total': total, 'sent': sent, 'failed': failed, 'pending': pending, 'replied': replied, 'reply_rate': round(replied/sent*100, 1) if sent else 0})
+    return jsonify(d)
 
-# --- Workflow Templates ---
+# --- Conversations ---
+
+
+@app.get('/api/conversations')
+@require_auth
+def list_conversations():
+    q = request.args.get('q', '').strip()
+    sql = ('SELECT cv.*, ct.name, ct.phone, ct.first_name, ct.last_name, ct.dnd FROM conversations cv JOIN contacts ct ON ct.id=cv.contact_id WHERE cv.account_id=?')
+    params = [g.account['id']]
+    if q:
+        sql += " AND (ct.name LIKE ? ESCAPE '\\' OR ct.phone LIKE ? ESCAPE '\\' OR cv.last_message LIKE ? ESCAPE '\\')"
+        params += [f'%{_like(q)}%'] * 3
+    if request.args.get('filter') == 'unread':
+        sql += ' AND cv.unread>0'
+    sql += ' ORDER BY cv.last_at DESC LIMIT 300'
+    c = db()
+    rows = c.execute(sql, params).fetchall()
+    c.close()
+    return jsonify({'conversations': [dict(r) for r in rows]})
+
+
+@app.get('/api/conversations/<int:conv_id>')
+@require_auth
+def get_conversation(conv_id):
+    c = db()
+    conv = c.execute('SELECT cv.*, ct.name, ct.phone, ct.dnd, ct.email FROM conversations cv JOIN contacts ct ON ct.id=cv.contact_id WHERE cv.id=? AND cv.account_id=?', (conv_id, g.account['id'])).fetchone()
+    if not conv:
+        c.close()
+        return err('Not found', 404)
+    msgs = c.execute('SELECT * FROM messages WHERE conversation_id=? ORDER BY sent_at, id', (conv_id,)).fetchall()
+    c.execute('UPDATE conversations SET unread=0 WHERE id=?', (conv_id,))
+    c.commit()
+    c.close()
+    return jsonify({'conversation': dict(conv), 'messages': [dict(m) for m in msgs]})
+
+
+@app.post('/api/conversations/<int:conv_id>/reply')
+@require_auth
+def reply_conversation(conv_id):
+    body = str(req_json().get('body', '')).strip()
+    if not body:
+        return err('Message is empty')
+    c = db()
+    conv = c.execute('SELECT * FROM conversations WHERE id=? AND account_id=?', (conv_id, g.account['id'])).fetchone()
+    c.close()
+    if not conv:
+        return err('Not found', 404)
+    r = deliver_sms(g.account, conv['contact_id'], body, user=g.user)
+    if not r['ok']:
+        return err(r['error'], 400 if r.get('skipped') else 502)
+    return jsonify({'ok': True, 'body': r['body']})
+
+
+@app.post('/api/contacts/<int:contact_id>/sms')
+@require_auth
+def sms_contact(contact_id):
+    body = str(req_json().get('body', '')).strip()
+    if not body:
+        return err('Message is empty')
+    c = db()
+    ok = own_contact(c, contact_id)
+    c.close()
+    if not ok:
+        return err('Not found', 404)
+    r = deliver_sms(g.account, contact_id, body, user=g.user)
+    if not r['ok']:
+        return err(r['error'], 400 if r.get('skipped') else 502)
+    return jsonify({'ok': True, 'body': r['body']})
+
+# --- Forms ---
+
+
+@app.get('/api/forms')
+@require_auth
+def list_forms():
+    c = db()
+    rows = c.execute("SELECT f.*, (SELECT COUNT(*) FROM activity_log al WHERE al.account_id=f.account_id AND al.type='form' AND al.detail='Submitted form: ' || f.name) AS submissions FROM forms f WHERE f.account_id=? ORDER BY f.created_at DESC", (g.account['id'],)).fetchall()
+    c.close()
+    base = base_url()
+    return jsonify({'forms': [{**dict(r), 'url': f'{base}/api/forms/{r["form_key"]}/submit'} for r in rows]})
+
+
+@app.post('/api/forms')
+@require_auth
+def create_form():
+    d = req_json()
+    name = str(d.get('name', '')).strip()
+    if not name:
+        return err('Name required')
+    form_key = secrets.token_urlsafe(8)
+    ar = str(d.get('auto_reply', '') or '').strip()
+    c = db()
+    c.execute('INSERT INTO forms(account_id, form_key, name, auto_reply, auto_reply_enabled, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+              (g.account['id'], form_key, name, ar, 1 if ar else 0, now_iso()))
+    c.commit()
+    c.close()
+    return jsonify({'form_key': form_key, 'url': f'{base_url()}/api/forms/{form_key}/submit'}), 201
+
+
+@app.patch('/api/forms/<form_key>')
+@require_auth
+def update_form(form_key):
+    d = req_json()
+    c = db()
+    f = c.execute('SELECT * FROM forms WHERE form_key=? AND account_id=?', (form_key, g.account['id'])).fetchone()
+    if not f:
+        c.close()
+        return err('Not found', 404)
+    name = str(d.get('name', f['name'])).strip() or f['name']
+    ar = str(d.get('auto_reply', f['auto_reply']) or '').strip()
+    c.execute('UPDATE forms SET name=?, auto_reply=?, auto_reply_enabled=? WHERE id=?', (name, ar, 1 if ar else 0, f['id']))
+    c.commit()
+    c.close()
+    return jsonify({'ok': True})
+
+
+@app.delete('/api/forms/<form_key>')
+@require_auth
+def delete_form(form_key):
+    c = db()
+    c.execute('DELETE FROM forms WHERE form_key=? AND account_id=?', (form_key, g.account['id']))
+    c.commit()
+    c.close()
+    return jsonify({'ok': True})
+
+
+FORM_ALIASES = {'full_name': 'name', 'fullname': 'name', 'phone_number': 'phone', 'phonenumber': 'phone', 'mobile': 'phone', 'email_address': 'email',
+                'company': 'company_name', 'address': 'address1', 'street': 'address1', 'zip': 'postal_code', 'zipcode': 'postal_code',
+                'zip_code': 'postal_code', 'firstname': 'first_name', 'lastname': 'last_name', 'first': 'first_name', 'last': 'last_name'}
+
+
+def _cors(resp):
+    resp.headers['Access-Control-Allow-Origin'] = '*'
+    resp.headers['Access-Control-Allow-Methods'] = 'POST, OPTIONS'
+    resp.headers['Access-Control-Allow-Headers'] = 'Content-Type'
+    return resp
+
+
+@app.route('/api/forms/<form_key>/submit', methods=['POST', 'OPTIONS'])
+def form_submit(form_key):
+    if request.method == 'OPTIONS':
+        return _cors(Response('', 204))
+    c = db()
+    form = c.execute('SELECT f.*, a.auto_reply AS acct_auto_reply, a.auto_reply_enabled AS acct_auto_reply_enabled FROM forms f JOIN accounts a ON a.id=f.account_id WHERE f.form_key=? AND a.active=1', (form_key,)).fetchone()
+    if not form:
+        c.close()
+        return _cors(jsonify({'error': 'Form not found'})), 404
+    aid = form['account_id']
+    raw = request.get_json(silent=True) if request.is_json else None
+    d = raw if isinstance(raw, dict) else request.form.to_dict()
+    vals, extras, custom_raw = {}, [], {}
+    cf_keys = {r['field_key'] for r in get_cf_defs(c, aid)}
+    message = str(d.get('message') or d.get('body') or '').strip()
+    for k, v in d.items():
+        kk = FORM_ALIASES.get(str(k).strip().lower(), str(k).strip().lower())
+        if kk in ('message', 'body', 'redirect', 'tags', 'source'):
+            continue
+        if kk in STD_KEYS:
+            vals[kk] = v
+        elif kk in cf_keys:
+            custom_raw[kk] = v
+        elif str(v).strip():
+            extras.append(f'{k}: {v}')
+    cols, warns = contact_columns(vals, strict=False)
+    if not (cols.get('phone') or cols.get('email') or cols.get('name')):
+        c.close()
+        return _cors(jsonify({'error': 'Submit at least a name, phone or email'})), 400
+    custom = clean_custom_values(c, aid, custom_raw)
+    existing = find_duplicate(c, aid, cols.get('phone'), cols.get('email'))
+    if existing:
+        update_contact_row(c, existing, cols, custom, only_fill=True)
+        contact_id, created = existing['id'], False
+    else:
+        cols['source'] = f'form:{form_key}'
+        contact_id, created = insert_contact(c, aid, cols, custom), True
+    log_activity(c, contact_id, aid, 'form', f"Submitted form: {form['name']}")
+    note = '\n'.join(([f'Message: {message}'] if message else []) + extras + ([f'Warnings: {"; ".join(warns)}'] if warns else []))
+    if note:
+        c.execute('INSERT INTO notes(contact_id, account_id, body, created_at) VALUES (?, ?, ?, ?)', (contact_id, aid, f"Form \"{form['name']}\":\n{note}", now_iso()))
+    if message:
+        conv = get_or_create_conversation(c, aid, contact_id)
+        c.execute('UPDATE conversations SET last_message=?, last_direction=?, last_at=?, unread=unread+1 WHERE id=?', (message, 'inbound', now_iso(), conv['id']))
+        c.execute('INSERT INTO messages(conversation_id, direction, body, sent_at, status) VALUES (?, ?, ?, ?, ?)', (conv['id'], 'inbound', message, now_iso(), 'received'))
+    added = add_tags(c, aid, contact_id, d.get('tags')) if d.get('tags') else []
+    c.commit()
+    acct = c.execute('SELECT * FROM accounts WHERE id=?', (aid,)).fetchone()
+    c.close()
+    auto_reply = form['auto_reply'] if (form['auto_reply_enabled'] and form['auto_reply']) else (form['acct_auto_reply'] if form['acct_auto_reply_enabled'] else '')
+    if auto_reply and cols.get('phone'):
+        threading.Thread(target=deliver_sms, args=(acct, contact_id, auto_reply), kwargs={'source': 'form auto-reply'}, daemon=True).start()
+    if created:
+        trigger_workflows('contact_created', contact_id, aid)
+    trigger_workflows('form_submitted', contact_id, aid, {'form_key': form_key})
+    for t in added:
+        trigger_workflows('tag_added', contact_id, aid, {'tag': t})
+    if request.is_json:
+        return _cors(jsonify({'ok': True, 'contact_id': contact_id}))
+    target = str(d.get('redirect') or '')
+    if not re.match(r'^https?://', target):
+        return Response('<html><body style="font-family:sans-serif;text-align:center;padding:60px"><h2>Thanks! We received your info.</h2></body></html>', mimetype='text/html')
+    return redirect(target)
+
+# --- Workflows ---
+
+
+@app.get('/api/workflows')
+@require_auth
+def list_workflows():
+    c = db()
+    rows = c.execute("SELECT w.*, COUNT(we.id) AS enrollment_count, SUM(we.status='active') AS active_count FROM workflows w "
+                     "LEFT JOIN workflow_enrollments we ON we.workflow_id=w.id WHERE w.account_id=? GROUP BY w.id ORDER BY w.created_at DESC", (g.account['id'],)).fetchall()
+    c.close()
+    return jsonify({'workflows': [dict(r, active_count=r['active_count'] or 0) for r in rows], 'triggers': WORKFLOW_TRIGGERS})
+
+
+def validate_workflow(d):
+    if 'trigger_type' in d and d['trigger_type'] not in WORKFLOW_TRIGGERS:
+        raise ValueError('Unknown trigger')
+    if 'trigger_config' in d and not isinstance(d['trigger_config'], dict):
+        raise ValueError('trigger_config must be an object')
+    if 'steps' in d:
+        if not isinstance(d['steps'], list):
+            raise ValueError('steps must be a list')
+        for i, s in enumerate(d['steps'], 1):
+            if not isinstance(s, dict) or not s.get('action'):
+                raise ValueError(f'Step {i} is invalid')
+            cfg = s.get('config') or {}
+            a = s['action']
+            if a == 'send_sms' and not str(cfg.get('message', '')).strip():
+                raise ValueError(f'Step {i}: SMS message is empty')
+            if a == 'wait':
+                try:
+                    if float(cfg.get('minutes') or 0) <= 0:
+                        raise ValueError
+                except (TypeError, ValueError):
+                    raise ValueError(f'Step {i}: wait time must be greater than 0')
+            if a in ('add_tag', 'remove_tag') and not str(cfg.get('tag', '')).strip():
+                raise ValueError(f'Step {i}: tag name is empty')
+            if a == 'webhook' and not re.match(r'^https?://', str(cfg.get('url', ''))):
+                raise ValueError(f'Step {i}: webhook URL must start with https://')
+            if a == 'update_field' and not str(cfg.get('field', '')).strip():
+                raise ValueError(f'Step {i}: choose a field to update')
+            if a == 'condition':
+                conds = cfg.get('conditions') or ([{'field': cfg.get('field'), 'operator': cfg.get('operator', 'is'), 'value': cfg.get('value', '')}] if cfg.get('field') else [])
+                if not conds:
+                    raise ValueError(f'Step {i}: condition has no rules')
+                for cond in conds:
+                    compile_condition(cond)
+
+
+@app.get('/api/workflows/<workflow_id>')
+@require_auth
+def get_workflow(workflow_id):
+    c = db()
+    w = c.execute('SELECT * FROM workflows WHERE id=? AND account_id=?', (workflow_id, g.account['id'])).fetchone()
+    c.close()
+    if not w:
+        return err('Not found', 404)
+    d = dict(w)
+    d['steps'] = jloads(w['steps'], [])
+    d['trigger_config'] = jloads(w['trigger_config'], {})
+    return jsonify({'workflow': d})
+
+
+@app.post('/api/workflows')
+@require_auth
+def create_workflow():
+    d = req_json()
+    name = str(d.get('name', '')).strip()
+    if not name or not d.get('trigger_type'):
+        return err('Name and trigger required')
+    try:
+        validate_workflow(d)
+    except ValueError as e:
+        return err(str(e))
+    wid = secrets.token_hex(8)
+    c = db()
+    c.execute('INSERT INTO workflows(id, account_id, name, trigger_type, trigger_config, steps, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+              (wid, g.account['id'], name, d['trigger_type'], json.dumps(d.get('trigger_config') or {}), json.dumps(d.get('steps') or []),
+               'published' if d.get('status') == 'published' else 'draft', now_iso()))
+    c.commit()
+    c.close()
+    return jsonify({'id': wid}), 201
+
+
+@app.patch('/api/workflows/<workflow_id>')
+@require_auth
+def update_workflow(workflow_id):
+    d = req_json()
+    try:
+        validate_workflow(d)
+    except ValueError as e:
+        return err(str(e))
+    sets, vals = [], []
+    for k in ['name', 'trigger_type', 'trigger_config', 'steps', 'status']:
+        if k in d:
+            if k == 'status' and d[k] not in ('draft', 'published'):
+                return err('Bad status')
+            sets.append(f'{k}=?')
+            vals.append(json.dumps(d[k]) if k in ('trigger_config', 'steps') else d[k])
+    if not sets:
+        return err('No valid fields')
+    c = db()
+    n = c.execute(f"UPDATE workflows SET {','.join(sets)} WHERE id=? AND account_id=?", vals + [workflow_id, g.account['id']]).rowcount
+    if n and 'steps' in d:
+        # Steps were edited: keep active contacts on a valid step index.
+        c.execute("UPDATE workflow_enrollments SET current_step=MIN(current_step, ?) WHERE workflow_id=? AND status='active'", (len(d['steps']), workflow_id))
+    c.commit()
+    c.close()
+    return jsonify({'ok': True}) if n else err('Not found', 404)
+
+
+@app.delete('/api/workflows/<workflow_id>')
+@require_auth
+def delete_workflow(workflow_id):
+    c = db()
+    if not c.execute('SELECT 1 FROM workflows WHERE id=? AND account_id=?', (workflow_id, g.account['id'])).fetchone():
+        c.close()
+        return err('Not found', 404)
+    c.execute('DELETE FROM workflow_logs WHERE enrollment_id IN (SELECT id FROM workflow_enrollments WHERE workflow_id=?)', (workflow_id,))
+    c.execute('DELETE FROM workflow_enrollments WHERE workflow_id=?', (workflow_id,))
+    c.execute('DELETE FROM workflows WHERE id=?', (workflow_id,))
+    c.commit()
+    c.close()
+    return jsonify({'ok': True})
+
+
+@app.get('/api/workflows/<workflow_id>/logs')
+@require_auth
+def workflow_logs(workflow_id):
+    c = db()
+    if not c.execute('SELECT 1 FROM workflows WHERE id=? AND account_id=?', (workflow_id, g.account['id'])).fetchone():
+        c.close()
+        return err('Not found', 404)
+    logs = c.execute('SELECT wl.*, we.contact_id, ct.name AS contact_name, ct.phone AS contact_phone FROM workflow_logs wl JOIN workflow_enrollments we ON we.id=wl.enrollment_id '
+                     'JOIN contacts ct ON ct.id=we.contact_id WHERE we.workflow_id=? ORDER BY wl.id DESC LIMIT 300', (workflow_id,)).fetchall()
+    enr = c.execute('SELECT we.*, ct.name AS contact_name, ct.phone AS contact_phone FROM workflow_enrollments we JOIN contacts ct ON ct.id=we.contact_id WHERE we.workflow_id=? ORDER BY we.id DESC LIMIT 300', (workflow_id,)).fetchall()
+    c.close()
+    return jsonify({'logs': [dict(r) for r in logs], 'enrollments': [dict(r) for r in enr]})
+
+
+@app.post('/api/workflows/<workflow_id>/enrollments/<int:enr_id>/stop')
+@require_auth
+def stop_enrollment(workflow_id, enr_id):
+    c = db()
+    n = c.execute("UPDATE workflow_enrollments SET status='stopped', completed_at=? WHERE id=? AND workflow_id=? AND status='active' AND workflow_id IN (SELECT id FROM workflows WHERE account_id=?)",
+                  (now_iso(), enr_id, workflow_id, g.account['id'])).rowcount
+    c.commit()
+    c.close()
+    return jsonify({'ok': bool(n)})
+
 
 WORKFLOW_TEMPLATES = [
-    {'name': 'Welcome Sequence', 'trigger_type': 'contact_created', 'steps': [{'action': 'send_sms', 'config': {'message': 'Hi {first_name}! Thanks for reaching out. We\'ll be in touch soon.'}}, {'action': 'wait', 'config': {'minutes': 1440}}, {'action': 'send_sms', 'config': {'message': 'Hi {first_name}, just checking in. Do you have any questions?'}}]},
-    {'name': 'Form Follow-Up', 'trigger_type': 'form_submitted', 'steps': [{'action': 'send_sms', 'config': {'message': 'Thanks for your inquiry! We\'ll get back to you within 24 hours.'}}, {'action': 'wait', 'config': {'minutes': 60}}, {'action': 'send_sms', 'config': {'message': 'Hi {first_name}, following up on your form submission. Can we help?'}}]},
-    {'name': 'No-Reply Follow-Up', 'trigger_type': 'customer_replied', 'steps': [{'action': 'wait', 'config': {'minutes': 2880}}, {'action': 'send_sms', 'config': {'message': 'Hi {first_name}, just wanted to make sure you got our last message. Any questions?'}}]},
-    {'name': 'Appointment Reminder', 'trigger_type': 'tag_added', 'trigger_config': {'tag': 'appointment-booked'}, 'steps': [{'action': 'send_sms', 'config': {'message': 'Reminder: Your appointment is coming up. Reply CONFIRM to confirm.'}}, {'action': 'wait', 'config': {'minutes': 1440}}, {'action': 'send_sms', 'config': {'message': 'Your appointment is tomorrow. See you then!'}}]},
+    {'name': 'Welcome Sequence', 'trigger_type': 'contact_created', 'trigger_config': {'stop_on_reply': True}, 'steps': [
+        {'action': 'send_sms', 'config': {'message': "Hi {{contact.first_name|there}}! Thanks for reaching out to {{location.name}}. We'll be in touch soon."}},
+        {'action': 'wait', 'config': {'minutes': 1440}},
+        {'action': 'send_sms', 'config': {'message': 'Hi {{contact.first_name|there}}, just checking in. Do you have any questions?'}}]},
+    {'name': 'Form Follow-Up', 'trigger_type': 'form_submitted', 'trigger_config': {'stop_on_reply': True}, 'steps': [
+        {'action': 'send_sms', 'config': {'message': "Thanks for your inquiry, {{contact.first_name|there}}! We'll get back to you within 24 hours. — {{location.name}}"}},
+        {'action': 'add_tag', 'config': {'tag': 'form lead'}},
+        {'action': 'wait', 'config': {'minutes': 60}},
+        {'action': 'send_sms', 'config': {'message': 'Hi {{contact.first_name|there}}, following up on your form submission. When is a good time to talk?'}}]},
+    {'name': 'Reply Alert (email me)', 'trigger_type': 'customer_replied', 'trigger_config': {'allow_reentry': True}, 'steps': [
+        {'action': 'add_tag', 'config': {'tag': 'replied'}},
+        {'action': 'internal_notify', 'config': {'to': '{{user.email}}', 'subject': 'New reply from {{contact.full_name|a lead}}', 'body': '{{contact.full_name}} ({{contact.phone}}) replied by SMS. Open KoldEmail CRM to respond.'}}]},
+    {'name': 'Appointment Reminder', 'trigger_type': 'tag_added', 'trigger_config': {'tag': 'appointment-booked'}, 'steps': [
+        {'action': 'send_sms', 'config': {'message': 'Hi {{contact.first_name|there}}, your appointment with {{location.name}} is confirmed. Reply CONFIRM to confirm.'}},
+        {'action': 'wait', 'config': {'minutes': 1440}},
+        {'action': 'send_sms', 'config': {'message': 'Reminder: your appointment with {{location.name}} is coming up. See you then!'}}]},
+    {'name': 'Cold Outreach Follow-Up (3 touch)', 'trigger_type': 'tag_added', 'trigger_config': {'tag': 'outreach', 'stop_on_reply': True}, 'steps': [
+        {'action': 'send_sms', 'config': {'message': 'Hi {{contact.first_name|there}}, this is {{user.first_name}} with {{location.name}}. Quick question — are you still the owner of {{contact.address1|the property}}?'}},
+        {'action': 'wait', 'config': {'minutes': 2880}},
+        {'action': 'send_sms', 'config': {'message': 'Hi {{contact.first_name|there}}, just following up on my last text. Any interest?'}},
+        {'action': 'wait', 'config': {'minutes': 4320}},
+        {'action': 'send_sms', 'config': {'message': "Last check-in from {{location.name}}. If now isn't a good time, no worries. Reply STOP to opt out."}},
+        {'action': 'add_tag', 'config': {'tag': 'no response'}}]},
 ]
+
 
 @app.get('/api/workflow-templates')
 @require_auth
 def list_workflow_templates():
     return jsonify({'templates': WORKFLOW_TEMPLATES})
 
-# --- STOP Keyword Handling ---
+# --- Inbound SMS ---
+
+STOP_WORDS = {'stop', 'stopall', 'stop all', 'unsubscribe', 'opt out', 'opt-out', 'optout', 'quit', 'cancel', 'end', 'remove me', 'do not contact', 'revoke'}
+START_WORDS = {'start', 'unstop', 'subscribe'}
+
 
 def check_stop_keywords(body, account_id, contact_id, phone):
-    """Auto-DNC contacts who reply with STOP keywords."""
-    stop_words = ['stop', 'unsubscribe', 'opt out', 'opt-out', 'optout', 'quit', 'cancel', 'end', 'remove me', 'do not contact']
-    if body.lower().strip() in stop_words:
-        c = db()
-        c.execute('UPDATE contacts SET dnd=1 WHERE id=?', (contact_id,))
-        c.execute('INSERT INTO blocked_numbers(account_id, phone, reason, created_at) VALUES (?, ?, ?, ?)', (account_id, phone, 'STOP keyword', now_iso()))
-        log_activity(c, contact_id, account_id, 'dnd', f'Auto-DNC: replied "{body}"')
-        c.commit(); c.close()
-        return True
-    return False
+    """Auto-DNC on STOP words; START re-subscribes. Returns 'stop', 'start' or None."""
+    word = re.sub(r'[^a-z\- ]', '', (body or '').lower()).strip()
+    c = db()
+    try:
+        if word in STOP_WORDS:
+            c.execute('UPDATE contacts SET dnd=1, updated_at=? WHERE id=?', (now_iso(), contact_id))
+            if not is_blocked(c, account_id, phone):
+                c.execute('INSERT INTO blocked_numbers(account_id, phone, reason, created_at) VALUES (?, ?, ?, ?)', (account_id, phone, 'STOP keyword', now_iso()))
+            log_activity(c, contact_id, account_id, 'dnd', f'Auto-DNC: replied "{body.strip()[:50]}"')
+            c.commit()
+            return 'stop'
+        if word in START_WORDS:
+            c.execute('UPDATE contacts SET dnd=0, updated_at=? WHERE id=?', (now_iso(), contact_id))
+            c.execute('DELETE FROM blocked_numbers WHERE account_id=? AND phone=?', (account_id, phone))
+            log_activity(c, contact_id, account_id, 'dnd', 'Re-subscribed (START)')
+            c.commit()
+            return 'start'
+        return None
+    finally:
+        c.close()
 
-# --- Twilio Webhook ---
+
+def handle_inbound_sms(acct, from_phone, body):
+    aid = acct['id']
+    c = db()
+    contact = c.execute('SELECT * FROM contacts WHERE account_id=? AND phone=? ORDER BY id LIMIT 1', (aid, from_phone)).fetchone()
+    created = False
+    if not contact:
+        cid = insert_contact(c, aid, {'phone': from_phone, 'source': 'sms-inbound'})
+        log_activity(c, cid, aid, 'created', 'Created from inbound SMS')
+        contact = c.execute('SELECT * FROM contacts WHERE id=?', (cid,)).fetchone()
+        created = True
+    cid = contact['id']
+    conv = get_or_create_conversation(c, aid, cid)
+    now = now_iso()
+    c.execute('INSERT INTO messages(conversation_id, direction, body, sent_at, status) VALUES (?, ?, ?, ?, ?)', (conv['id'], 'inbound', body, now, 'received'))
+    c.execute('UPDATE conversations SET last_message=?, last_direction=?, last_at=?, unread=unread+1 WHERE id=?', (body, 'inbound', now, conv['id']))
+    c.execute('UPDATE contacts SET last_activity_at=? WHERE id=?', (now, cid))
+    log_activity(c, cid, aid, 'sms_in', body[:300])
+    c.commit()
+    c.close()
+    kw = check_stop_keywords(body, aid, cid, from_phone)
+    stop_on_reply(aid, cid)
+    if created:
+        trigger_workflows('contact_created', cid, aid)
+    if kw != 'stop':
+        trigger_workflows('customer_replied', cid, aid, {'body': body})
+    if kw is None and acct['ai_enabled'] and acct['ai_key'] and not contact['dnd']:
+        threading.Thread(target=ai_reply_to_contact, args=(aid, cid), daemon=True).start()
+    return cid
+
 
 @app.post('/webhooks/sms/twilio')
 def twilio_webhook():
-    from_num = request.form.get('From', '')
-    to_num = request.form.get('To', '')
+    empty = ('<?xml version="1.0" encoding="UTF-8"?><Response></Response>', 200, {'Content-Type': 'text/xml'})
+    phone = normalize_phone(request.form.get('From', ''))
+    to_phone = normalize_phone(request.form.get('To', ''))
     body = request.form.get('Body', '')
-    phone = normalize_phone(from_num)
-    to_phone = normalize_phone(to_num)
+    if not phone or not to_phone:
+        return empty
     c = db()
-    acct = c.execute('SELECT * FROM accounts WHERE twilio_phone=? AND active=1', (to_phone,)).fetchone()
+    acct = c.execute('SELECT * FROM accounts WHERE twilio_phone=? AND active=1 ORDER BY id LIMIT 1', (to_phone,)).fetchone()
+    c.close()
+    if acct:
+        handle_inbound_sms(acct, phone, body)
+    return empty
+
+
+@app.post('/webhooks/sms/inbound/<api_key>')
+def generic_inbound(api_key):
+    """Inbound SMS for non-Twilio providers: POST {from, body} (JSON or form)."""
+    d = request.get_json(silent=True) or request.form.to_dict()
+    c = db()
+    acct = c.execute('SELECT * FROM accounts WHERE api_key=? AND active=1', (api_key,)).fetchone()
+    c.close()
     if not acct:
-        acct = c.execute('SELECT * FROM accounts WHERE twilio_phone LIKE ? AND active=1', (f'%{to_phone[-10:]}',)).fetchone()
-    if not acct:
-        c.close()
-        return '<?xml version="1.0" encoding="UTF-8"?><Response></Response>', 200, {'Content-Type': 'text/xml'}
-    account_id = acct['id']
-    contact = c.execute('SELECT * FROM contacts WHERE account_id=? AND phone=?', (account_id, phone)).fetchone()
-    if not contact:
-        c.execute('INSERT INTO contacts(account_id, name, phone, source, created_at) VALUES (?, ?, ?, ?, ?)', (account_id, '', phone, 'sms-inbound', now_iso()))
-        contact_id = c.execute('SELECT last_insert_rowid()').fetchone()[0]
-    else:
-        contact_id = contact['id']
-    conv = get_or_create_conversation(c, account_id, contact_id)
-    c.execute('UPDATE conversations SET last_message=?, last_direction=?, last_at=?, unread=1 WHERE id=?', (body, 'inbound', now_iso(), conv['id']))
-    c.execute('INSERT INTO messages(conversation_id, direction, body, sent_at) VALUES (?, ?, ?, ?)', (conv['id'], 'inbound', body, now_iso()))
-    c.commit(); c.close()
-    # Auto-DNC on STOP keywords
-    check_stop_keywords(body, account_id, contact_id, phone)
-    trigger_workflows('customer_replied', contact_id, account_id)
-    # AI auto-reply if enabled
-    if acct['ai_enabled'] and acct['ai_key']:
-        try:
-            msgs = c.execute('SELECT * FROM messages WHERE conversation_id=? ORDER BY sent_at DESC LIMIT 10', (conv['id'],)).fetchall()
-            reply = ai_generate_reply(acct, list(reversed(msgs)), contact['name'] if contact else '')
-            if reply:
-                sms = get_sms_provider(acct)
-                if sms:
-                    sms.send(phone, reply)
-                    c2 = db()
-                    c2.execute('INSERT INTO messages(conversation_id, direction, body, sent_at) VALUES (?, ?, ?, ?)', (conv['id'], 'outbound', reply, now_iso()))
-                    c2.execute('UPDATE conversations SET last_message=?, last_direction=?, last_at=? WHERE id=?', (reply, 'outbound', now_iso(), conv['id']))
-                    c2.commit(); c2.close()
-        except Exception as e:
-            print(f'[AI] Auto-reply error: {e}')
-    return '<?xml version="1.0" encoding="UTF-8"?><Response></Response>', 200, {'Content-Type': 'text/xml'}
+        return err('Unknown account', 404)
+    phone = normalize_phone(d.get('from') or d.get('From') or d.get('phone') or '')
+    body = str(d.get('body') or d.get('Body') or d.get('message') or '')
+    if not phone:
+        return err('"from" must be a valid phone number')
+    return jsonify({'ok': True, 'contact_id': handle_inbound_sms(acct, phone, body)})
 
-# --- Health ---
+# --- Startup ---
 
-@app.get('/health')
-def health():
-    return jsonify({'ok': True, 'service': 'koldemail', 'time': now_iso()})
 
-# --- Dashboard HTML (loaded from separate file to keep app.py manageable) ---
+init_db()
+_workers_started = False
 
+
+def start_workers():
+    global _workers_started
+    if _workers_started:
+        return
+    _workers_started = True
+    threading.Thread(target=workflow_worker, daemon=True, name='workflow-worker').start()
+    threading.Thread(target=campaign_worker, daemon=True, name='campaign-worker').start()
+
+
+if os.environ.get('KOLDEMAIL_NO_WORKERS') != '1':
+    start_workers()
 
 if __name__ == '__main__':
-    app.run(host='0.0.0.0', port=5000, debug=False)
+    app.run(host=os.environ.get('HOST', '127.0.0.1'), port=int(os.environ.get('PORT', 5000)), debug=False, threaded=True)

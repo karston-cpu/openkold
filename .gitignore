@@ -1,0 +1,10 @@
+# Runtime data — never commit customer databases or secrets
+data/
+*.db
+*.db-shm
+*.db-wal
+.env
+__pycache__/
+*.pyc
+.venv/
+venv/
