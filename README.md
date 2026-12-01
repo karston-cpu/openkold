@@ -35,6 +35,7 @@ The open-source GoHighLevel alternative: contacts, 2-way SMS + email + web chat,
 - **Web chat widget** — "Text us" bubble for any website; creates the contact, lands in Conversations, instant SMS back
 - **Your own email** — per sub-account Gmail / Workspace / Outlook / Zoho / any SMTP, IMAP reply sync, bounce handling, daily limits
 - **Trigger links, quiet hours, spintax** — per-contact tracked links, sending windows per time zone, `{Hi|Hey}` variations
+- **Import from HighLevel** — paste a read-only Private Integration token: contacts (tags, custom fields, opt-outs), pipelines + opportunities, calendars, trigger links, SMS templates, notes, message history; workflows as drafts; phone-number move plan. Safe to re-run, token never stored
 - **Sendivo** — API key, number picker, delivery status, AI reply classification, signed webhooks
 
 ## Quick start

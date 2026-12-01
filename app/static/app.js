@@ -1449,17 +1449,147 @@ function formEmbed(key) {
 // SETTINGS
 // =====================================================================
 const TZS = ['America/New_York', 'America/Chicago', 'America/Denver', 'America/Phoenix', 'America/Los_Angeles', 'America/Anchorage', 'Pacific/Honolulu', 'America/Puerto_Rico', 'America/Toronto', 'America/Vancouver', 'Europe/London', 'Europe/Berlin', 'Australia/Sydney', 'UTC'];
-const SET_TABS = [['business', 'Business Profile'], ['phone', 'Phone & SMS'], ['email', 'Email'], ['integrations', 'Integrations'], ['ai', 'AI Assistant'], ['fields', 'Custom Fields'], ['tags', 'Tags'], ['team', 'Team'], ['accounts', 'Sub-Accounts'], ['appearance', 'Appearance'], ['api', 'API & Webhooks']];
+const SET_TABS = [['business', 'Business Profile'], ['phone', 'Phone & SMS'], ['email', 'Email'], ['integrations', 'Integrations'], ['highlevel', 'Import from HighLevel'], ['ai', 'AI Assistant'], ['fields', 'Custom Fields'], ['tags', 'Tags'], ['team', 'Team'], ['accounts', 'Sub-Accounts'], ['appearance', 'Appearance'], ['api', 'API & Webhooks']];
 async function pageSettings(args) {
   const tab = SET_TABS.find((t) => t[0] === args[0]) ? args[0] : 'business';
   const s = await api('/settings');
   S.settings = s;
   $('#page').innerHTML = `<div class="tabs">${SET_TABS.map(([k, l]) => `<a class="tab ${k === tab ? 'active' : ''}" href="#/settings/${k}" style="text-decoration:none">${l}</a>`).join('')}</div><div id="set-body"></div>`;
-  await ({ business: setBusiness, phone: setPhone, email: setEmail, integrations: setIntegrations, ai: setAI, fields: setFields, tags: setTags, team: setTeam, accounts: setAccounts, appearance: setAppearance, api: setApi })[tab](s);
+  await ({ business: setBusiness, phone: setPhone, email: setEmail, integrations: setIntegrations, highlevel: setHighLevel, ai: setAI, fields: setFields, tags: setTags, team: setTeam, accounts: setAccounts, appearance: setAppearance, api: setApi })[tab](s);
 }
 async function saveSettings(body, msg = 'Saved') { const r = await act(() => patch('/settings', body), msg); if (r) { S.settings = await api('/settings'); loadAccounts(); } return r; }
 function setAppearance() {
   $('#set-body').innerHTML = `<div class="card" style="max-width:560px"><h3>Appearance</h3><p class="muted small" style="margin-bottom:14px">Pick a theme and accent color. Saved on this device — you can also change it any time from the palette button at the bottom of the sidebar.</p><div id="appearance-body">${themePickerHtml(getTheme())}</div></div>`;
+}
+// ---------- Settings: Import from HighLevel ----------
+const HL = { token: '', loc: '', pv: null, timer: null };
+const HL_NOTES = { profile: 'Fills in blank business details only', custom_fields: 'Creates any fields you don\'t have yet', tags: 'Including tags no contact is using',
+  contacts: 'With tags, custom field values and opt-outs (DND)', pipelines: 'Pipelines, stages and every opportunity', calendars: 'Name, description and appointment length',
+  links: 'Messages that use them are re-pointed automatically', templates: 'Your saved text snippets', workflows: '', notes: 'One request per contact, so slower on big accounts',
+  messages: 'Past texts, emails and web chats in each contact\'s thread (slower)' };
+async function setHighLevel() {
+  clearInterval(HL.timer);
+  const d = await api('/ghl/imports');
+  const running = d.imports.find((j) => j.status === 'running');
+  if (running) return hlShowJob(running.id);
+  const past = d.imports.map((j) => `<tr><td>${esc(j.location_name || j.location_id)}</td><td>${pill(j.status)}</td><td>${fmtDate(j.created_at)}</td><td class="muted small">${esc(j.user_email)}</td><td style="text-align:right"><button class="btn-sec btn-sm" onclick="hlShowJob('${esc(j.id)}')">View report</button></td></tr>`).join('');
+  $('#set-body').innerHTML = `<div class="card" style="max-width:860px"><h3>Switch from HighLevel</h3>
+    <p class="muted small" style="margin-bottom:10px">Bring a HighLevel sub-account over in a few minutes: contacts with their tags, custom fields and opt-outs, pipelines and opportunities, calendars, trigger links, text templates, workflows, notes and message history. This only <b>reads</b> from HighLevel. Nothing there is changed, and nothing is sent to your contacts.</p>
+    <ol class="steps-list"><li>In HighLevel, open the sub-account and go to <b>Settings → Private Integrations → Create new integration</b>.</li>
+    <li>Tick the <b>View</b> permission for: Contacts, Locations, Custom Fields, Tags, Templates, Opportunities, Calendars, Links, Workflows, Conversations, Conversation Messages and Phone Numbers. Anything you leave out is simply skipped.</li>
+    <li>Copy the token and paste it below. The <b>Location ID</b> is on <b>Settings → Business Profile</b>.</li></ol>
+    <div class="grid2" style="margin-top:14px"><div class="fg"><label>Private Integration token</label><input id="hl-token" type="password" autocomplete="off" placeholder="pit-…"></div>
+    <div class="fg"><label>Location ID</label><input id="hl-loc" autocomplete="off" placeholder="e.g. ve9EPM428h8vShlRW1KT" value="${esc(HL.loc)}"></div></div>
+    <div class="row"><button id="hl-check" onclick="hlPreview(this)">Check connection</button><span class="muted small">The token is used for this import only. It is never saved.</span></div>
+    <p class="hint" style="margin-top:12px">Importing into a client's own account? Switch to that sub-account first (top left), then run this once per HighLevel sub-account.</p></div>
+    ${past ? `<div class="card" style="max-width:860px;margin-top:14px"><h3>Past imports</h3><div class="table-wrap hl-tw"><table><thead><tr><th>HighLevel sub-account</th><th>Status</th><th>Started</th><th>By</th><th></th></tr></thead><tbody>${past}</tbody></table></div></div>` : ''}`;
+}
+async function hlPreview(btn) {
+  const token = $('#hl-token').value.trim(), loc = $('#hl-loc').value.trim();
+  if (!token || !loc) return toast('Paste the token and the Location ID', 'err');
+  btn.disabled = true; btn.textContent = 'Checking…';
+  const pv = await act(() => post('/ghl/preview', { token, location_id: loc }));
+  btn.disabled = false; btn.textContent = 'Check connection';
+  if (!pv) return;
+  Object.assign(HL, { token, loc, pv });
+  hlChoose();
+}
+function hlChoose() {
+  const pv = HL.pv, sec = pv.sections;
+  const rows = pv.order.map((k) => {
+    const s = sec[k] || { ok: false };
+    let count = s.count == null ? '' : Number(s.count).toLocaleString(), note = HL_NOTES[k] || '';
+    if (k === 'pipelines' && s.ok) count = `${s.count} pipeline${s.count === 1 ? '' : 's'}${s.opportunities != null ? ` · ${Number(s.opportunities).toLocaleString()} opportunities` : ''}`;
+    if (k === 'workflows' && s.ok) note = !s.count ? '' : s.full_export ? 'Steps are copied over as drafts for you to check (beta)' : 'HighLevel has not switched on step export for this sub-account, so each one comes over as an empty draft: a checklist to rebuild from';
+    if (!s.ok) note = `<span style="color:var(--danger)">${esc(s.error || 'Not available')}</span>`;
+    const on = s.ok && k !== 'notes' && k !== 'messages' && (s.count == null || s.count > 0);
+    return `<tr><td style="white-space:nowrap"><label class="check"><input type="checkbox" class="hl-sec" value="${k}" ${on ? 'checked' : ''} ${s.ok ? '' : 'disabled'}> <b>${esc(pv.labels[k])}</b></label></td><td>${esc(count)}</td><td class="muted small">${note}</td></tr>`;
+  }).join('');
+  $('#set-body').innerHTML = `<div class="card" style="max-width:860px"><div class="card-head"><h3>Connected to ${esc(pv.location.name || 'HighLevel')}</h3>${pill('active')}</div>
+    <p class="muted small" style="margin-bottom:10px">Pick what to bring over. You can run this again later: anything already imported is matched and skipped, never duplicated.</p>
+    <div class="table-wrap hl-tw"><table><thead><tr><th>Bring over</th><th>Found in HighLevel</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>
+    <div class="fg" style="max-width:420px;margin-top:14px"><label>If a contact is already here (same phone or email)</label><select id="hl-dup"><option value="update">Update it with HighLevel's details</option><option value="skip">Leave it as it is</option></select></div>
+    <p class="hint">Imported contacts are not added to any workflow and get no messages. Anyone marked Do Not Disturb in HighLevel stays opted out here. Workflows always arrive as drafts.</p>
+    <div class="row" style="margin-top:12px"><button onclick="hlStart(this)">Start import</button><button class="btn-sec" onclick="setHighLevel()">Back</button></div></div>
+    ${hlPhoneCard(pv.phone, pv.location_id)}`;
+}
+async function hlStart(btn) {
+  const sections = $$('.hl-sec:checked').map((x) => x.value);
+  if (!sections.length) return toast('Pick at least one thing to import', 'err');
+  btn.disabled = true;
+  const r = await act(() => post('/ghl/import', { token: HL.token, location_id: HL.loc, sections, duplicate_mode: $('#hl-dup').value, location_name: HL.pv.location.name }));
+  btn.disabled = false;
+  if (!r) return;
+  HL.token = '';
+  hlShowJob(r.id);
+}
+async function hlShowJob(id) {
+  clearInterval(HL.timer);
+  const draw = async () => {
+    if (!$('#set-body') || !location.hash.startsWith('#/settings/highlevel')) return clearInterval(HL.timer);
+    let d;
+    try { d = await api(`/ghl/imports/${id}`); } catch (e) { clearInterval(HL.timer); return; }
+    const j = d.import;
+    if (j.status !== 'running') clearInterval(HL.timer);
+    hlRenderJob(j, d.labels);
+  };
+  await draw();
+  HL.timer = setInterval(draw, 1500);
+  S.timers.push(HL.timer);
+}
+function hlRenderJob(j, labels) {
+  const done = j.status !== 'running', rp = j.report || {};
+  const rows = (j.options.sections || []).map((k) => {
+    const p = j.progress[k] || {}, st = p.status || 'pending';
+    const pct = st === 'done' ? 100 : p.total ? Math.min(100, Math.round(100 * (p.done || 0) / p.total)) : st === 'running' ? 8 : 0;
+    const bits = [];
+    if (p.created) bits.push(`${Number(p.created).toLocaleString()} added`);
+    if (p.updated) bits.push(k === 'profile' ? `${p.updated} blank detail${p.updated === 1 ? '' : 's'} filled in` : `${Number(p.updated).toLocaleString()} updated`);
+    if (p.skipped) bits.push(`${Number(p.skipped).toLocaleString()} already here or skipped`);
+    if (k === 'workflows' && st === 'done') { bits.length = 0; bits.push(`${p.converted || 0} copied with steps`, `${p.rebuild || 0} to rebuild`); if (p.skipped) bits.push(`${p.skipped} already here`); }
+    if (st === 'running' && p.total) bits.unshift(`${Number(p.done || 0).toLocaleString()} of ${Number(p.total).toLocaleString()}`);
+    return `<tr><td><b>${esc(labels[k])}</b></td><td style="width:110px">${pill(st === 'pending' ? 'draft' : st).replace('>draft<', '>waiting<')}</td><td style="width:160px"><div class="progress"><div style="width:${pct}%"></div></div></td>
+      <td class="small ${st === 'error' ? '' : 'muted'}" ${st === 'error' ? 'style="color:var(--danger)"' : ''}>${esc(st === 'error' ? p.error : bits.join(' · '))}</td></tr>`;
+  }).join('');
+  const wf = (rp.workflows || []).filter((w) => w.result !== 'exists');
+  const wfHtml = wf.length ? `<div class="card" style="max-width:860px;margin-top:14px"><h3>Workflows</h3>
+    <p class="muted small" style="margin-bottom:8px">Every workflow arrives as a <b>draft</b>, so nothing fires until you have checked it and pressed Publish.${wf.some((w) => w.result === 'rebuild') ? ' HighLevel only lets some sub-accounts export workflow steps. The ones marked "Rebuild" came over as an empty draft with the same name: open it, add the steps, publish.' : ''}</p>
+    <div class="table-wrap hl-tw"><table><thead><tr><th>Workflow</th><th>In HighLevel</th><th>Result</th><th></th></tr></thead><tbody>${wf.map((w) => `<tr><td><b>${esc(w.name)}</b>${(w.notes || []).length ? `<ul class="small muted" style="margin:4px 0 0 16px">${w.notes.map((n) => `<li>${esc(n)}</li>`).join('')}</ul>` : ''}</td><td>${esc(w.ghl_status || '')}</td>
+      <td>${w.result === 'converted' ? `<span class="pill st-done">${w.steps} step${w.steps === 1 ? '' : 's'} copied</span>` : '<span class="pill st-paused">Rebuild</span>'}</td>
+      <td style="text-align:right">${w.id ? `<button class="btn-sec btn-sm" onclick="openWorkflow('${esc(w.id)}')">Open</button>` : ''}</td></tr>`).join('')}</tbody></table></div></div>` : '';
+  const warn = (rp.warnings || []).length ? `<div class="card" style="max-width:860px;margin-top:14px"><h3>Worth a look</h3><ul class="steps-list">${rp.warnings.map((w) => `<li>${esc(w)}</li>`).join('')}</ul></div>` : '';
+  const links = (rp.links || []).length ? `<p class="hint" style="margin-top:10px">Trigger links got new merge fields here: ${rp.links.map((l) => `<span class="mono">${esc(l.token)}</span>`).join(', ')}. Imported templates and workflows already use them.</p>` : '';
+  const next = done && j.status === 'completed' ? `<div class="card" style="max-width:860px;margin-top:14px"><h3>Finish the switch</h3><ol class="steps-list">
+    <li><b>Texting:</b> connect a number in <a href="#/settings/phone">Phone &amp; SMS</a>. See the phone number plan below.</li>
+    <li><b>Email:</b> connect your Gmail or other mailbox in <a href="#/settings/email">Email</a>.</li>
+    <li><b>Workflows:</b> open each draft in <a href="#/workflows">Workflows</a>, check it, then publish.</li>
+    <li><b>Forms and websites:</b> point your forms at this account (<a href="#/forms">Forms</a>) or rebuild pages in <a href="#/sites">Sites &amp; Funnels</a>.</li>
+    <li><b>Calendars:</b> set your hours in <a href="#/calendars">Calendars</a> and share the new booking links.</li></ol></div>` : '';
+  $('#set-body').innerHTML = `<div class="card" style="max-width:860px"><div class="card-head"><h3>Import from HighLevel${j.location_name ? `: ${esc(j.location_name)}` : ''}</h3>${pill(j.status)}</div>
+    <p class="muted small" style="margin-bottom:10px">${done ? (j.status === 'completed' ? `Finished ${fmtDate(j.finished_at)}. <a href="#/contacts">See your contacts</a>.` : esc(j.error || 'The import stopped.') + ' You can run it again: nothing gets duplicated.') : 'Working… you can leave this page; the import keeps running.'}</p>
+    <div class="table-wrap hl-tw"><table><tbody>${rows}</tbody></table></div>${links}
+    ${done ? '<div class="row" style="margin-top:12px"><button class="btn-sec" onclick="setHighLevel()">Import another sub-account</button></div>' : ''}</div>
+    ${done ? wfHtml + warn + next + hlPhoneCard(rp.phone, j.location_id) : ''}`;
+}
+function hlPhoneCard(ph, locId) {
+  if (!ph) return '';
+  const nums = ph.numbers || [];
+  if (!nums.length) return `<div class="card" style="max-width:860px;margin-top:14px"><h3>Phone numbers</h3><p class="muted small">${ph.error ? `We could not read the phone numbers (${esc(ph.error)}). ` : 'No phone numbers were found in this sub-account. '}You can connect or buy a number any time in <a href="#/settings/phone">Phone &amp; SMS</a>.</p></div>`;
+  const list = nums.map((n) => `<span class="tag" style="background:var(--hover);color:var(--text);font-size:12px;padding:4px 10px">${esc(fmtPhone(n.phone))}${n.name && n.name !== n.phone ? ` · ${esc(n.name)}` : ''}${n.default ? ' · default' : ''}</span>`).join(' ');
+  if (ph.lc === false) {
+    return `<div class="card" style="max-width:860px;margin-top:14px"><h3>Phone numbers: nothing to re-verify</h3><div style="margin-bottom:8px">${list}</div>
+      <p class="muted small">These numbers live in your own Twilio account, not in HighLevel. Paste the same Twilio Account SID and Auth Token into <a href="#/settings/phone">Phone &amp; SMS</a> and they work here straight away. Your A2P 10DLC registration stays exactly as it is.</p></div>`;
+  }
+  const req = `Hello,\n\nPlease migrate the phone number(s) below from LC Phone to my own Twilio account.\n\nHighLevel Location ID: ${locId}\nDestination Twilio Account SID: AC________________________________\nNumber(s):\n${nums.map((n) => '  ' + n.phone).join('\n')}\nPreferred cutover window: any weekday, 9am-5pm\n\nPlease do not release or disable the number(s) before the cutover. Thank you.`;
+  return `<div class="card" style="max-width:860px;margin-top:14px"><h3>Phone numbers: keep them, no new numbers needed</h3><div style="margin-bottom:8px">${list}</div>
+    <p class="muted small" style="margin-bottom:8px">These are LeadConnector (LC Phone) numbers. You keep them: HighLevel Support moves them into a Twilio account that you own, usually within 1 to 2 business days.</p>
+    <ol class="steps-list"><li>Create a free <a href="https://www.twilio.com/try-twilio" target="_blank" rel="noopener">Twilio account</a> and copy its <b>Account SID</b> (starts with AC).</li>
+    <li>Send this request to HighLevel Support (the ? button inside HighLevel), with your SID filled in:</li></ol>
+    <textarea id="hl-req" class="mono" rows="9" style="margin:8px 0;font-size:12px">${esc(req)}</textarea>
+    <div class="row"><button class="btn-sec btn-sm" onclick="navigator.clipboard.writeText($('#hl-req').value).then(()=>toast('Copied'))">${ic('copy')}Copy request</button></div>
+    <ol class="steps-list" start="3"><li>In Twilio, register your business for texting (<b>A2P 10DLC</b>: brand, then campaign). The carriers tie this registration to the account, not the number, so it has to be done once in your Twilio account. Approval can take from a few days to a few weeks.</li>
+    <li>Paste the Twilio SID, token and number into <a href="#/settings/phone">Phone &amp; SMS</a>.</li></ol>
+    <p class="hint" style="margin-top:10px">To avoid downtime, keep texting from HighLevel until Twilio approves the registration, then ask Support for the cutover. Don't cancel HighLevel or release the numbers before the move is confirmed.</p></div>`;
 }
 async function setIntegrations() {
   const d = await api('/integrations'); const gg = d.google;

@@ -267,3 +267,6 @@ a.btn,a.btn:hover{text-decoration:none;color:var(--on-accent)}a.btn.btn-sec,a.bt
 .se-add{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}.se-add button{display:flex;flex-direction:column;align-items:center;gap:6px;padding:14px 8px;font-size:13px}
 .se-sw{width:30px;height:30px;border-radius:50%;border:2px solid transparent;padding:0;box-shadow:none}.se-sw.on{border-color:var(--text);outline:2px solid var(--card);outline-offset:-4px}.se-ai{margin-top:14px;padding-top:10px;border-top:1px solid var(--border)}
 @media(max-width:900px){.se{grid-template-columns:1fr;height:auto}.se-right{height:70vh}}
+
+.table-wrap.hl-tw{min-height:0;max-height:none}
+.hl-tw td{vertical-align:top}

@@ -190,6 +190,7 @@ CREATE TABLE IF NOT EXISTS uploads (id TEXT PRIMARY KEY, account_id INTEGER NOT 
 CREATE TABLE IF NOT EXISTS review_requests (id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL, contact_id INTEGER NOT NULL, code TEXT UNIQUE NOT NULL, channel TEXT DEFAULT 'sms', sent_at TEXT NOT NULL, opened_at TEXT DEFAULT '', rating INTEGER DEFAULT 0, feedback TEXT DEFAULT '', rated_at TEXT DEFAULT '', went_to_google INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS ai_usage (id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER, kind TEXT DEFAULT '', platform_key INTEGER DEFAULT 0, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS calls (id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL, contact_id INTEGER, call_sid TEXT DEFAULT '', from_phone TEXT DEFAULT '', status TEXT DEFAULT '', duration INTEGER DEFAULT 0, texted_back INTEGER DEFAULT 0, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS ghl_imports (id TEXT PRIMARY KEY, account_id INTEGER NOT NULL, user_email TEXT DEFAULT '', location_id TEXT DEFAULT '', location_name TEXT DEFAULT '', options TEXT DEFAULT '{}', status TEXT DEFAULT 'running', error TEXT DEFAULT '', progress TEXT DEFAULT '{}', report TEXT DEFAULT '{}', created_at TEXT NOT NULL, finished_at TEXT DEFAULT '', FOREIGN KEY(account_id) REFERENCES accounts(id));
 CREATE TABLE IF NOT EXISTS trigger_links (id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL, name TEXT NOT NULL, slug TEXT NOT NULL, url TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE(account_id, slug), FOREIGN KEY(account_id) REFERENCES accounts(id));
 CREATE TABLE IF NOT EXISTS short_links (code TEXT PRIMARY KEY, account_id INTEGER NOT NULL, contact_id INTEGER, link_id INTEGER, campaign_id TEXT, channel TEXT DEFAULT '', url TEXT NOT NULL, clicks INTEGER DEFAULT 0, first_clicked_at TEXT DEFAULT '', created_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_short_links_campaign ON short_links(campaign_id);
@@ -228,7 +229,7 @@ MIGRATION_COLUMNS = {
         'address1': "TEXT DEFAULT ''", 'city': "TEXT DEFAULT ''", 'state': "TEXT DEFAULT ''",
         'postal_code': "TEXT DEFAULT ''", 'country': "TEXT DEFAULT ''", 'website': "TEXT DEFAULT ''",
         'date_of_birth': "TEXT DEFAULT ''", 'timezone': "TEXT DEFAULT ''",
-        'updated_at': "TEXT DEFAULT ''", 'last_activity_at': "TEXT DEFAULT ''", 'email_dnd': 'INTEGER DEFAULT 0',
+        'updated_at': "TEXT DEFAULT ''", 'last_activity_at': "TEXT DEFAULT ''", 'email_dnd': 'INTEGER DEFAULT 0', 'external_id': "TEXT DEFAULT ''",
     },
     'campaigns': {
         'scheduled_at': "TEXT DEFAULT ''", 'started_at': "TEXT DEFAULT ''", 'completed_at': "TEXT DEFAULT ''",
@@ -240,6 +241,7 @@ MIGRATION_COLUMNS = {
     'messages': {'status': "TEXT DEFAULT ''", 'error': "TEXT DEFAULT ''", 'channel': "TEXT DEFAULT 'sms'", 'subject': "TEXT DEFAULT ''", 'opened_at': "TEXT DEFAULT ''",
                  'provider_id': "TEXT DEFAULT ''", 'reply_class': "TEXT DEFAULT ''", 'media': "TEXT DEFAULT ''"},
     'templates': {'updated_at': "TEXT DEFAULT ''"},
+    'opportunities': {'external_id': "TEXT DEFAULT ''"},
     'calendars': {'google_connection_id': 'INTEGER DEFAULT NULL', 'google_calendar_id': "TEXT DEFAULT ''", 'google_check_busy': 'INTEGER DEFAULT 1'},
     'appointments': {'google_event_id': "TEXT DEFAULT ''", 'google_sync_error': "TEXT DEFAULT ''"},
 }
@@ -281,6 +283,9 @@ CREATE INDEX IF NOT EXISTS idx_calendars ON calendars(account_id);
 CREATE INDEX IF NOT EXISTS idx_appts_cal ON appointments(calendar_id, start_at);
 CREATE INDEX IF NOT EXISTS idx_appts_contact ON appointments(contact_id, start_at);
 CREATE INDEX IF NOT EXISTS idx_appts_account ON appointments(account_id, start_at);
+CREATE INDEX IF NOT EXISTS idx_contacts_external ON contacts(account_id, external_id);
+CREATE INDEX IF NOT EXISTS idx_opps_external ON opportunities(account_id, external_id);
+CREATE INDEX IF NOT EXISTS idx_ghl_imports ON ghl_imports(account_id, created_at);
 '''
 
 
@@ -320,6 +325,7 @@ def init_db():
     # Recipients that were mid-send when the process stopped: never resend (could double-text).
     c.execute("UPDATE campaign_contacts SET status='failed', error='Interrupted by restart' WHERE status='processing'")
     c.execute("UPDATE import_jobs SET status='failed', finished_at=? WHERE status='running'", (now_iso(),))
+    c.execute("UPDATE ghl_imports SET status='failed', error='Interrupted by a restart — run it again; nothing gets duplicated', finished_at=? WHERE status='running'", (now_iso(),))
     c.commit()
     c.close()
 
@@ -7660,6 +7666,1085 @@ def email_reply_worker():
                 poll_account_inbox(r['id'])
         except Exception as e:
             print(f'[IMAP] worker error: {e}', flush=True)
+
+
+# =====================================================================
+# Import from HighLevel (GoHighLevel / LeadConnector API)
+# =====================================================================
+# The Private Integration token is only ever held in memory for the length of the import;
+# it is never written to the database or the logs.
+GHL_BASE = os.environ.get('GHL_API_BASE', 'https://services.leadconnectorhq.com').rstrip('/')  # override only for local testing
+GHL_V2, GHL_V3 = '2021-07-28', 'v3'
+GHL_SECTIONS = [('profile', 'Business profile'), ('custom_fields', 'Custom fields'), ('tags', 'Tags'), ('contacts', 'Contacts'),
+                ('pipelines', 'Pipelines & opportunities'), ('calendars', 'Calendars'), ('links', 'Trigger links'), ('templates', 'SMS templates'),
+                ('workflows', 'Workflows'), ('notes', 'Contact notes'), ('messages', 'Conversation history')]
+GHL_SECTION_KEYS = [k for k, _ in GHL_SECTIONS]
+GHL_PAGE = 100
+_ghl_lock = threading.Lock()
+_ghl_running = {}
+
+
+def _ghl_http(method, url, **kw):
+    """Single HTTP entry point for HighLevel (patched in tests)."""
+    kw.setdefault('timeout', 45)
+    return requests.request(method, url, **kw)
+
+
+def _ghl_sleep(seconds):
+    time.sleep(seconds)
+
+
+class GHLError(Exception):
+    def __init__(self, msg, status=0, code=''):
+        super().__init__(msg)
+        self.status, self.code = status, code
+
+
+def _ghl_friendly(status, msg, code):
+    if code == 'WORKFLOW_API_NOT_ENABLED_FOR_LOCATION':
+        return 'HighLevel has not switched on workflow export for this sub-account'
+    if status == 401:
+        return 'HighLevel refused the token — it is wrong, expired, or missing this permission'
+    if status == 403:
+        return 'The token is not allowed to read this — add the permission in HighLevel'
+    return str(msg or f'HighLevel error {status}')[:300]
+
+
+class GHLClient:
+    def __init__(self, token, location_id):
+        self.token, self.loc, self.calls = token, location_id, 0
+
+    def call(self, method, path, params=None, body=None, version=GHL_V2):
+        last = None
+        for attempt in range(6):
+            try:
+                r = _ghl_http(method, GHL_BASE + path, params=params, json=body,
+                              headers={'Authorization': f'Bearer {self.token}', 'Version': version, 'Accept': 'application/json'})
+            except requests.RequestException as e:
+                last = GHLError(f'Could not reach HighLevel ({e.__class__.__name__})')
+                _ghl_sleep(2 + attempt)
+                continue
+            self.calls += 1
+            if r.status_code == 429:
+                try:
+                    wait = float(r.headers.get('Retry-After') or 0)
+                except (TypeError, ValueError):
+                    wait = 0
+                last = GHLError('HighLevel is rate-limiting this token — wait a few minutes and run the import again', 429)
+                _ghl_sleep(min(max(wait, 3 + attempt * 3), 30))
+                continue
+            if r.status_code >= 500:
+                last = GHLError(f'HighLevel had a temporary error ({r.status_code})', r.status_code)
+                if attempt >= 2:
+                    break
+                _ghl_sleep(2 + attempt)
+                continue
+            try:
+                d = r.json()
+            except ValueError:
+                d = {}
+            if r.status_code >= 400:
+                d = d if isinstance(d, dict) else {}
+                msg = d.get('message') or d.get('error') or ''
+                if isinstance(msg, list):
+                    msg = '; '.join(str(m) for m in msg)
+                code = str(d.get('code') or '')
+                raise GHLError(_ghl_friendly(r.status_code, msg, code), r.status_code, code)
+            return d if isinstance(d, dict) else {'data': d}
+        raise last or GHLError('HighLevel did not respond')
+
+    def first(self, variants):
+        """Try request shapes in order (classic API first, then v3). Only a 'bad request' moves on to the next shape."""
+        last = None
+        for i, v in enumerate(variants):
+            try:
+                return i, self.call(*v)
+            except GHLError as e:
+                if e.status not in (400, 404, 422):
+                    raise
+                last = e
+        raise last
+
+    # ---- readers ----
+    def location(self):
+        d = self.call('GET', f'/locations/{self.loc}')
+        return d.get('location') if isinstance(d.get('location'), dict) else d
+
+    def custom_fields(self):
+        d = self.call('GET', f'/locations/{self.loc}/customFields', {'model': 'contact'})
+        return [f for f in (d.get('customFields') or []) if isinstance(f, dict) and (f.get('model') or 'contact') == 'contact']
+
+    def tags(self):
+        return [t for t in (self.call('GET', f'/locations/{self.loc}/tags').get('tags') or []) if isinstance(t, dict)]
+
+    def contacts_count(self):
+        d = self.call('POST', '/contacts/search', body={'locationId': self.loc, 'pageLimit': 1, 'page': 1})
+        return int(d.get('total') or len(d.get('contacts') or []))
+
+    def contacts(self):
+        """Yields (rows, total). Cursor paging (searchAfter) so it works past 10,000 contacts."""
+        after, page, seen = None, 1, set()
+        while True:
+            body = {'locationId': self.loc, 'pageLimit': GHL_PAGE}
+            if after:
+                body['searchAfter'] = after
+            else:
+                body['page'] = page
+            d = self.call('POST', '/contacts/search', body=body)
+            rows = [r for r in (d.get('contacts') or []) if isinstance(r, dict) and r.get('id')]
+            new = [r for r in rows if r['id'] not in seen]
+            if not new:
+                return
+            seen.update(r['id'] for r in new)
+            yield new, d.get('total')
+            if len(rows) < GHL_PAGE:
+                return
+            after = rows[-1].get('searchAfter') or None
+            if not after:
+                page += 1
+                if page * GHL_PAGE > 10000:
+                    return
+
+    def pipelines(self):
+        return [p for p in (self.call('GET', '/opportunities/pipelines', {'locationId': self.loc}).get('pipelines') or []) if isinstance(p, dict)]
+
+    def _opp_variants(self, extra):
+        return [('GET', '/opportunities/search', dict({'location_id': self.loc}, **extra), None, GHL_V2),
+                ('GET', '/opportunities/search', dict({'locationId': self.loc}, **extra), None, GHL_V3)]
+
+    def opportunities_count(self):
+        _, d = self.first(self._opp_variants({'limit': 1}))
+        meta = d.get('meta') if isinstance(d.get('meta'), dict) else {}
+        return int(meta.get('total') or d.get('total') or len(d.get('opportunities') or []))
+
+    def opportunities(self):
+        extra, seen, page, shape = {'limit': GHL_PAGE}, set(), 1, None
+        while True:
+            variants = self._opp_variants(extra)
+            if shape is None:
+                shape, d = self.first(variants)
+            else:
+                d = self.call(*variants[shape])
+            rows = [r for r in (d.get('opportunities') or []) if isinstance(r, dict) and r.get('id')]
+            new = [r for r in rows if r['id'] not in seen]
+            if not new:
+                return
+            seen.update(r['id'] for r in new)
+            yield new
+            if len(rows) < GHL_PAGE:
+                return
+            meta = d.get('meta') if isinstance(d.get('meta'), dict) else {}
+            if meta.get('startAfterId') and meta.get('startAfter'):
+                extra = {'limit': GHL_PAGE, 'startAfter': meta['startAfter'], 'startAfterId': meta['startAfterId']}
+            else:
+                page += 1
+                if page * GHL_PAGE > 10000:
+                    return
+                extra = {'limit': GHL_PAGE, 'page': page}
+
+    def calendars(self):
+        return [x for x in (self.call('GET', '/calendars/', {'locationId': self.loc}).get('calendars') or []) if isinstance(x, dict)]
+
+    def links(self):
+        return [x for x in (self.call('GET', '/links/', {'locationId': self.loc}).get('links') or []) if isinstance(x, dict)]
+
+    def templates(self):
+        out, skip = [], 0
+        while skip < 2000:
+            d = self.call('GET', f'/locations/{self.loc}/templates', {'originId': self.loc, 'type': 'sms', 'limit': '100', 'skip': str(skip)})
+            rows = [x for x in (d.get('templates') or []) if isinstance(x, dict)]
+            out += rows
+            if len(rows) < 100:
+                break
+            skip += 100
+        return out
+
+    def workflows(self):
+        return [x for x in (self.call('GET', '/workflows/', {'locationId': self.loc}).get('workflows') or []) if isinstance(x, dict) and x.get('id')]
+
+    def workflow_definition(self, wid):
+        d = self.call('GET', f'/workflows/{wid}/definition', {'locationId': self.loc}, version=GHL_V3)
+        return d.get('definition') if isinstance(d.get('definition'), dict) else None
+
+    def phone_numbers(self):
+        path = f'/phone-system/numbers/location/{self.loc}'
+        _, d = self.first([('GET', path, {'pageSize': 200}, None, GHL_V3), ('GET', path, None, None, GHL_V2)])
+        data = d.get('data') if isinstance(d.get('data'), dict) else d
+        lc = data.get('isUnderLc', data.get('isUnderGhl'))
+        nums = []
+        for n in data.get('numbers') or []:
+            if not isinstance(n, dict) or not n.get('phoneNumber'):
+                continue
+            cap = n.get('capabilities') if isinstance(n.get('capabilities'), dict) else {}
+            nums.append({'phone': str(n['phoneNumber'])[:20], 'name': str(n.get('friendlyName') or '')[:80], 'type': str(n.get('type') or '')[:20],
+                         'sms': bool(cap.get('sms', True)), 'voice': bool(cap.get('voice', True)), 'default': bool(n.get('isDefaultNumber'))})
+        return {'numbers': nums, 'lc': None if lc is None else bool(lc)}
+
+    def notes(self, contact_id):
+        return [x for x in (self.call('GET', f'/contacts/{contact_id}/notes').get('notes') or []) if isinstance(x, dict)]
+
+    def conversations(self):
+        after, seen = None, set()
+        while True:
+            params = {'locationId': self.loc, 'limit': GHL_PAGE, 'sort': 'desc', 'sortBy': 'last_message_date'}
+            if after is not None:
+                params['startAfterDate'] = after
+            d = self.call('GET', '/conversations/search', params)
+            rows = [r for r in (d.get('conversations') or []) if isinstance(r, dict) and r.get('id')]
+            new = [r for r in rows if r['id'] not in seen]
+            if not new:
+                return
+            seen.update(r['id'] for r in new)
+            yield new, d.get('total')
+            if len(rows) < GHL_PAGE:
+                return
+            srt = rows[-1].get('sort')
+            after = srt[0] if isinstance(srt, list) and srt else rows[-1].get('lastMessageDate')
+            if after is None:
+                return
+
+    def messages(self, conversation_id, cap=300):
+        out, last = [], None
+        while len(out) < cap:
+            params = {'limit': 100}
+            if last:
+                params['lastMessageId'] = last
+            d = self.call('GET', f'/conversations/{conversation_id}/messages', params)
+            box = d.get('messages') if isinstance(d.get('messages'), dict) else d
+            rows = [m for m in (box.get('messages') or []) if isinstance(m, dict)]
+            out += rows
+            if not rows or not box.get('nextPage') or not box.get('lastMessageId') or box.get('lastMessageId') == last:
+                break
+            last = box['lastMessageId']
+        return out[:cap]
+
+
+def _ghl_dt(v):
+    """HighLevel timestamp (ISO text or epoch milliseconds) -> our ISO text, or ''."""
+    if v in (None, ''):
+        return ''
+    try:
+        if isinstance(v, (int, float)) or str(v).strip().isdigit():
+            n = float(v)
+            return to_iso(datetime.fromtimestamp(n / 1000 if n > 1e11 else n, timezone.utc))
+        dt = parse_iso(v)
+        return to_iso(dt) if dt else ''
+    except (ValueError, OverflowError, OSError):
+        return ''
+
+
+GHL_CF_TYPES = {'TEXT': 'text', 'LARGE_TEXT': 'textarea', 'RICH_TEXT': 'textarea', 'NUMERICAL': 'number', 'FLOAT': 'number', 'MONETORY': 'number', 'MONETARY': 'number',
+                'PHONE': 'phone', 'DATE': 'date', 'SINGLE_OPTIONS': 'dropdown', 'RADIO': 'dropdown', 'URL': 'url', 'EMAIL': 'email'}
+
+
+def _ghl_options(v):
+    out = []
+    for o in v if isinstance(v, list) else []:
+        if isinstance(o, dict):
+            o = o.get('label') or o.get('name') or o.get('value') or o.get('key') or ''
+        o = str(o).strip()
+        if o and o not in out:
+            out.append(o[:200])
+    return out[:200]
+
+
+def _ghl_cf_value(v):
+    if isinstance(v, list):
+        return ', '.join(_ghl_cf_value(x) for x in v if x not in (None, ''))
+    if isinstance(v, dict):
+        for k in ('url', 'value', 'label', 'name'):
+            if v.get(k):
+                return str(v[k])
+        urls = [str(x.get('url')) for x in v.values() if isinstance(x, dict) and x.get('url')]
+        return ', '.join(urls) if urls else ''
+    if isinstance(v, bool):
+        return 'true' if v else ''
+    return '' if v is None else str(v)
+
+
+def _ghl_dnd_flags(ct):
+    """(sms_dnd, email_dnd). Opt-outs must survive the move, so anything marked DND in HighLevel stays DND here."""
+    sms = email = bool(ct.get('dnd'))
+    ds = ct.get('dndSettings') if isinstance(ct.get('dndSettings'), dict) else {}
+    for ch, val in ds.items():
+        on = isinstance(val, dict) and str(val.get('status') or '').lower() in ('active', 'permanent')
+        if on and str(ch).lower() == 'sms':
+            sms = True
+        if on and str(ch).lower() == 'email':
+            email = True
+    return sms, email
+
+
+def _ghl_merge(text, link_map=None):
+    """HighLevel merge fields already look like ours; only trigger links (keyed by HighLevel's id) need renaming."""
+    text = str(text or '')
+    for old, slug in (link_map or {}).items():
+        text = re.sub(r'\{\{\s*' + re.escape(old) + r'\s*\}\}', '{{trigger_link.%s}}' % slug, text)
+    return text
+
+
+def _ghl_text(html_text):
+    s = str(html_text or '')
+    if '<' not in s:
+        return s.strip()
+    s = re.sub(r'(?is)<(script|style)[^>]*>.*?</\1>', '', s)
+    s = re.sub(r'(?i)<br\s*/?>|</p>|</div>|</li>|</h[1-6]>', '\n', s)
+    s = re.sub(r'(?is)<a[^>]*href="([^"]+)"[^>]*>(.*?)</a>', lambda m: m.group(2) if m.group(1) in m.group(2) else f'{m.group(2)} ({m.group(1)})', s)
+    s = _html.unescape(re.sub(r'<[^>]+>', '', s))
+    return re.sub(r'\n{3,}', '\n\n', re.sub(r'[ \t]+\n', '\n', s)).strip()
+
+
+def _ghl_find(attrs, keys):
+    """First non-empty text value stored under any of `keys`, searching nested objects too."""
+    if not isinstance(attrs, dict):
+        return ''
+    for k in keys:
+        v = attrs.get(k)
+        if isinstance(v, (str, int, float)) and not isinstance(v, bool) and str(v).strip():
+            return str(v)
+    for v in attrs.values():
+        if isinstance(v, dict):
+            r = _ghl_find(v, keys)
+            if r:
+                return r
+    return ''
+
+
+GHL_UNITS = {'minute': 1, 'min': 1, 'hour': 60, 'hr': 60, 'day': 1440, 'week': 10080, 'month': 43200}
+
+
+def _ghl_wait_minutes(attrs):
+    """Best-effort read of a wait step: looks for a number next to a unit anywhere in the step's settings."""
+    def unit_of(u):
+        u = str(u or '').lower().rstrip('s')
+        return GHL_UNITS.get(u)
+
+    def walk(o):
+        if isinstance(o, dict):
+            val = next((o[k] for k in ('value', 'amount', 'duration', 'when', 'count') if isinstance(o.get(k), (int, float, str)) and not isinstance(o.get(k), bool)), None)
+            unit = next((unit_of(o[k]) for k in ('type', 'unit', 'units', 'timeUnit', 'durationType') if unit_of(o.get(k))), None)
+            if val is not None and unit:
+                try:
+                    n = float(val)
+                    if n > 0:
+                        return n * unit
+                except (TypeError, ValueError):
+                    pass
+            for v in o.values():
+                r = walk(v)
+                if r:
+                    return r
+        elif isinstance(o, list):
+            for v in o:
+                r = walk(v)
+                if r:
+                    return r
+        return None
+    return walk(attrs)
+
+
+GHL_TRIGGER_MAP = [('trigger_link', 'trigger_link_clicked'), ('tag', 'tag_added'), ('form', 'form_submitted'), ('survey', 'form_submitted'), ('reply', 'customer_replied'),
+                   ('replied', 'customer_replied'), ('appointment_status', 'appointment_status_changed'), ('appointment', 'appointment_booked'),
+                   ('stage', 'opportunity_stage_changed'), ('opportunity_status', 'opportunity_status_changed'), ('opportunity_created', 'opportunity_created'),
+                   ('missed_call', 'missed_call'), ('call_status', 'missed_call'), ('contact_created', 'contact_created')]
+
+
+def ghl_convert_workflow(defn, link_map=None):
+    """Translate a HighLevel workflow definition into our linear steps. Returns (trigger_type, steps, notes).
+
+    Best effort: anything we can't express is listed in `notes` so the user knows what to finish by hand."""
+    notes = []
+    triggers = [t for t in (defn.get('triggers') or []) if isinstance(t, dict)]
+    trigger_type = 'manual'
+    if triggers:
+        tkey = str(triggers[0].get('type') or '').lower()
+        trigger_type = next((ours for needle, ours in GHL_TRIGGER_MAP if needle in tkey), 'manual')
+        tname = triggers[0].get('name') or triggers[0].get('type') or 'trigger'
+        if trigger_type == 'manual':
+            notes.append(f'Trigger "{tname}" has no match here yet — pick a trigger')
+        else:
+            notes.append(f'Trigger "{tname}" was matched to "{WORKFLOW_TRIGGERS[trigger_type]}" — check its filters')
+        if len(triggers) > 1:
+            notes.append(f'{len(triggers) - 1} more trigger(s) were not copied (one trigger per workflow here)')
+    actions = {str(a.get('id')): a for a in (defn.get('actions') or []) if isinstance(a, dict) and a.get('id')}
+    edges = [e for e in (defn.get('edges') or []) if isinstance(e, dict) and not e.get('goto') and str(e.get('from')) in actions and str(e.get('to')) in actions]
+    order = []
+    if edges:
+        nxt, incoming = {}, set()
+        for e in edges:
+            nxt.setdefault(str(e['from']), []).append(str(e['to']))
+            incoming.add(str(e['to']))
+        cur = next((i for i in actions if i not in incoming), None)
+        while cur and cur not in order:
+            order.append(cur)
+            outs = nxt.get(cur) or []
+            if len(set(outs)) > 1:
+                notes.append(f'"{actions[cur].get("name") or actions[cur].get("type")}" splits into branches — the steps after it were not copied')
+                break
+            cur = outs[0] if outs else None
+    else:
+        order = list(actions)
+    steps = []
+    for aid in order:
+        a = actions[aid]
+        t = str(a.get('type') or '').lower()
+        label = a.get('name') or a.get('type') or 'step'
+        at = a.get('attributes') if isinstance(a.get('attributes'), dict) else {}
+        step = None
+        if 'wait' in t or 'delay' in t:
+            mins = _ghl_wait_minutes(at)
+            if not mins:
+                mins = 1440
+                notes.append(f'Wait "{label}": could not read the length — set to 1 day, please check')
+            step = {'action': 'wait', 'config': {'minutes': round(mins, 2)}}
+        elif 'tag' in t and ('add' in t or 'remove' in t):
+            raw = at.get('tags') if isinstance(at.get('tags'), list) else [_ghl_find(at, ('tag', 'tags', 'name'))]
+            tags = ', '.join(_ghl_options(raw))
+            if tags:
+                step = {'action': 'remove_tag' if 'remove' in t else 'add_tag', 'config': {'tag': tags}}
+        elif 'webhook' in t:
+            url = _ghl_find(at, ('url', 'webhookUrl', 'endpoint'))
+            if re.match(r'^https?://', url):
+                step = {'action': 'webhook', 'config': {'url': url[:2000]}}
+        elif 'dnd' in t:
+            step = {'action': 'set_dnd', 'config': {'dnd': 1}}
+        elif 'note' in t:
+            body = _ghl_text(_ghl_find(at, ('body', 'note', 'text', 'message')))
+            if body:
+                step = {'action': 'add_note', 'config': {'body': _ghl_merge(body, link_map)[:5000]}}
+        elif 'task' in t:
+            step = {'action': 'create_task', 'config': {'title': _ghl_merge(_ghl_find(at, ('title', 'name', 'body')) or str(label), link_map)[:200], 'due_in_days': 1}}
+        elif 'notification' in t or 'internal' in t:
+            body = _ghl_text(_ghl_find(at, ('body', 'message', 'html', 'text')))
+            if body:
+                step = {'action': 'internal_notify', 'config': {'subject': _ghl_merge(_ghl_find(at, ('subject', 'title')) or str(label), link_map)[:300], 'body': _ghl_merge(body, link_map)[:10000], 'to': ''}}
+        elif 'sms' in t and 'review' not in t:
+            body = _ghl_find(at, ('body', 'message', 'text', 'sms', 'content'))
+            if body.strip():
+                step = {'action': 'send_sms', 'config': {'message': _ghl_merge(_ghl_text(body), link_map)[:1600]}}
+        elif 'email' in t:
+            body = _ghl_text(_ghl_find(at, ('html', 'body', 'message', 'content', 'text')))
+            if body:
+                step = {'action': 'send_email', 'config': {'subject': _ghl_merge(_ghl_find(at, ('subject', 'title')) or str(label), link_map)[:300], 'body': _ghl_merge(body, link_map)[:20000]}}
+                notes.append(f'Email "{label}" was copied as plain text — check the wording and links')
+        if step:
+            steps.append(step)
+        else:
+            notes.append(f'Step "{label}" ({a.get("type")}) was not copied — add it by hand')
+    return trigger_type, steps, notes
+
+
+def ghl_job_dict(row):
+    d = dict(row)
+    for k, default in (('options', {}), ('progress', {}), ('report', {})):
+        d[k] = jloads(d.get(k), default)
+    return d
+
+
+def _ghl_clean_ids(d):
+    token = re.sub(r'^bearer\s+', '', str(d.get('token') or '').strip(), flags=re.I)
+    loc = str(d.get('location_id') or '').strip()
+    if len(token) < 20 or re.search(r'\s', token) or len(token) > 2000:
+        raise ValueError('Paste the full Private Integration token from HighLevel')
+    if not re.match(r'^[A-Za-z0-9_-]{8,64}$', loc):
+        raise ValueError('The Location ID looks wrong — copy it from HighLevel → Settings → Business Profile')
+    return token, loc
+
+
+@app.post('/api/ghl/preview')
+@require_auth
+def ghl_preview():
+    """Checks the token and counts what can be imported. Reads only; changes nothing."""
+    try:
+        token, loc = _ghl_clean_ids(req_json())
+    except ValueError as e:
+        return err(str(e))
+    cl = GHLClient(token, loc)
+    sections, auth_fail, tried = {}, 0, 0
+
+    def probe(key, fn):
+        nonlocal auth_fail, tried
+        tried += 1
+        try:
+            sections[key] = {'ok': True, 'count': fn()}
+        except GHLError as e:
+            auth_fail += e.status in (401, 403)
+            sections[key] = {'ok': False, 'count': 0, 'error': str(e), 'code': e.code}
+        except Exception as e:
+            traceback.print_exc()
+            sections[key] = {'ok': False, 'count': 0, 'error': 'Unexpected reply from HighLevel'}
+
+    location = {}
+
+    def read_location():
+        nonlocal location
+        lo = cl.location()
+        location = {'name': str(lo.get('name') or '')[:200], 'timezone': str(lo.get('timezone') or '')[:60]}
+        return 1
+    probe('profile', read_location)
+    probe('custom_fields', lambda: len(cl.custom_fields()))
+    probe('tags', lambda: len(cl.tags()))
+    probe('contacts', cl.contacts_count)
+    pipes = []
+
+    def read_pipes():
+        nonlocal pipes
+        pipes = cl.pipelines()
+        return len(pipes)
+    probe('pipelines', read_pipes)
+    if sections['pipelines']['ok']:
+        try:
+            sections['pipelines']['opportunities'] = cl.opportunities_count()
+        except GHLError:
+            sections['pipelines']['opportunities'] = None
+    probe('calendars', lambda: len(cl.calendars()))
+    probe('links', lambda: len(cl.links()))
+    probe('templates', lambda: len(cl.templates()))
+    wfs = []
+
+    def read_wfs():
+        nonlocal wfs
+        wfs = cl.workflows()
+        return len(wfs)
+    probe('workflows', read_wfs)
+    if sections['workflows']['ok'] and wfs:
+        try:
+            cl.workflow_definition(wfs[0]['id'])
+            sections['workflows']['full_export'] = True
+        except GHLError:
+            sections['workflows']['full_export'] = False
+    phone = {'numbers': [], 'lc': None}
+    try:
+        phone = cl.phone_numbers()
+    except GHLError as e:
+        phone['error'] = str(e)
+    except Exception:
+        phone['error'] = 'Unexpected reply from HighLevel'
+    if auth_fail == tried:
+        return err('HighLevel refused that token. Check that you copied the whole token, that it was created inside this sub-account, and that the Location ID matches.')
+    for key in ('notes', 'messages'):
+        sections[key] = {'ok': sections['contacts']['ok'], 'count': None}
+    return jsonify({'location': location, 'location_id': loc, 'sections': sections, 'phone': phone,
+                    'labels': dict(GHL_SECTIONS), 'order': GHL_SECTION_KEYS})
+
+
+@app.post('/api/ghl/import')
+@require_auth
+def ghl_import_start():
+    d = req_json()
+    try:
+        token, loc = _ghl_clean_ids(d)
+    except ValueError as e:
+        return err(str(e))
+    chosen = [k for k in GHL_SECTION_KEYS if k in (d.get('sections') or [])]
+    if not chosen:
+        return err('Pick at least one thing to import')
+    aid = g.account['id']
+    job_id = secrets.token_hex(8)
+    with _ghl_lock:
+        if aid in _ghl_running:
+            return err('An import from HighLevel is already running for this account', 409)
+        _ghl_running[aid] = job_id
+    opts = {'sections': chosen, 'duplicate_mode': 'skip' if d.get('duplicate_mode') == 'skip' else 'update',
+            'workflow_drafts': d.get('workflow_drafts') is not False}
+    c = db()
+    try:
+        c.execute('INSERT INTO ghl_imports(id, account_id, user_email, location_id, location_name, options, status, progress, report, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                  (job_id, aid, g.user['email'] if getattr(g, 'user', None) else 'API', loc, str(d.get('location_name') or '')[:200], json.dumps(opts), 'running',
+                   json.dumps({k: {'status': 'pending'} for k in chosen}), '{}', now_iso()))
+        c.commit()
+    except Exception:
+        with _ghl_lock:
+            _ghl_running.pop(aid, None)
+        raise
+    finally:
+        c.close()
+    threading.Thread(target=run_ghl_import, args=(job_id, token), daemon=True, name='ghl-import').start()
+    return jsonify({'id': job_id}), 201
+
+
+@app.get('/api/ghl/imports')
+@require_auth
+def ghl_import_list():
+    c = db()
+    rows = c.execute('SELECT * FROM ghl_imports WHERE account_id=? ORDER BY created_at DESC LIMIT 10', (g.account['id'],)).fetchall()
+    c.close()
+    return jsonify({'imports': [ghl_job_dict(r) for r in rows], 'labels': dict(GHL_SECTIONS)})
+
+
+@app.get('/api/ghl/imports/<job_id>')
+@require_auth
+def ghl_import_get(job_id):
+    c = db()
+    row = c.execute('SELECT * FROM ghl_imports WHERE id=? AND account_id=?', (job_id, g.account['id'])).fetchone()
+    c.close()
+    if not row:
+        return err('Not found', 404)
+    return jsonify({'import': ghl_job_dict(row), 'labels': dict(GHL_SECTIONS)})
+
+
+def run_ghl_import(job_id, token):
+    """Background import. Safe to run twice: everything is matched by HighLevel id / phone / email / name first."""
+    c = db()
+    job = c.execute('SELECT * FROM ghl_imports WHERE id=?', (job_id,)).fetchone()
+    aid, loc = job['account_id'], job['location_id']
+    opts = jloads(job['options'], {})
+    chosen = opts.get('sections') or []
+    mode = opts.get('duplicate_mode', 'update')
+    cl = GHLClient(token, loc)
+    progress = jloads(job['progress'], {})
+    report = {'warnings': [], 'workflows': [], 'links': [], 'phone': None}
+    contact_map, link_map, cf_map = {}, {}, {}
+    last_save = [0.0]
+
+    def save(force=False):
+        if force or time.time() - last_save[0] > 1.5:
+            c.execute('UPDATE ghl_imports SET progress=?, report=? WHERE id=?', (json.dumps(progress), json.dumps(report), job_id))
+            c.commit()
+            last_save[0] = time.time()
+
+    def warn(msg):
+        if len(report['warnings']) < 200:
+            report['warnings'].append(str(msg)[:300])
+
+    def local_contact(ghl_id):
+        if not ghl_id:
+            return None
+        if ghl_id in contact_map:
+            return contact_map[ghl_id]
+        r = c.execute('SELECT id FROM contacts WHERE account_id=? AND external_id=? LIMIT 1', (aid, 'ghl:' + str(ghl_id))).fetchone()
+        if r:
+            contact_map[ghl_id] = r['id']
+        return r['id'] if r else None
+
+    def section(key, fn):
+        if key not in chosen:
+            return
+        p = progress[key] = {'status': 'running', 'done': 0, 'total': None, 'created': 0, 'updated': 0, 'skipped': 0}
+        save(True)
+        try:
+            fn(p)
+            p['status'] = 'done'
+        except GHLError as e:
+            c.commit()
+            p['status'], p['error'] = 'error', str(e)
+        except Exception as e:
+            traceback.print_exc()
+            c.rollback()
+            p['status'], p['error'] = 'error', f'Stopped unexpectedly ({e.__class__.__name__})'
+        c.commit()
+        save(True)
+
+    # ---- sections ----
+    def do_profile(p):
+        lo = cl.location()
+        acct = c.execute('SELECT * FROM accounts WHERE id=?', (aid,)).fetchone()
+        biz = lo.get('business') if isinstance(lo.get('business'), dict) else {}
+        addr = ', '.join(str(x).strip() for x in (lo.get('address') or biz.get('address'), lo.get('city') or biz.get('city'), lo.get('state') or biz.get('state'),
+                                                     lo.get('postalCode') or biz.get('postalCode')) if x and str(x).strip())
+        phone = normalize_phone(str(lo.get('phone') or '')) or ''
+        email = str(lo.get('email') or '').strip().lower()
+        want = {'business_email': email if EMAIL_RE.match(email) else '', 'business_phone': phone, 'business_address': addr[:300],
+                'business_website': str(lo.get('website') or biz.get('website') or '').strip()[:300]}
+        sets = {k: v for k, v in want.items() if v and not (acct[k] or '').strip()}
+        if sets:
+            c.execute(f"UPDATE accounts SET {','.join(k + '=?' for k in sets)} WHERE id=?", list(sets.values()) + [aid])
+        if lo.get('name') and not job['location_name']:
+            c.execute('UPDATE ghl_imports SET location_name=? WHERE id=?', (str(lo['name'])[:200], job_id))
+        p['done'] = p['total'] = 1
+        p['updated'] = len(sets)
+
+    def load_cf_map(create, p=None):
+        fields = cl.custom_fields()
+        defs = {r['label'].strip().lower(): r for r in get_cf_defs(c, aid)}
+        if p is not None:
+            p['total'] = len(fields)
+        for f in fields:
+            label = str(f.get('name') or '').strip()
+            if not label or not f.get('id'):
+                continue
+            kind = str(f.get('dataType') or 'TEXT').upper()
+            row = defs.get(label.lower())
+            if row:
+                cf_map[f['id']] = row['field_key']
+                if p is not None:
+                    p['skipped'] += 1
+            elif create:
+                key = create_cf_def(c, aid, label, GHL_CF_TYPES.get(kind, 'text'), _ghl_options(f.get('picklistOptions')) if GHL_CF_TYPES.get(kind) == 'dropdown' else None)
+                cf_map[f['id']] = key
+                defs[label.lower()] = {'field_key': key, 'label': label}
+                if p is not None:
+                    p['created'] += 1
+            if p is not None:
+                p['done'] += 1
+
+    def do_custom_fields(p):
+        load_cf_map(True, p)
+
+    def do_tags(p):
+        tags = cl.tags()
+        p['total'] = len(tags)
+        for t in tags:
+            name = str(t.get('name') or '').strip()
+            if name:
+                existed = c.execute('SELECT 1 FROM tags WHERE account_id=? AND lower(name)=lower(?)', (aid, name)).fetchone()
+                get_or_create_tag(c, aid, name)
+                p['skipped' if existed else 'created'] += 1
+            p['done'] += 1
+
+    def do_contacts(p):
+        if not cf_map:
+            try:
+                load_cf_map('custom_fields' in chosen)
+            except GHLError as e:
+                warn(f'Custom field values were skipped: {e}')
+        for rows, total in cl.contacts():
+            if total:
+                p['total'] = int(total)
+            for ct in rows:
+                p['done'] += 1
+                vals = {'first_name': ct.get('firstName') or ct.get('firstNameRaw'), 'last_name': ct.get('lastName') or ct.get('lastNameRaw'),
+                        'phone': ct.get('phone'), 'email': ct.get('email'), 'company_name': ct.get('companyName'), 'address1': ct.get('address1') or ct.get('address'),
+                        'city': ct.get('city'), 'state': ct.get('state'), 'postal_code': ct.get('postalCode'), 'country': ct.get('country'), 'website': ct.get('website'),
+                        'date_of_birth': str(ct.get('dateOfBirth') or '')[:10], 'timezone': ct.get('timezone'), 'source': ct.get('source')}
+                if not (vals['first_name'] or vals['last_name']):
+                    vals['name'] = ct.get('contactName') or ct.get('name')
+                cols, _ = contact_columns({k: v for k, v in vals.items() if v not in (None, '')}, strict=False)
+                ext = 'ghl:' + str(ct['id'])
+                existing = c.execute('SELECT * FROM contacts WHERE account_id=? AND external_id=? LIMIT 1', (aid, ext)).fetchone()
+                if not existing and not cols.get('phone') and not cols.get('email'):
+                    p['skipped'] += 1
+                    continue
+                existing = existing or find_duplicate(c, aid, cols.get('phone'), cols.get('email'))
+                raw = {}
+                for cf in ct.get('customFields') or []:
+                    if isinstance(cf, dict) and cf.get('id') in cf_map:
+                        v = _ghl_cf_value(cf.get('value', cf.get('fieldValue')))
+                        if v != '':
+                            raw[cf_map[cf['id']]] = v
+                custom = clean_custom_values(c, aid, raw)
+                sms_dnd, email_dnd = _ghl_dnd_flags(ct)
+                if existing:
+                    cid = existing['id']
+                    contact_map[ct['id']] = cid
+                    if mode == 'skip':
+                        if not existing['external_id']:
+                            c.execute('UPDATE contacts SET external_id=? WHERE id=?', (ext, cid))
+                        p['skipped'] += 1
+                    else:
+                        update_contact_row(c, existing, cols, custom, only_fill=True)
+                        c.execute('UPDATE contacts SET external_id=? WHERE id=?', (ext, cid))
+                        p['updated'] += 1
+                else:
+                    cols['source'] = cols.get('source') or 'HighLevel'
+                    cid = insert_contact(c, aid, cols, custom)
+                    contact_map[ct['id']] = cid
+                    added = _ghl_dt(ct.get('dateAdded'))
+                    c.execute('UPDATE contacts SET external_id=?, created_at=COALESCE(NULLIF(?, \'\'), created_at) WHERE id=?', (ext, added, cid))
+                    log_activity(c, cid, aid, 'created', 'Imported from HighLevel')
+                    p['created'] += 1
+                # Opt-outs always carry over, even in "skip" mode: texting someone who unsubscribed is the one mistake that matters.
+                if sms_dnd:
+                    c.execute('UPDATE contacts SET dnd=1 WHERE id=? AND dnd=0', (cid,))
+                if email_dnd:
+                    c.execute('UPDATE contacts SET email_dnd=1 WHERE id=? AND email_dnd=0', (cid,))
+                tags = [str(t) for t in (ct.get('tags') or []) if t]
+                if tags and not (existing and mode == 'skip'):
+                    for name in split_tags(tags):
+                        c.execute('INSERT OR IGNORE INTO contact_tags(contact_id, tag_id) VALUES (?, ?)', (cid, get_or_create_tag(c, aid, name)))
+                    sync_tag_text(c, aid, [cid])
+            c.commit()
+            save()
+        if p['total'] is None:
+            p['total'] = p['done']
+
+    def do_pipelines(p):
+        stage_map, pipe_map = {}, {}
+        for gp in cl.pipelines():
+            name = str(gp.get('name') or '').strip()[:100]
+            if not name or not gp.get('id'):
+                continue
+            stages = sorted([s for s in (gp.get('stages') or []) if isinstance(s, dict) and s.get('name')], key=lambda s: s.get('position') or 0)
+            row = c.execute('SELECT id FROM pipelines WHERE account_id=? AND lower(name)=lower(?) ORDER BY id LIMIT 1', (aid, name)).fetchone()
+            pid = row['id'] if row else create_pipeline(c, aid, name, [str(s['name']).strip()[:100] for s in stages] or DEFAULT_STAGES)
+            pipe_map[gp['id']] = pid
+            ours = {r['name'].strip().lower(): r['id'] for r in c.execute('SELECT id, name FROM pipeline_stages WHERE pipeline_id=?', (pid,))}
+            for s in stages:
+                sname = str(s['name']).strip()[:100]
+                if sname.lower() not in ours:
+                    pos = c.execute('SELECT COALESCE(MAX(position),0)+1 FROM pipeline_stages WHERE pipeline_id=?', (pid,)).fetchone()[0]
+                    ours[sname.lower()] = c.execute('INSERT INTO pipeline_stages(pipeline_id, account_id, name, position, created_at) VALUES (?, ?, ?, ?, ?)',
+                                                    (pid, aid, sname, pos, now_iso())).lastrowid
+                stage_map[s.get('id')] = ours[sname.lower()]
+        p['pipelines'] = len(pipe_map)
+        c.commit()
+        no_contact = 0
+        for rows in cl.opportunities():
+            for o in rows:
+                p['done'] += 1
+                pid = pipe_map.get(o.get('pipelineId'))
+                if not pid:
+                    p['skipped'] += 1
+                    continue
+                sid = stage_map.get(o.get('pipelineStageId')) or c.execute('SELECT id FROM pipeline_stages WHERE pipeline_id=? ORDER BY position, id LIMIT 1', (pid,)).fetchone()['id']
+                oc = o.get('contact') if isinstance(o.get('contact'), dict) else {}
+                cid = local_contact(o.get('contactId') or oc.get('id'))
+                if not cid:
+                    dup = find_duplicate(c, aid, normalize_phone(str(oc.get('phone') or '')) or '', str(oc.get('email') or '').strip().lower())
+                    cid = dup['id'] if dup else None
+                if not cid:
+                    no_contact += 1
+                    p['skipped'] += 1
+                    continue
+                status = str(o.get('status') or 'open').lower()
+                status = status if status in OPP_STATUSES else 'open'
+                try:
+                    value = float(o.get('monetaryValue') or 0)
+                except (TypeError, ValueError):
+                    value = 0
+                ext = 'ghl:' + str(o['id'])
+                name = str(o.get('name') or oc.get('name') or 'Opportunity').strip()[:200]
+                row = c.execute('SELECT id FROM opportunities WHERE account_id=? AND external_id=? LIMIT 1', (aid, ext)).fetchone()
+                now = now_iso()
+                if row:
+                    if mode == 'skip':
+                        p['skipped'] += 1
+                    else:
+                        c.execute('UPDATE opportunities SET pipeline_id=?, stage_id=?, name=?, value=?, status=?, updated_at=? WHERE id=?', (pid, sid, name, value, status, now, row['id']))
+                        p['updated'] += 1
+                else:
+                    created = _ghl_dt(o.get('createdAt')) or now
+                    c.execute('INSERT INTO opportunities(account_id, pipeline_id, stage_id, contact_id, name, value, status, source, created_at, updated_at, stage_changed_at, external_id) '
+                              'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                              (aid, pid, sid, cid, name, value, status, str(o.get('source') or 'HighLevel')[:100], created, now, _ghl_dt(o.get('lastStageChangeAt')) or created, ext))
+                    p['created'] += 1
+            c.commit()
+            save()
+        p['total'] = p['done']
+        if no_contact:
+            warn(f'{no_contact} opportunit{"y" if no_contact == 1 else "ies"} skipped because the contact was not imported. Tick Contacts and run again.')
+
+    def do_calendars(p):
+        cals = cl.calendars()
+        p['total'] = len(cals)
+        acct = c.execute('SELECT * FROM accounts WHERE id=?', (aid,)).fetchone()
+        for gc in cals:
+            p['done'] += 1
+            name = str(gc.get('name') or '').strip()[:100]
+            if not name:
+                continue
+            if c.execute('SELECT 1 FROM calendars WHERE account_id=? AND lower(name)=lower(?)', (aid, name)).fetchone():
+                p['skipped'] += 1
+                continue
+            try:
+                dur = float(gc.get('slotDuration') or 30) * (60 if str(gc.get('slotDurationUnit') or '').lower().startswith('hour') else 1)
+            except (TypeError, ValueError):
+                dur = 30
+            dur = int(min(max(dur, 5), 480))
+            v = {'account_id': aid, 'name': name, 'slug': unique_slug(c, f"{acct['name']}-{name}"), 'description': _ghl_text(gc.get('description'))[:2000], 'duration': dur,
+                 'slot_interval': dur, 'availability': json.dumps(DEFAULT_AVAILABILITY), 'timezone': acct['timezone'] or 'America/New_York', 'created_at': now_iso(),
+                 'confirmation_sms': "Hi {{contact.first_name|there}}, you're booked with {{location.name}} for {{appointment.date_time}}. Need to cancel? {{appointment.cancel_link}}"}
+            keys = list(v)
+            c.execute(f"INSERT INTO calendars({','.join(keys)}) VALUES ({','.join('?' * len(keys))})", [v[k] for k in keys])
+            p['created'] += 1
+        if p['created']:
+            warn('Calendars were created with Monday to Friday, 9 to 5 availability. Set your real hours in Calendars, and share the new booking links.')
+
+    def load_link_map(create, p=None):
+        links = cl.links()
+        if p is not None:
+            p['total'] = len(links)
+        for gl in links:
+            name, url = str(gl.get('name') or '').strip()[:100], str(gl.get('redirectTo') or '').strip()
+            if not name:
+                continue
+            row = c.execute('SELECT slug FROM trigger_links WHERE account_id=? AND lower(name)=lower(?)', (aid, name)).fetchone()
+            slug = row['slug'] if row else None
+            if not row and create:
+                if not re.match(r'^https?://[^\s]+\.[^\s]+', url):
+                    warn(f'Trigger link "{name}" was skipped because its address is not a normal web link')
+                    if p is not None:
+                        p['skipped'] += 1
+                        p['done'] += 1
+                    continue
+                base = slug = trigger_link_slug(name)
+                n = 2
+                while c.execute('SELECT 1 FROM trigger_links WHERE account_id=? AND slug=?', (aid, slug)).fetchone():
+                    slug = f'{base}_{n}'
+                    n += 1
+                c.execute('INSERT INTO trigger_links(account_id, name, slug, url, created_at) VALUES (?, ?, ?, ?, ?)', (aid, name, slug, url[:2000], now_iso()))
+                report['links'].append({'name': name, 'token': '{{trigger_link.%s}}' % slug})
+                if p is not None:
+                    p['created'] += 1
+            elif p is not None:
+                p['skipped'] += 1
+            if slug:
+                for key in (gl.get('fieldKey'), f"trigger_link.{gl.get('id')}" if gl.get('id') else None):
+                    if key:
+                        link_map[str(key).strip('{} ')] = slug
+            if p is not None:
+                p['done'] += 1
+
+    def do_links(p):
+        load_link_map(True, p)
+
+    def need_links():
+        if not link_map:
+            try:
+                load_link_map(False)
+            except GHLError:
+                pass
+
+    def do_templates(p):
+        need_links()
+        tpls = cl.templates()
+        p['total'] = len(tpls)
+        for t in tpls:
+            p['done'] += 1
+            name = str(t.get('name') or '').strip()[:100]
+            body = t.get('template') if isinstance(t.get('template'), dict) else {}
+            text = _ghl_merge(_ghl_text(body.get('body') or t.get('body')), link_map)[:1600]
+            if not name or not text or str(t.get('type') or 'sms').lower() != 'sms':
+                p['skipped'] += 1
+                continue
+            if c.execute('SELECT 1 FROM templates WHERE account_id=? AND lower(name)=lower(?)', (aid, name)).fetchone():
+                p['skipped'] += 1
+                continue
+            c.execute('INSERT INTO templates(account_id, name, body, created_at, updated_at) VALUES (?, ?, ?, ?, ?)', (aid, name, text, now_iso(), now_iso()))
+            p['created'] += 1
+
+    def do_workflows(p):
+        need_links()
+        wfs = cl.workflows()
+        p['total'] = len(wfs)
+        export_ok = True
+        for w in wfs:
+            p['done'] += 1
+            name = str(w.get('name') or '').strip()[:200] or 'Untitled workflow'
+            item = {'name': name, 'ghl_status': str(w.get('status') or ''), 'result': 'rebuild', 'steps': 0, 'notes': []}
+            if c.execute('SELECT 1 FROM workflows WHERE account_id=? AND lower(name)=lower(?)', (aid, name)).fetchone():
+                item['result'] = 'exists'
+                p['skipped'] += 1
+                report['workflows'].append(item)
+                continue
+            trigger_type, steps = 'manual', []
+            if export_ok:
+                try:
+                    defn = cl.workflow_definition(w['id'])
+                    if defn:
+                        trigger_type, steps, item['notes'] = ghl_convert_workflow(defn, link_map)
+                        validate_workflow({'trigger_type': trigger_type, 'trigger_config': {}, 'steps': steps})
+                        item['result'], item['steps'] = 'converted', len(steps)
+                except GHLError as e:
+                    if e.status != 404:
+                        export_ok = False
+                except ValueError as e:
+                    trigger_type, steps = 'manual', []
+                    item['notes'] = [f'Could not be converted automatically ({e})']
+            if item['result'] == 'converted' or opts.get('workflow_drafts', True):
+                wid = secrets.token_hex(8)
+                c.execute('INSERT INTO workflows(id, account_id, name, trigger_type, trigger_config, steps, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+                          (wid, aid, name, trigger_type, '{}', json.dumps(steps), 'draft', now_iso()))
+                item['id'] = wid
+                p['created'] += 1
+            report['workflows'].append(item)
+            save()
+        p['converted'] = sum(1 for i in report['workflows'] if i['result'] == 'converted')
+        p['rebuild'] = sum(1 for i in report['workflows'] if i['result'] == 'rebuild')
+        report['workflow_export'] = export_ok and bool(p['converted'])
+
+    def imported_contacts():
+        return c.execute("SELECT id, external_id FROM contacts WHERE account_id=? AND external_id LIKE 'ghl:%' ORDER BY id", (aid,)).fetchall()
+
+    def do_notes(p):
+        rows = imported_contacts()
+        p['total'] = len(rows)
+        for r in rows:
+            p['done'] += 1
+            have = {n['body'] for n in c.execute('SELECT body FROM notes WHERE contact_id=?', (r['id'],))}
+            for n in cl.notes(r['external_id'][4:]):
+                body = (str(n.get('bodyText') or '') or _ghl_text(n.get('body'))).strip()[:5000]
+                if n.get('title'):
+                    body = f"{str(n['title']).strip()}\n{body}".strip()[:5000]
+                if not body or body in have:
+                    continue
+                have.add(body)
+                c.execute('INSERT INTO notes(contact_id, account_id, body, created_at) VALUES (?, ?, ?, ?)', (r['id'], aid, body, _ghl_dt(n.get('dateAdded')) or now_iso()))
+                p['created'] += 1
+            if p['done'] % 25 == 0:
+                c.commit()
+                save()
+
+    def do_messages(p):
+        for convs, total in cl.conversations():
+            if total:
+                p['total'] = int(total)
+            for cv in convs:
+                p['done'] += 1
+                cid = local_contact(cv.get('contactId'))
+                if not cid:
+                    p['skipped'] += 1
+                    continue
+                conv = get_or_create_conversation(c, aid, cid)
+                have = {m['provider_id'] for m in c.execute("SELECT provider_id FROM messages WHERE conversation_id=? AND provider_id LIKE 'ghl:%'", (conv['id'],))}
+                newest = None
+                for m in cl.messages(cv['id']):
+                    kind = str(m.get('messageType') or '').upper()
+                    channel = 'sms' if 'SMS' in kind else 'email' if 'EMAIL' in kind else 'webchat' if 'CHAT' in kind else ''
+                    body = _ghl_text(m.get('body'))[:5000]
+                    pid = 'ghl:' + str(m.get('id') or '')
+                    sent = _ghl_dt(m.get('dateAdded'))
+                    if not channel or not body or not m.get('id') or not sent or pid in have:
+                        continue
+                    have.add(pid)
+                    direction = 'inbound' if str(m.get('direction') or '').lower() == 'inbound' else 'outbound'
+                    status = 'received' if direction == 'inbound' else ('failed' if str(m.get('status') or '').lower() in ('failed', 'undelivered') else 'delivered')
+                    c.execute('INSERT INTO messages(conversation_id, direction, body, sent_at, status, channel, provider_id) VALUES (?, ?, ?, ?, ?, ?, ?)',
+                              (conv['id'], direction, body, sent, status, channel, pid))
+                    p['created'] += 1
+                    if newest is None or sent > newest[0]:
+                        newest = (sent, body, direction)
+                if newest and (not conv['last_at'] or not conv['last_message'] or newest[0] > conv['last_at']):
+                    c.execute('UPDATE conversations SET last_message=?, last_direction=?, last_at=? WHERE id=?', (newest[1][:300], newest[2], newest[0], conv['id']))
+            c.commit()
+            save()
+        if p['total'] is None:
+            p['total'] = p['done']
+
+    status, error = 'completed', ''
+    try:
+        for key, fn in (('profile', do_profile), ('custom_fields', do_custom_fields), ('tags', do_tags), ('contacts', do_contacts), ('pipelines', do_pipelines),
+                        ('calendars', do_calendars), ('links', do_links), ('templates', do_templates), ('workflows', do_workflows), ('notes', do_notes), ('messages', do_messages)):
+            section(key, fn)
+        try:
+            report['phone'] = cl.phone_numbers()
+        except GHLError as e:
+            report['phone'] = {'numbers': [], 'lc': None, 'error': str(e)}
+        except Exception:
+            report['phone'] = {'numbers': [], 'lc': None, 'error': 'Unexpected reply from HighLevel'}
+        failed = [k for k in chosen if progress.get(k, {}).get('status') == 'error']
+        if failed and len(failed) == len(chosen):
+            status, error = 'failed', progress[failed[0]].get('error', '')
+        ct = progress.get('contacts') or {}
+        total = sum((progress.get(k) or {}).get('done') or 0 for k in chosen)
+        made = sum(((progress.get(k) or {}).get('created') or 0) + ((progress.get(k) or {}).get('updated') or 0) for k in chosen)
+        name = c.execute('SELECT location_name FROM ghl_imports WHERE id=?', (job_id,)).fetchone()['location_name'] or loc
+        c.execute('INSERT INTO bulk_actions(account_id, user_email, action, label, detail, total, succeeded, skipped, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                  (aid, job['user_email'], 'import', f'Import from HighLevel: {name}'[:300],
+                   f"{ct.get('created', 0)} contacts added, {ct.get('updated', 0)} updated" if ct else 'Settings and assets', total, made, max(0, total - made), 'completed', now_iso()))
+    except Exception as e:
+        traceback.print_exc()
+        c.rollback()
+        status, error = 'failed', f'Import stopped unexpectedly ({e.__class__.__name__})'
+    finally:
+        try:
+            c.execute('UPDATE ghl_imports SET status=?, error=?, progress=?, report=?, finished_at=? WHERE id=?', (status, error, json.dumps(progress), json.dumps(report), now_iso(), job_id))
+            c.commit()
+        finally:
+            c.close()
+            with _ghl_lock:
+                if _ghl_running.get(aid) == job_id:
+                    del _ghl_running[aid]
 
 
 _workers_started = False

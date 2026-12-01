@@ -94,6 +94,7 @@ footer a:hover{color:var(--text)}
   <a class="logo" href="/">❄️ <span>Kold<b>Email</b></span></a>
   <div class="navlinks">
     <a class="hide-m" href="#features">Features</a>
+    <a class="hide-m" href="#switch">Switch from HighLevel</a>
     <a class="hide-m" href="#self-host">Self-host</a>
     <a class="hide-m" href="https://github.com/karston-cpu/openkold">GitHub</a>
     <a class="btn btn-ghost btn-sm" href="https://app.koldemail.com/login">Log in</a>
@@ -163,7 +164,18 @@ footer a:hover{color:var(--text)}
   </div>
 </div></section>
 
-<section id="self-host"><div class="wrap">
+<section id="switch"><div class="wrap">
+  <h2>Switching from HighLevel?</h2>
+  <p class="sub">Paste a read-only token from your HighLevel sub-account and the importer brings it over. Nothing is changed in HighLevel, and nothing is sent to your contacts.</p>
+  <div class="grid">
+    <div class="feat"><div class="ic">📥</div><h3>Comes over automatically</h3><p>Contacts with their tags, custom fields and opt-outs. Pipelines and opportunities. Calendars, trigger links, text templates, notes and message history.</p></div>
+    <div class="feat"><div class="ic">📱</div><h3>Keep your phone numbers</h3><p>Numbers on your own Twilio account work the moment you paste your Twilio keys. LeadConnector numbers can be moved to your Twilio account by HighLevel Support, and the importer writes the request for you.</p></div>
+    <div class="feat"><div class="ic">⚡</div><h3>Workflows as drafts</h3><p>Where HighLevel allows workflow export, steps are copied in as drafts to review. Where it doesn't, each workflow arrives as a named draft to rebuild from.</p></div>
+    <div class="feat"><div class="ic">🔁</div><h3>Safe to run twice</h3><p>Everything is matched before it is added, so running the import again never creates duplicates. Run it once per sub-account.</p></div>
+  </div>
+</div></section>
+
+<section id="self-host" class="alt"><div class="wrap">
   <h2>Self-host it in 5 minutes</h2>
   <p class="sub">The download link always points to the latest version on GitHub.</p>
   <div class="steps">
@@ -216,7 +228,7 @@ python app/app.py
   </div>
 </div></section>
 
-<section class="alt"><div class="wrap" style="max-width:860px">
+<section><div class="wrap" style="max-width:860px">
   <h2>KoldEmail vs. GoHighLevel</h2>
   <p class="sub">The core features agencies use, without the monthly bill or the lock-in.</p>
   <table>
@@ -231,12 +243,13 @@ python app/app.py
   </table>
 </div></section>
 
-<section><div class="wrap" style="max-width:820px">
+<section class="alt"><div class="wrap" style="max-width:820px">
   <h2>Questions</h2>
   <details><summary>Is it really free?</summary><p>The software is free and open source under the MIT license. Self-host it, change it, even resell it. You pay your SMS provider (Twilio or Sendivo) for the texts you send. AI features use your own OpenAI or Anthropic key.</p></details>
   <details><summary>What's the difference between hosted and self-hosted?</summary><p>None, feature-wise: it's the same code. Hosted means we run the server and keep it updated. Self-hosted means you run it and your data stays on your machine.</p></details>
   <details><summary>How do I get updates when self-hosting?</summary><p>Run <code>git pull</code> and restart (or download the latest .zip again). Database changes apply automatically on startup. Back up <code>data/</code> first.</p></details>
-  <details><summary>Can I move my numbers from GoHighLevel / LeadConnector?</summary><p>Yes. Numbers can be ported out to Twilio with a letter of authorization, and then connected under Settings → Phone &amp; SMS.</p></details>
+  <details><summary>Can I bring my HighLevel account over?</summary><p>Yes. Settings → Import from HighLevel copies contacts, tags, custom fields, opt-outs, pipelines, opportunities, calendars, trigger links, text templates, notes and message history. Workflows come over as drafts. Forms, funnels and websites need rebuilding.</p></details>
+  <details><summary>Can I keep my phone numbers?</summary><p>Yes. If the numbers are on your own Twilio account, paste the same Twilio keys and they work right away. LeadConnector (LC Phone) numbers can be moved to a Twilio account you own by HighLevel Support, usually in 1 to 2 business days. Texting registration (A2P 10DLC) belongs to the account rather than the number, so it is registered once in your Twilio account.</p></details>
   <details><summary>Do I need to know how to code?</summary><p>Not to use it. The hosted version is just sign up and go. Self-hosting takes a few commands, and from there you can change anything with an AI coding assistant.</p></details>
 </div></section>
 

@@ -1331,6 +1331,243 @@ def test_v4_features():
     print('V4 FEATURE TESTS PASSED')
 
 
+def test_highlevel_import():
+    """Import from HighLevel: preview, full import, paging, retry on 429, API-shape fallback, re-run safety, opt-outs, workflows, phone report."""
+    TOKEN = 'pit-test-0000-1111-2222-333344445555'
+    LOC = 'LocABC123def456'
+    calls, state = [], {'rate_limited': False}
+
+    class R:
+        def __init__(self, status, body, headers=None):
+            self.status_code, self._b, self.headers = status, body, headers or {}
+
+        def json(self):
+            return self._b
+
+    CONTACTS = [
+        {'id': 'c1', 'firstName': 'Dana', 'lastName': 'Oak', 'phone': '+19185550101', 'email': 'Dana@Example.com', 'tags': ['hot lead', 'tree removal'], 'source': 'facebook ad',
+         'city': 'Tulsa', 'companyName': 'Oak LLC', 'dnd': False, 'dndSettings': {'SMS': {'status': 'active'}}, 'dateAdded': '2024-03-01T10:00:00.000Z',
+         'customFields': [{'id': 'cf1', 'value': 'Oak'}, {'id': 'cf2', 'value': ['Front', 'Back']}, {'id': 'cf3', 'value': 'Removal'}], 'searchAfter': [1, 'c1']},
+        {'id': 'c2', 'contactName': 'Eli Pine', 'email': 'eli@example.com', 'dnd': True, 'tags': [], 'searchAfter': [2, 'c2']},
+        {'id': 'c3', 'firstName': 'No', 'lastName': 'Contact', 'searchAfter': [3, 'c3']},
+        {'id': 'c4', 'firstName': 'Existing', 'lastName': 'Person', 'phone': '(918) 555-0199', 'city': 'Broken Arrow', 'tags': ['past customer'], 'searchAfter': [4, 'c4']},
+    ]
+    DEFN = {'name': 'New lead follow up', 'triggers': [{'type': 'contact_tag_added', 'name': 'Tag added'}],
+            'actions': [{'id': 'a1', 'type': 'sms', 'name': 'Hello text', 'attributes': {'body': 'Hi {{contact.first_name}}, book here {{trigger_link.LINK1}}'}},
+                        {'id': 'a2', 'type': 'wait', 'name': 'Wait', 'attributes': {'type': 'time', 'startAfter': {'value': 2, 'type': 'days'}}},
+                        {'id': 'a3', 'type': 'add_contact_tag', 'name': 'Tag', 'attributes': {'tags': ['followed up']}},
+                        {'id': 'a4', 'type': 'email', 'name': 'Email', 'attributes': {'subject': 'Hello', 'html': '<p>Hi <b>there</b></p><p>Bye</p>'}},
+                        {'id': 'a5', 'type': 'voice_ai_call', 'name': 'AI call', 'attributes': {}}],
+            'edges': [{'from': 'a1', 'to': 'a2'}, {'from': 'a2', 'to': 'a3'}, {'from': 'a3', 'to': 'a4'}, {'from': 'a4', 'to': 'a5'}]}
+
+    def fake(method, url, headers=None, params=None, json=None, **kw):
+        path = url.replace(A.GHL_BASE, '')
+        params = params or {}
+        calls.append((method, path, dict(params), json, headers.get('Version')))
+        if headers.get('Authorization') != f'Bearer {TOKEN}':
+            return R(401, {'message': 'Invalid JWT'})
+        if path == f'/locations/{LOC}':
+            return R(200, {'location': {'id': LOC, 'name': 'Waters Tree Service', 'email': 'office@waters.test', 'phone': '+19185550100', 'address': '1 Main St', 'city': 'Tulsa',
+                                        'state': 'OK', 'postalCode': '74101', 'website': 'https://waters.test', 'timezone': 'America/Chicago'}})
+        if path == f'/locations/{LOC}/customFields':
+            return R(200, {'customFields': [{'id': 'cf1', 'name': 'Tree Type', 'dataType': 'TEXT', 'model': 'contact'},
+                                            {'id': 'cf2', 'name': 'Yard Areas', 'dataType': 'MULTIPLE_OPTIONS', 'picklistOptions': ['Front', 'Back'], 'model': 'contact'},
+                                            {'id': 'cf3', 'name': 'Job Kind', 'dataType': 'SINGLE_OPTIONS', 'picklistOptions': ['Removal', 'Trimming'], 'model': 'contact'}]})
+        if path == f'/locations/{LOC}/tags':
+            return R(200, {'tags': [{'id': 't1', 'name': 'hot lead'}, {'id': 't2', 'name': 'tree removal'}, {'id': 't3', 'name': 'unused tag'}]})
+        if path == '/contacts/search':
+            if json.get('pageLimit') == 1:
+                return R(200, {'contacts': CONTACTS[:1], 'total': len(CONTACTS)})
+            if json.get('searchAfter') and not state['rate_limited']:
+                state['rate_limited'] = True
+                return R(429, {'message': 'Too Many Requests'}, {'Retry-After': '1'})
+            start = next((i + 1 for i, x in enumerate(CONTACTS) if x['searchAfter'] == json.get('searchAfter')), 0)
+            return R(200, {'contacts': CONTACTS[start:start + json['pageLimit']], 'total': len(CONTACTS)})
+        if path == '/opportunities/pipelines':
+            return R(200, {'pipelines': [{'id': 'p1', 'name': 'Tree Jobs', 'stages': [{'id': 's2', 'name': 'Quoted', 'position': 1}, {'id': 's1', 'name': 'New', 'position': 0}]}]})
+        if path == '/opportunities/search':
+            if 'location_id' in params:  # this fake only speaks the v3 shape, to prove the fallback works
+                return R(422, {'message': ['property location_id should not exist']})
+            opps = [{'id': 'o1', 'name': 'Oak removal', 'monetaryValue': 1800, 'pipelineId': 'p1', 'pipelineStageId': 's2', 'status': 'open', 'contactId': 'c1', 'createdAt': '2024-03-02T10:00:00.000Z'},
+                    {'id': 'o2', 'name': 'Pine trim', 'monetaryValue': 450, 'pipelineId': 'p1', 'pipelineStageId': 's1', 'status': 'won', 'contactId': 'c2'},
+                    {'id': 'o3', 'name': 'Orphan', 'pipelineId': 'p1', 'pipelineStageId': 's1', 'status': 'open', 'contactId': 'zzz', 'contact': {}}]
+            lim, pg = params.get('limit', 20), params.get('page', 1)
+            return R(200, {'opportunities': opps[(pg - 1) * lim:pg * lim], 'meta': {'total': 3}})
+        if path == '/calendars/':
+            return R(200, {'calendars': [{'id': 'cal1', 'name': 'Free Estimate', 'description': '<p>On-site quote</p>', 'slotDuration': 45, 'slotDurationUnit': 'mins'}]})
+        if path == '/links/':
+            return R(200, {'links': [{'id': 'LINK1', 'name': 'Booking Page', 'redirectTo': 'https://waters.test/book', 'fieldKey': 'trigger_link.LINK1'},
+                                     {'id': 'LINK2', 'name': 'Variable link', 'redirectTo': '{{custom_values.review}}'}]})
+        if path == f'/locations/{LOC}/templates':
+            return R(200, {'templates': [{'id': 'tp1', 'name': 'Quote follow up', 'type': 'sms', 'template': {'body': 'Hi {{contact.first_name}}, see {{ trigger_link.LINK1 }}'}}], 'totalCount': 1})
+        if path == '/workflows/':
+            return R(200, {'workflows': [{'id': 'w1', 'name': 'New lead follow up', 'status': 'published'}, {'id': 'w2', 'name': 'Review request', 'status': 'published'},
+                                         {'id': 'w3', 'name': 'Old nurture', 'status': 'draft'}]})
+        if path == '/workflows/w1/definition':
+            return R(200, {'workflowId': 'w1', 'status': 'published', 'definition': DEFN, 'warnings': []})
+        if path.startswith('/workflows/') and path.endswith('/definition'):
+            return R(403, {'statusCode': 403, 'code': 'WORKFLOW_API_NOT_ENABLED_FOR_LOCATION', 'message': 'not enabled'})
+        if path == f'/phone-system/numbers/location/{LOC}':
+            return R(200, {'status': 'success', 'data': {'numbers': [{'phoneNumber': '+19185550100', 'friendlyName': 'Main line', 'capabilities': {'sms': True, 'voice': True}, 'isDefaultNumber': True}], 'isUnderLc': True}})
+        if path == '/contacts/c1/notes':
+            return R(200, {'notes': [{'id': 'n1', 'bodyText': 'Gate code 1234', 'dateAdded': '2024-03-03T10:00:00.000Z'}]})
+        if path.startswith('/contacts/') and path.endswith('/notes'):
+            return R(200, {'notes': []})
+        if path == '/conversations/search':
+            return R(200, {'conversations': [{'id': 'cv1', 'contactId': 'c1', 'sort': [5]}], 'total': 1})
+        if path == '/conversations/cv1/messages':
+            return R(200, {'messages': {'lastMessageId': 'm1', 'nextPage': False, 'messages': [
+                {'id': 'm2', 'messageType': 'TYPE_SMS', 'direction': 'inbound', 'body': 'Yes please', 'dateAdded': '2024-03-01T11:05:00.000Z', 'status': 'delivered'},
+                {'id': 'm1', 'messageType': 'TYPE_SMS', 'direction': 'outbound', 'body': 'Want a quote?', 'dateAdded': '2024-03-01T11:00:00.000Z', 'status': 'delivered'},
+                {'id': 'm0', 'messageType': 'TYPE_CALL', 'direction': 'inbound', 'body': '', 'dateAdded': '2024-03-01T09:00:00.000Z'}]}})
+        return R(404, {'message': f'Cannot {method} {path}'})
+
+    old = (A._ghl_http, A._ghl_sleep, A.GHL_PAGE)
+    A._ghl_http, A._ghl_sleep, A.GHL_PAGE = fake, (lambda s: None), 2
+    try:
+        cl = A.app.test_client()
+        email = 'switcher@ghl.test'
+        assert cl.post('/api/auth/register', json={'email': email, 'name': 'Switcher Co'}).status_code == 201
+        assert cl.post('/api/auth/verify', json={'email': email, 'code': CODES[email]}).status_code == 200
+        aid = cl.get('/api/me').json['id']
+        assert A.app.test_client().post('/api/ghl/preview', json={'token': TOKEN, 'location_id': LOC}).status_code == 401
+        # a contact that already exists here: must be matched by phone and updated, not duplicated
+        existing_id = cl.post('/api/contacts', json={'first_name': 'Existing', 'phone': '9185550199', 'city': 'Tulsa'}).json['id']
+
+        # bad input / bad token
+        assert cl.post('/api/ghl/preview', json={'token': 'short', 'location_id': LOC}).status_code == 400
+        assert cl.post('/api/ghl/preview', json={'token': TOKEN, 'location_id': 'bad id!'}).status_code == 400
+        r = cl.post('/api/ghl/preview', json={'token': 'pit-wrong-0000-1111-2222-333344445555', 'location_id': LOC})
+        assert r.status_code == 400 and 'refused' in r.json['error'], r.json
+
+        # preview: counts only, nothing written
+        r = cl.post('/api/ghl/preview', json={'token': 'Bearer ' + TOKEN, 'location_id': LOC})
+        assert r.status_code == 200, r.json
+        pv = r.json
+        assert pv['location']['name'] == 'Waters Tree Service'
+        sec = pv['sections']
+        assert sec['contacts']['count'] == 4 and sec['tags']['count'] == 3 and sec['custom_fields']['count'] == 3, sec
+        assert sec['pipelines']['count'] == 1 and sec['pipelines']['opportunities'] == 3, sec['pipelines']
+        assert sec['workflows']['count'] == 3 and sec['workflows']['full_export'] is True and sec['links']['count'] == 2 and sec['templates']['count'] == 1
+        assert pv['phone']['lc'] is True and pv['phone']['numbers'][0]['phone'] == '+19185550100'
+        assert cl.get('/api/contacts').json['total'] == 1, 'preview must not import anything'
+
+        def run(sections, **extra):
+            r = cl.post('/api/ghl/import', json=dict({'token': TOKEN, 'location_id': LOC, 'sections': sections, 'location_name': 'Waters Tree Service'}, **extra))
+            assert r.status_code == 201, r.json
+            for _ in range(200):
+                j = cl.get(f"/api/ghl/imports/{r.json['id']}").json['import']
+                if j['status'] != 'running':
+                    return j
+                time.sleep(0.05)
+            raise AssertionError('import did not finish')
+
+        assert cl.post('/api/ghl/import', json={'token': TOKEN, 'location_id': LOC, 'sections': []}).status_code == 400
+        job = run(A.GHL_SECTION_KEYS)
+        assert job['status'] == 'completed', job
+        pr = job['progress']
+        assert all(pr[k]['status'] == 'done' for k in A.GHL_SECTION_KEYS), {k: (v['status'], v.get('error')) for k, v in pr.items()}
+        assert state['rate_limited'], 'the 429 path was not exercised'
+        assert (pr['contacts']['created'], pr['contacts']['updated'], pr['contacts']['skipped']) == (2, 1, 1), pr['contacts']
+
+        c = A.db()
+        rows = {r['external_id']: dict(r) for r in c.execute("SELECT * FROM contacts WHERE account_id=? AND external_id!=''", (aid,))}
+        assert set(rows) == {'ghl:c1', 'ghl:c2', 'ghl:c4'}, set(rows)
+        dana, eli, ex = rows['ghl:c1'], rows['ghl:c2'], rows['ghl:c4']
+        assert dana['phone'] == '+19185550101' and dana['email'] == 'dana@example.com' and dana['company_name'] == 'Oak LLC' and dana['source'] == 'facebook ad'
+        assert dana['created_at'].startswith('2024-03-01'), dana['created_at']
+        assert dana['dnd'] == 1 and dana['email_dnd'] == 0, 'SMS opt-out must carry over'
+        assert eli['dnd'] == 1 and eli['email_dnd'] == 1 and eli['first_name'] == 'Eli' and eli['last_name'] == 'Pine'
+        assert ex['id'] == existing_id and ex['city'] == 'Broken Arrow' and ex['last_name'] == 'Person' and ex['first_name'] == 'Existing', 'existing contact is matched by phone and updated, not duplicated'
+        assert sorted(json.loads(dana['custom_fields']).items()) == [('job_kind', 'Removal'), ('tree_type', 'Oak'), ('yard_areas', 'Front, Back')], dana['custom_fields']
+        defs = {r['field_key']: r for r in c.execute('SELECT * FROM custom_field_defs WHERE account_id=?', (aid,))}
+        assert defs['job_kind']['field_type'] == 'dropdown' and json.loads(defs['job_kind']['options']) == ['Removal', 'Trimming']
+        tags = {r['name'] for r in c.execute('SELECT name FROM tags WHERE account_id=?', (aid,))}
+        assert {'hot lead', 'tree removal', 'unused tag', 'past customer'} <= tags, tags
+        assert dana['tags'] == 'hot lead, tree removal' and ex['tags'] == 'past customer'
+        # nothing may be sent or enrolled by an import
+        assert c.execute('SELECT COUNT(*) FROM workflow_enrollments e JOIN workflows w ON w.id=e.workflow_id WHERE w.account_id=?', (aid,)).fetchone()[0] == 0
+
+        pipe = c.execute("SELECT * FROM pipelines WHERE account_id=? AND name='Tree Jobs'", (aid,)).fetchone()
+        stages = [r['name'] for r in c.execute('SELECT name FROM pipeline_stages WHERE pipeline_id=? ORDER BY position', (pipe['id'],))]
+        assert stages == ['New', 'Quoted'], stages
+        opps = {r['external_id']: dict(r) for r in c.execute("SELECT o.*, s.name AS stage FROM opportunities o JOIN pipeline_stages s ON s.id=o.stage_id WHERE o.account_id=?", (aid,))}
+        assert set(opps) == {'ghl:o1', 'ghl:o2'}, set(opps)
+        assert opps['ghl:o1']['stage'] == 'Quoted' and opps['ghl:o1']['value'] == 1800 and opps['ghl:o1']['contact_id'] == dana['id'] and opps['ghl:o1']['created_at'].startswith('2024-03-02')
+        assert opps['ghl:o2']['status'] == 'won' and opps['ghl:o2']['contact_id'] == eli['id']
+        assert (pr['pipelines']['created'], pr['pipelines']['skipped']) == (2, 1) and any('opportunit' in w for w in job['report']['warnings'])
+        assert any(x[1] == '/opportunities/search' and 'locationId' in x[2] and x[4] == 'v3' for x in calls), 'v3 fallback not used'
+
+        cal = c.execute("SELECT * FROM calendars WHERE account_id=? AND name='Free Estimate'", (aid,)).fetchone()
+        assert cal['duration'] == 45 and cal['description'] == 'On-site quote'
+        link = c.execute('SELECT * FROM trigger_links WHERE account_id=?', (aid,)).fetchall()
+        assert len(link) == 1 and link[0]['slug'] == 'booking_page' and link[0]['url'] == 'https://waters.test/book'
+        assert any('Variable link' in w for w in job['report']['warnings'])
+        tpl = c.execute('SELECT * FROM templates WHERE account_id=?', (aid,)).fetchone()
+        assert tpl['body'] == 'Hi {{contact.first_name}}, see {{trigger_link.booking_page}}', tpl['body']
+
+        wfs = {r['name']: dict(r) for r in c.execute('SELECT * FROM workflows WHERE account_id=?', (aid,))}
+        assert set(wfs) == {'New lead follow up', 'Review request', 'Old nurture'} and all(w['status'] == 'draft' for w in wfs.values()), 'imported workflows must never be live'
+        w1 = wfs['New lead follow up']
+        steps = json.loads(w1['steps'])
+        assert w1['trigger_type'] == 'tag_added' and [s['action'] for s in steps] == ['send_sms', 'wait', 'add_tag', 'send_email'], steps
+        assert steps[0]['config']['message'] == 'Hi {{contact.first_name}}, book here {{trigger_link.booking_page}}'
+        assert steps[1]['config']['minutes'] == 2880 and steps[2]['config']['tag'] == 'followed up' and steps[3]['config']['body'] == 'Hi there\nBye', steps
+        assert json.loads(wfs['Review request']['steps']) == [] and wfs['Review request']['trigger_type'] == 'manual'
+        rep_wf = {w['name']: w for w in job['report']['workflows']}
+        assert rep_wf['New lead follow up']['result'] == 'converted' and any('AI call' in n for n in rep_wf['New lead follow up']['notes'])
+        assert rep_wf['Review request']['result'] == 'rebuild' and rep_wf['Old nurture']['result'] == 'rebuild'
+        assert sum(1 for x in calls if x[1].endswith('/definition')) == 3, 'stop asking for definitions once HighLevel says export is off (1 preview + 2 import)'
+
+        assert c.execute('SELECT body, created_at FROM notes WHERE contact_id=?', (dana['id'],)).fetchone()['body'] == 'Gate code 1234'
+        conv = c.execute('SELECT * FROM conversations WHERE contact_id=?', (dana['id'],)).fetchone()
+        msgs = c.execute('SELECT direction, body, status, channel FROM messages WHERE conversation_id=? ORDER BY sent_at', (conv['id'],)).fetchall()
+        assert [(m['direction'], m['body'], m['status']) for m in msgs] == [('outbound', 'Want a quote?', 'delivered'), ('inbound', 'Yes please', 'received')], [dict(m) for m in msgs]
+        assert conv['last_message'] == 'Yes please' and conv['last_direction'] == 'inbound' and conv['unread'] == 0
+        acct = c.execute('SELECT * FROM accounts WHERE id=?', (aid,)).fetchone()
+        assert acct['business_email'] == 'office@waters.test' and acct['business_phone'] == '+19185550100' and 'Tulsa' in acct['business_address'] and acct['name'] == 'Switcher Co'
+        assert job['report']['phone']['lc'] is True and job['location_name'] == 'Waters Tree Service'
+        # the token must never be stored
+        dump = '\n'.join(c.iterdump())
+        assert TOKEN not in dump and 'pit-test' not in dump, 'token leaked into the database'
+        c.close()
+        assert any(str(b.get('title', '')).startswith('Import from HighLevel') for b in cl.get('/api/bulk-actions').json['actions']), cl.get('/api/bulk-actions').json['actions']
+
+        # second run: nothing is duplicated
+        before = {t: A.db().execute(f'SELECT COUNT(*) FROM {t}').fetchone()[0] for t in ('contacts', 'opportunities', 'tags', 'custom_field_defs', 'pipelines', 'pipeline_stages', 'calendars', 'trigger_links', 'templates', 'workflows', 'notes', 'messages', 'contact_tags')}
+        job2 = run(A.GHL_SECTION_KEYS)
+        after = {t: A.db().execute(f'SELECT COUNT(*) FROM {t}').fetchone()[0] for t in before}
+        assert job2['status'] == 'completed' and before == after, (before, after)
+        assert job2['progress']['contacts']['created'] == 0 and all(w['result'] == 'exists' for w in job2['report']['workflows'])
+        # "skip" mode leaves existing contacts untouched
+        c = A.db(); c.execute("UPDATE contacts SET company_name='' WHERE external_id='ghl:c1'"); c.commit(); c.close()
+        job3 = run(['contacts'], duplicate_mode='skip')
+        assert job3['progress']['contacts']['skipped'] == 4 and A.db().execute("SELECT company_name FROM contacts WHERE external_id='ghl:c1'").fetchone()[0] == ''
+        # a section the token cannot read fails on its own without stopping the rest
+        orig = fake
+
+        def no_tags(method, url, **kw):
+            return R(401, {'message': 'The token is not authorized for this scope.'}) if url.endswith('/tags') else orig(method, url, **kw)
+        A._ghl_http = no_tags
+        job4 = run(['tags', 'links'])
+        assert job4['status'] == 'completed' and job4['progress']['tags']['status'] == 'error' and job4['progress']['links']['status'] == 'done', job4['progress']
+        pv = cl.post('/api/ghl/preview', json={'token': TOKEN, 'location_id': LOC}).json
+        assert pv['sections']['tags']['ok'] is False and pv['sections']['contacts']['ok'] is True
+        assert len(cl.get('/api/ghl/imports').json['imports']) == 4
+        # another account cannot read this account's import
+        other = A.app.test_client()
+        login(other, 'owner@example.com')
+        assert other.get(f"/api/ghl/imports/{job['id']}").status_code == 404
+    finally:
+        A._ghl_http, A._ghl_sleep, A.GHL_PAGE = old
+    # converter details
+    assert A._ghl_wait_minutes({'startAfter': {'value': '3', 'type': 'hours'}}) == 180 and A._ghl_wait_minutes({'x': 1}) is None
+    tt, steps, notes = A.ghl_convert_workflow({'triggers': [], 'actions': [{'id': 'x', 'type': 'if_else', 'name': 'Split'}, {'id': 'y', 'type': 'sms', 'attributes': {'body': 'A'}}, {'id': 'z', 'type': 'sms', 'attributes': {'body': 'B'}}],
+                                              'edges': [{'from': 'x', 'to': 'y', 'branch': 'b1'}, {'from': 'x', 'to': 'z', 'branch': 'no'}]})
+    assert tt == 'manual' and steps == [] and any('branches' in n for n in notes), (steps, notes)
+    print('HIGHLEVEL IMPORT TESTS PASSED')
+
+
 if __name__ == '__main__':
     try:
         test_everything()
@@ -1340,6 +1577,7 @@ if __name__ == '__main__':
         test_email_connect()
         test_growth_features()
         test_v4_features()
+        test_highlevel_import()
         test_legacy_db_migration()
     finally:
         shutil.rmtree(TMP, ignore_errors=True)
