@@ -1,6 +1,12 @@
 # KoldEmail CRM
 
-Self-hosted, open-source GoHighLevel-style CRM for direct outreach: contacts, 2-way SMS, bulk campaigns, workflows and forms. One Python process + SQLite. Your data stays on your server.
+The open-source GoHighLevel alternative: contacts, 2-way SMS + email + web chat, campaigns, workflows, an AI website builder, calendars, pipelines and review requests. One Python process + SQLite.
+
+- **Hosted:** sign up at [app.koldemail.com](https://app.koldemail.com/signup)
+- **Self-hosted:** download the [latest version](https://github.com/karston-cpu/openkold/archive/refs/heads/main.zip) and follow the quick start below. Free under the MIT license.
+- Website: [koldemail.com](https://koldemail.com)
+
+![KoldEmail CRM](assets/screenshot.png)
 
 ## Features
 
@@ -23,6 +29,13 @@ Self-hosted, open-source GoHighLevel-style CRM for direct outreach: contacts, 2-
 - **Forms** — webhook URL per form (HTML, Zapier, etc.), de-dupes contacts, maps custom fields, instant SMS auto-reply, CORS enabled
 - **AI auto-reply** — bring your own OpenAI / Anthropic key
 - **Sub-accounts & team** — agency → client accounts, account switcher, email-code login (no passwords)
+- **Sites & Funnels** — AI (or template) writes a full website or landing-page funnel; block editor with live desktop/mobile preview, image uploads, themes; publish at `/s/<name>`; lead forms feed the CRM
+- **Reputation** — review requests by SMS/email; 4–5★ go to your Google review link, lower ratings leave private feedback (note + tag + owner email)
+- **Missed-call text back** — Twilio Voice: optional ring-your-cell-first, auto text to missed callers, *Missed Call* workflow trigger
+- **Web chat widget** — "Text us" bubble for any website; creates the contact, lands in Conversations, instant SMS back
+- **Your own email** — per sub-account Gmail / Workspace / Outlook / Zoho / any SMTP, IMAP reply sync, bounce handling, daily limits
+- **Trigger links, quiet hours, spintax** — per-contact tracked links, sending windows per time zone, `{Hi|Hey}` variations
+- **Sendivo** — API key, number picker, delivery status, AI reply classification, signed webhooks
 
 ## Quick start
 

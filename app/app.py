@@ -2348,6 +2348,8 @@ async function sendCode(){const email=document.getElementById('email').value.tri
 async function verifyCode(){const email=document.getElementById('email').value.trim(),code=document.getElementById('code').value.trim();if(!code){show('Enter the code');return}const d=await post('/api/auth/verify',{email,code});if(d.ok){location.href='/dashboard'}else{show(d.error||'Invalid code')}}
 document.getElementById('email').addEventListener('keydown',e=>{if(e.key==='Enter')sendCode()});document.getElementById('code').addEventListener('keydown',e=>{if(e.key==='Enter')verifyCode()});
 const pre=new URLSearchParams(location.search).get('email');if(pre)document.getElementById('email').value=pre;
+
+{% if start_signup %}showRegister();{% endif %}
 </script><p style="text-align:center;font-size:12px;opacity:.7;margin-top:18px"><a href="/privacy" style="color:inherit">Privacy Policy</a> · <a href="/terms" style="color:inherit">Terms of Service</a></p>
 </body></html>'''
 
@@ -2380,7 +2382,16 @@ def setup_api():
 
 @app.get('/login')
 def login_page():
-    return render_template_string(LOGIN_HTML, allow_signup=ALLOW_SIGNUP)
+    return render_template_string(LOGIN_HTML, allow_signup=ALLOW_SIGNUP, start_signup=False)
+
+
+@app.get('/signup')
+@app.get('/register')
+def signup_page():
+    """Opens the login page in 'Create your account' mode (linked from koldemail.com)."""
+    if not ALLOW_SIGNUP:
+        return redirect('/login')
+    return render_template_string(LOGIN_HTML, allow_signup=True, start_signup=True)
 
 
 @app.get('/logout')

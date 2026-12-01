@@ -1326,6 +1326,8 @@ def test_v4_features():
             os.environ['TWILIO_VALIDATE'] = old_v
         client.patch('/api/settings', json={'missed_call_enabled': 0, 'missed_call_forward': ''})
         c = A.db(); c.execute("UPDATE accounts SET twilio_sid='', twilio_token='', twilio_phone='' WHERE id=?", (aid,)); c.commit(); c.close()
+    s_html = pub.get('/signup').get_data(as_text=True)
+    assert 'showRegister();' in s_html.split('function showRegister')[1] and pub.get('/login').status_code == 200
     print('V4 FEATURE TESTS PASSED')
 
 
